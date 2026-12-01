@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.4](https://github.com/eaterofpies/trimrouter/compare/v0.5.3...v0.5.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** lock file maintenance ([#56](https://github.com/eaterofpies/trimrouter/issues/56)) ([6ee14ad](https://github.com/eaterofpies/trimrouter/commit/6ee14ad2a2ccb0f341420fe2f0fce48e0ddcf1fb))
+* **deps:** update all dependencies ([#52](https://github.com/eaterofpies/trimrouter/issues/52)) ([165767a](https://github.com/eaterofpies/trimrouter/commit/165767a526d8cc917b0a02da472451cc2b2bc31a))
+* **deps:** update all dependencies ([#54](https://github.com/eaterofpies/trimrouter/issues/54)) ([a53d6f9](https://github.com/eaterofpies/trimrouter/commit/a53d6f9036bdf1d7b79a6d544bf78b6dd7800229))
+* **deps:** update all dependencies ([#55](https://github.com/eaterofpies/trimrouter/issues/55)) ([e7690ea](https://github.com/eaterofpies/trimrouter/commit/e7690eaab56e66c07390696b8c86fb26cd7217b8))
+* **deps:** update all dependencies ([#57](https://github.com/eaterofpies/trimrouter/issues/57)) ([64182b1](https://github.com/eaterofpies/trimrouter/commit/64182b1b452009c95651256c2928a0f0e5b9fe71))
+
 ## [0.5.3](https://github.com/eaterofpies/trimrouter/compare/v0.5.2...v0.5.3) (2026-11-23)
 
 
