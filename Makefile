@@ -5,6 +5,7 @@
 .PHONY: all clean help \
         initramfs-x86_64 initramfs-arm64 initramfs-armhf \
         image-x86_64 image-arm64 image-armhf \
+        upgrade-x86_64 upgrade-arm64 upgrade-armhf \
         qemu-x86_64 qemu-arm64 qemu-armhf \
         test-x86_64 test-arm64 test-armhf
 
@@ -42,6 +43,7 @@ help:
 	@echo "  Architecture-specific"
 	@echo "    make initramfs-<arch>    Build initramfs for a specific arch (x86_64, arm64, armhf)"
 	@echo "    make image-<arch>        Build partitioned disk/SD image for a specific arch"
+	@echo "    make upgrade-<arch>      Build boot-partition upgrade .tar.xz archive (excludes config)"
 	@echo "    make qemu-<arch>         Boot VM image for a specific arch in QEMU"
 	@echo "    make test-<arch>         Run integration tests for a specific arch"
 	@echo ""
@@ -61,6 +63,8 @@ initramfs-$(1): target/$(1)/initramfs.cpio.gz
 initramfs-test-$(1): target/$(1)/initramfs-test.cpio.gz
 
 image-$(1): target/$(1)/trimrouter.img
+
+upgrade-$(1): target/$(1)/trimrouter-upgrade.tar.xz
 
 qemu-$(1): target/$(1)/trimrouter.img
 	@ARCH=$(1) ./test_qemu.sh
@@ -118,6 +122,10 @@ target/$(1)/initramfs-test.cpio.gz: target/$(RUST_TARGET_$(1))/test-fast/trimrou
 # Rule for building the raw disk/SD image
 target/$(1)/trimrouter.img: target/$(1)/initramfs.cpio.gz target/$(1)/modules.erofs scripts/build_image.sh $(TRIMROUTER_CONFIG) $(CONFIG_PATH_TRACKER)
 	@./scripts/build_image.sh $(1) $(TRIMROUTER_CONFIG) trimrouter.img
+
+# Rule for building the boot-partition upgrade archive (excludes config/trimrouter.toml)
+target/$(1)/trimrouter-upgrade.tar.xz: target/$(1)/initramfs.cpio.gz target/$(1)/modules.erofs scripts/build_image.sh
+	@./scripts/build_image.sh $(1) config/trimrouter.toml trimrouter-upgrade.tar.xz
 
 # Rule for building the test raw disk image (always uses repository-default config/trimrouter.toml)
 target/$(1)/trimrouter-test.img: target/$(1)/initramfs-test.cpio.gz target/$(1)/modules.erofs scripts/build_image.sh config/trimrouter.toml

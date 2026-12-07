@@ -47,6 +47,16 @@ make
 ```
 This generates the bootable raw VM disk image at `target/x86_64/trimrouter.img` (which bundles the Unified Kernel Image `EFI/BOOT/BOOTX64.EFI` containing the kernel, initramfs, and `trimrouter` binary, plus the full kernel module tree in `modules.erofs`).
 
+#### Upgrade Archive
+Build a `.tar.xz` upgrade archive containing all boot partition payloads except `config/trimrouter.toml` (supported for `x86_64`, `arm64`, and `armhf`):
+```bash
+make upgrade-x86_64
+```
+This outputs `target/x86_64/trimrouter-upgrade.tar.xz`. To upgrade an existing device offline without overwriting its configuration, mount its boot partition and extract the archive over it:
+```bash
+sudo tar --no-same-owner --no-same-permissions -xJf target/x86_64/trimrouter-upgrade.tar.xz -C /mnt/boot
+```
+
 #### Custom Configuration Override
 Build the image with a custom configuration:
 ```bash
