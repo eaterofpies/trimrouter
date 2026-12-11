@@ -190,11 +190,25 @@ pub fn compile_dhcp_bpf_filter(target_port: u16) -> Result<Program, std::io::Err
 
 pub fn attach_dhcp_bpf_filter(fd: RawFd, target_port: u16) -> Result<(), std::io::Error> {
     let prog = compile_dhcp_bpf_filter(target_port)?;
-    let insns = prog.instructions();
+    let mut filters: Vec<sock_filter> = prog
+        .instructions()
+        .iter()
+        .map(|insn| sock_filter {
+            code: insn.code,
+            jt: insn.jt,
+            jf: insn.jf,
+            k: insn.k,
+        })
+        .collect();
+    let len = u16::try_from(filters.len()).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidInput, "BPF filter exceeds u16 length")
+    })?;
     let mut sock_prog = sock_fprog {
-        len: insns.len() as u16,
-        filter: insns.as_ptr() as *const sock_filter as *mut sock_filter,
+        len,
+        filter: filters.as_mut_ptr(),
     };
+    // SAFETY: `sock_prog` points to the live `filters` buffer of length `len` for the
+    // duration of `setsockopt(SO_ATTACH_FILTER)`.
     let ret = unsafe {
         libc::setsockopt(
             fd,
@@ -321,8 +335,9 @@ pub struct RawPacketSocket {
 
 impl RawPacketSocket {
     pub fn from_socket(std_sock: Socket) -> Result<Self, std::io::Error> {
-        // SAFETY: `Socket` owns a valid, open file descriptor for its entire lifetime
-        // and never replaces or closes it until dropped.
+        std_sock.set_nonblocking(true)?;
+        // SAFETY: `Socket` owns a valid, open, non-blocking file descriptor for its
+        // entire lifetime and never replaces or closes it until dropped.
         let socket = unsafe { AsyncFd::register(std_sock) }?;
         Ok(Self { socket })
     }
