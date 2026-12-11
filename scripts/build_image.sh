@@ -1,6 +1,6 @@
 #!/bin/bash
 # =========================================================================
-# trimrouter Boot Partition & Disk Image Builder (x86_64, arm64, armhf)
+# trimrouter Boot Partition & Disk Image Builder (x86_64, arm64)
 # =========================================================================
 set -e
 
@@ -99,7 +99,7 @@ stage_boot_payloads() {
             cp "$MODULES" "$BOOT_DIR/modules.erofs"
             ;;
 
-        arm64|armhf)
+        arm64)
             FIRMWARE_DIR="/usr/lib/raspi-firmware"
             if [ ! -d "$FIRMWARE_DIR" ]; then
                 echo "[build-rpi] ERROR: Debian Raspberry Pi firmware directory '$FIRMWARE_DIR' not found."
@@ -107,14 +107,7 @@ stage_boot_payloads() {
                 exit 1
             fi
 
-            case "$ARCH" in
-                arm64)
-                    CONFIG_TXT="kernel=vmlinuz\narm_64bit=1\n\n[all]\ninitramfs initramfs.cpio.gz followkernel\nenable_uart=1\ndtparam=audio=off\nhdmi_blanking=0"
-                    ;;
-                armhf)
-                    CONFIG_TXT="kernel=vmlinuz\narm_64bit=0\n\n[all]\ninitramfs initramfs.cpio.gz followkernel\nenable_uart=1\ndtparam=audio=off\nhdmi_blanking=0"
-                    ;;
-            esac
+            CONFIG_TXT="kernel=vmlinuz\narm_64bit=1\n\n[all]\ninitramfs initramfs.cpio.gz followkernel\nenable_uart=1\ndtparam=audio=off\nhdmi_blanking=0"
 
             cp "$KERNEL" "$BOOT_DIR/vmlinuz"
             cp "$INITRAMFS" "$BOOT_DIR/initramfs.cpio.gz"
