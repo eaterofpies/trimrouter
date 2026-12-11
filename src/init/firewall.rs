@@ -9,13 +9,13 @@ use rustables::{
     Batch, Chain, ChainPolicy, ChainType, Hook, HookClass, MsgType, Protocol, ProtocolFamily, Rule,
     Table,
 };
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Netfilter prerouting hook priority for destination NAT rules (standard NF_IP_PRI_NAT_DST).
 const NF_HOOK_PRIORITY_NAT_DST: i32 = -100;
 /// Netfilter postrouting hook priority for NAT masquerade rules (standard NF_IP_PRI_NAT_SRC).
 const NF_HOOK_PRIORITY_NAT: i32 = 100;
-/// Netfilter input hook priority for local packet filtering (standard NF_IP_PRI_FILTER).
+/// Netfilter input/forward hook priority for packet filtering (standard NF_IP_PRI_FILTER).
 const NF_HOOK_PRIORITY_FILTER: i32 = 0;
 
 pub const IFNAMSIZ: usize = libc::IFNAMSIZ;
@@ -143,7 +143,44 @@ fn build_filter_rules(
     ])
 }
 
-fn build_firewall_chains(table: &Table) -> (Chain, Chain, Chain) {
+fn build_forward_rules(
+    forward_chain: &Chain,
+    wan_iface: &str,
+    lan_iface: &str,
+    port_forwards: &[PortForwardRule],
+) -> Result<Vec<Rule>, RouterError> {
+    let mut rules = vec![
+        // 1. Drop invalid connection tracking states immediately
+        Rule::new(forward_chain)?.ct_invalid()?.drop(),
+        // 2. Accept return traffic for established / related forwarded flows
+        Rule::new(forward_chain)?
+            .ct_established_and_related()?
+            .accept(),
+        // 3. Accept outbound forwarded traffic from LAN to WAN
+        Rule::new(forward_chain)?
+            .iiface(lan_iface)?
+            .oiface(wan_iface)?
+            .accept(),
+    ];
+
+    // 4. Accept inbound WAN-to-LAN traffic only for explicitly configured DNAT targets
+    for rule in port_forwards {
+        for &proto in rule_protocols(rule.protocol) {
+            rules.push(
+                Rule::new(forward_chain)?
+                    .iiface(wan_iface)?
+                    .oiface(lan_iface)?
+                    .daddr(IpAddr::V4(rule.internal_ip))
+                    .dport(rule.internal_port, proto)
+                    .accept(),
+            );
+        }
+    }
+
+    Ok(rules)
+}
+
+fn build_firewall_chains(table: &Table) -> (Chain, Chain, Chain, Chain) {
     let nat_prerouting = Chain::new(table)
         .with_name("nat_prerouting")
         .with_hook(Hook::new(HookClass::PreRouting, NF_HOOK_PRIORITY_NAT_DST))
@@ -162,7 +199,18 @@ fn build_firewall_chains(table: &Table) -> (Chain, Chain, Chain) {
         .with_type(ChainType::Filter)
         .with_policy(ChainPolicy::Drop);
 
-    (nat_prerouting, nat_postrouting, filter_input)
+    let filter_forward = Chain::new(table)
+        .with_name("filter_forward")
+        .with_hook(Hook::new(HookClass::Forward, NF_HOOK_PRIORITY_FILTER))
+        .with_type(ChainType::Filter)
+        .with_policy(ChainPolicy::Drop);
+
+    (
+        nat_prerouting,
+        nat_postrouting,
+        filter_input,
+        filter_forward,
+    )
 }
 
 pub fn configure_firewall(
@@ -182,11 +230,13 @@ pub fn configure_firewall(
     debug!("[netfilter] Configuring NAT and firewall rules...");
 
     let table = Table::new(ProtocolFamily::Ipv4).with_name(FIREWALL_TABLE_NAME);
-    let (nat_prerouting, nat_postrouting, filter_input) = build_firewall_chains(&table);
+    let (nat_prerouting, nat_postrouting, filter_input, filter_forward) =
+        build_firewall_chains(&table);
 
     let dnat_rules = build_dnat_rules(&nat_prerouting, wan_iface, port_forwards)?;
     let masq_rule = build_nat_rule(&nat_postrouting, wan_iface)?;
     let input_rules = build_filter_rules(&filter_input, wan_iface, lan_iface)?;
+    let forward_rules = build_forward_rules(&filter_forward, wan_iface, lan_iface, port_forwards)?;
 
     // Atomically ensure table exists, flush any previous rules, and install the
     // complete new ruleset in a single netlink batch transaction.
@@ -197,10 +247,12 @@ pub fn configure_firewall(
     batch.add(&nat_prerouting, MsgType::Add);
     batch.add(&nat_postrouting, MsgType::Add);
     batch.add(&filter_input, MsgType::Add);
+    batch.add(&filter_forward, MsgType::Add);
     for rule in dnat_rules
         .iter()
         .chain(std::iter::once(&masq_rule))
         .chain(input_rules.iter())
+        .chain(forward_rules.iter())
     {
         batch.add(rule, MsgType::Add);
     }
@@ -242,6 +294,36 @@ mod tests {
         let filter_chain = Chain::new(&table).with_name("test_chain");
         let rules = build_filter_rules(&filter_chain, "wan", "lan").unwrap();
         // 6 rules: 1. Invalid Drop, 2. Lo Accept, 3. CT Accept, 4. LAN Accept, 5. WAN DHCP Accept, 6. ICMP Accept
+        assert_eq!(rules.len(), 6);
+    }
+
+    #[test]
+    fn test_build_forward_rules_without_and_with_port_forwards() {
+        let table = Table::new(ProtocolFamily::Ipv4).with_name("test_table");
+        let forward_chain = Chain::new(&table).with_name("filter_forward");
+
+        let base_rules = build_forward_rules(&forward_chain, "wan", "lan", &[]).unwrap();
+        // 3 base rules: 1. Invalid Drop, 2. Established/Related Accept, 3. LAN->WAN Accept
+        assert_eq!(base_rules.len(), 3);
+
+        let port_forwards = vec![
+            PortForwardRule {
+                protocol: ForwardProtocol::Tcp,
+                external_port: 8080,
+                internal_ip: Ipv4Addr::new(192, 168, 1, 50),
+                internal_port: 80,
+                description: None,
+            },
+            PortForwardRule {
+                protocol: ForwardProtocol::Both,
+                external_port: 9999,
+                internal_ip: Ipv4Addr::new(192, 168, 1, 60),
+                internal_port: 9999,
+                description: None,
+            },
+        ];
+        let rules = build_forward_rules(&forward_chain, "wan", "lan", &port_forwards).unwrap();
+        // 3 base rules + 1 TCP + 2 Both (TCP + UDP) = 6 rules
         assert_eq!(rules.len(), 6);
     }
 
