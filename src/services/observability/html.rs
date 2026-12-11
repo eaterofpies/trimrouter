@@ -75,7 +75,7 @@ pub const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     </div>
     <div style="display: flex; gap: 0.75rem; align-items: center;">
       <div class="status-pill online" id="status-pill"><span class="dot"></span> Online</div>
-      <div class="status-pill warn" id="watchdog-pill"><span class="dot"></span> Watchdog Active</div>
+      <div class="status-pill warn" id="watchdog-pill"><span class="dot"></span> Watchdog: --</div>
     </div>
   </header>
 
@@ -225,10 +225,11 @@ pub const DASHBOARD_JS: &str = r#"(() => {
   const ALLOWED_LOG_LEVELS = new Set(['INFO', 'WARN', 'ERROR', 'DEBUG', 'TRACE']);
 
   function formatBytes(bytes) {
-    if (bytes === 0 || !bytes) return '0 B';
+    if (!bytes || bytes <= 0 || !Number.isFinite(bytes)) return '0 B';
+    if (bytes < 1) return bytes.toFixed(1) + ' B';
     const k = 1024;
     const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    const i = Math.min(sizes.length - 1, Math.max(0, Math.floor(Math.log(bytes) / Math.log(k))));
     return (bytes / Math.pow(k, i)).toFixed(1) + ' ' + sizes[i];
   }
 
@@ -494,6 +495,17 @@ pub const DASHBOARD_JS: &str = r#"(() => {
 
       document.getElementById('version-badge').textContent = 'v' + data.system.version;
       document.getElementById('sha-badge').textContent = 'git:' + data.system.git_sha.substring(0, 7);
+      const watchdogPill = document.getElementById('watchdog-pill');
+      if (watchdogPill) {
+        const active = Boolean(data.system.watchdog_active);
+        watchdogPill.className = active ? 'status-pill online' : 'status-pill warn';
+        const dot = document.createElement('span');
+        dot.className = 'dot';
+        watchdogPill.replaceChildren(
+          dot,
+          document.createTextNode(active ? ' Watchdog Active' : ' Watchdog Inactive'),
+        );
+      }
       document.getElementById('sys-uptime').textContent = formatUptime(data.system.uptime_seconds);
       document.getElementById('sys-load').textContent = data.system.load_average.map(n => n.toFixed(2)).join(', ');
 
@@ -644,26 +656,37 @@ pub const DASHBOARD_JS: &str = r#"(() => {
     }
   }
 
-  // Connect SSE stream
-  function initLogs() {
+  // Initial log load (runs once) + auto-reconnecting SSE stream (no duplicate history replay)
+  let logSource = null;
+
+  function loadInitialLogs() {
     fetch('/api/logs?lines=100').then(r => r.json()).then(data => {
       if (data.lines) {
         data.lines.forEach(appendLog);
       }
     }).catch(console.error);
+  }
 
-    if (window.EventSource) {
-      const source = new EventSource('/api/logs/stream');
-      source.onmessage = (e) => appendLog(e.data);
-      source.onerror = () => {
-        source.close();
-        setTimeout(initLogs, 5000);
-      };
+  function connectLogStream() {
+    if (!window.EventSource) return;
+    if (logSource) {
+      logSource.close();
     }
+    const source = new EventSource('/api/logs/stream');
+    logSource = source;
+    source.onmessage = (e) => appendLog(e.data);
+    source.onerror = () => {
+      source.close();
+      if (logSource === source) {
+        logSource = null;
+        setTimeout(connectLogStream, 5000);
+      }
+    };
   }
 
   fetchStatus();
   setInterval(fetchStatus, 2000);
-  initLogs();
+  loadInitialLogs();
+  connectLogStream();
 })();
 "#;
