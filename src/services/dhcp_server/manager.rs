@@ -106,6 +106,10 @@ fn is_valid_lan_client_ip(ip: Ipv4Addr, lan_net: &Ipv4Net, server_ip: Ipv4Addr) 
     lan_net.contains(&ip) && ip != server_ip && ip != lan_net.network() && ip != lan_net.broadcast()
 }
 
+fn is_valid_unicast_client_mac(mac: MacAddr) -> bool {
+    !mac.is_zero() && mac != MacAddr::broadcast() && (mac.0 & 1) == 0
+}
+
 fn validate_worker_local_hostname(name: &str) -> Option<String> {
     let sanitized = sanitize_hostname(name)?;
     if sanitized != name || sanitized == ROUTER_HOSTNAME {
@@ -153,6 +157,13 @@ async fn handle_send_offer(
     offered_ip: Ipv4Addr,
     broadcast: bool,
 ) {
+    if !is_valid_unicast_client_mac(client_mac) {
+        warn!(
+            "[dhcp-server-parent] Rejected invalid client MAC {} in SendOffer",
+            client_mac
+        );
+        return;
+    }
     if !is_valid_lan_client_ip(offered_ip, &config.lan_net, config.server_ip) {
         warn!(
             "[dhcp-server-parent] Rejected invalid offered IP {} outside usable LAN host range",
@@ -213,6 +224,13 @@ async fn handle_send_ack(
     leased_ip: Ipv4Addr,
     broadcast: bool,
 ) {
+    if !is_valid_unicast_client_mac(client_mac) {
+        warn!(
+            "[dhcp-server-parent] Rejected invalid client MAC {} in SendAck",
+            client_mac
+        );
+        return;
+    }
     if !is_valid_lan_client_ip(leased_ip, &config.lan_net, config.server_ip) {
         warn!(
             "[dhcp-server-parent] Rejected invalid leased IP {} outside usable LAN host range",
@@ -257,6 +275,13 @@ async fn handle_send_nak(
     client_mac: MacAddr,
     xid: u32,
 ) {
+    if !is_valid_unicast_client_mac(client_mac) {
+        warn!(
+            "[dhcp-server-parent] Rejected invalid client MAC {} in SendNak",
+            client_mac
+        );
+        return;
+    }
     let payload = match super::worker::build_dhcp_nak_payload(client_mac, xid, server_ip) {
         Ok(p) => p,
         Err(e) => {
@@ -991,5 +1016,17 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 255),
         )
         .await;
+    }
+
+    #[test]
+    fn test_is_valid_unicast_client_mac() {
+        assert!(is_valid_unicast_client_mac(MacAddr::new(
+            0x02, 0x11, 0x22, 0x33, 0x44, 0x55
+        )));
+        assert!(!is_valid_unicast_client_mac(MacAddr::zero()));
+        assert!(!is_valid_unicast_client_mac(MacAddr::broadcast()));
+        assert!(!is_valid_unicast_client_mac(MacAddr::new(
+            0x01, 0x00, 0x5e, 0x00, 0x00, 0x01
+        )));
     }
 }

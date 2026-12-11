@@ -13,6 +13,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::interval;
 
 use super::lease_table::{LeaseHandle, spawn_lease_actor};
@@ -22,6 +23,7 @@ const ARP_RESOLUTION_DELAY: Duration = Duration::from_millis(100);
 pub(crate) const DISCARD_PORT: u16 = 9;
 const CONFLICT_HOLD_DURATION: Duration = Duration::from_secs(300);
 const SERVER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_DHCP_PACKETS: usize = 32;
 
 // =========================================================================
 // DHCP Server (LAN)
@@ -113,6 +115,7 @@ async fn run_server_loop(
 ) -> Result<(), std::io::Error> {
     let mut heartbeat_timer = interval(SERVER_HEARTBEAT_INTERVAL);
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<DhcpServerWorkerToParentMsg>(32);
+    let packet_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DHCP_PACKETS));
 
     loop {
         tokio::select! {
@@ -143,11 +146,19 @@ async fn run_server_loop(
             ipc_msg = ipc.recv() => {
                 match ipc_msg {
                     Ok(Some(DhcpServerParentToWorkerMsg::RawPacket { frame })) => {
+                        let Ok(permit) = packet_semaphore.clone().try_acquire_owned() else {
+                            debug!(
+                                "[dhcp-server-worker] Concurrent DHCP packet limit ({}) reached; dropping frame",
+                                MAX_CONCURRENT_DHCP_PACKETS
+                            );
+                            continue;
+                        };
                         let config_clone = Arc::clone(&config);
                         let leases_clone = leases.clone();
                         let event_tx_clone = event_tx.clone();
 
                         tokio::spawn(async move {
+                            let _permit = permit;
                             process_incoming_packet(
                                 frame,
                                 config_clone,
@@ -229,16 +240,14 @@ async fn process_incoming_packet(
         MessageType::Request => {
             handle_dhcp_request(&config, &dhcp, client_mac, leases, &ipc_tx).await;
         }
-        MessageType::Decline | MessageType::Release => {
-            let label = if msg_type == MessageType::Decline {
-                "DHCPDECLINE"
-            } else {
-                "DHCPRELEASE"
-            };
+        MessageType::Decline => {
+            handle_dhcp_decline(&config, &dhcp, client_mac, leases, &ipc_tx).await;
+        }
+        MessageType::Release => {
             if let Some((ip, maybe_name)) = leases.release(client_mac).await {
                 info!(
-                    "[dhcp-server] Received {} from client MAC: {}. Released lease for IP: {}.",
-                    label, client_mac, ip
+                    "[dhcp-server] Received DHCPRELEASE from client MAC: {}. Released lease for IP: {}.",
+                    client_mac, ip
                 );
                 if let Some(name) = maybe_name {
                     let _ = ipc_tx
@@ -268,7 +277,9 @@ fn extract_client_mac(dhcp: &Message) -> Option<MacAddr> {
 }
 
 fn is_spoofed_l2_packet(eth_src: MacAddr, client_mac: MacAddr, giaddr: Ipv4Addr) -> bool {
-    giaddr.is_unspecified() && eth_src != client_mac
+    // trimrouter serves a directly-attached LAN without DHCP relays; reject any
+    // non-zero giaddr as well as any L2 source MAC / chaddr mismatch.
+    !giaddr.is_unspecified() || eth_src != client_mac
 }
 
 fn should_process_request_server_id(dhcp: &Message, server_ip: Ipv4Addr) -> bool {
@@ -391,6 +402,46 @@ async fn find_or_allocate_discover_ip(
     }
 }
 
+async fn handle_dhcp_decline(
+    config: &ServerConfig,
+    dhcp: &Message,
+    client_mac: MacAddr,
+    leases: LeaseHandle,
+    ipc_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
+) {
+    let requested_ip = match dhcp.opts().get(OptionCode::RequestedIpAddress) {
+        Some(DhcpOption::RequestedIpAddress(ip)) => Some(*ip),
+        _ => None,
+    };
+    let released = leases.release(client_mac).await;
+    let declined_ip = released.as_ref().map(|(ip, _)| *ip).or(requested_ip);
+
+    if let Some((ip, maybe_name)) = released {
+        info!(
+            "[dhcp-server] Received DHCPDECLINE from client MAC: {}. Released lease for IP: {}.",
+            client_mac, ip
+        );
+        if let Some(name) = maybe_name {
+            let _ = ipc_tx
+                .send(DhcpServerWorkerToParentMsg::DeregisterLocalHost { name })
+                .await;
+        }
+    }
+
+    if let Some(ip) = declined_ip
+        && config.net.contains(&ip)
+        && ip != config.server_ip
+        && ip != config.net.network()
+        && ip != config.net.broadcast()
+    {
+        warn!(
+            "[dhcp-server] Recording conflict hold for DHCPDECLINE IP {} (reported by {}).",
+            ip, client_mac
+        );
+        leases.record_conflict(ip, CONFLICT_HOLD_DURATION).await;
+    }
+}
+
 async fn handle_dhcp_discover(
     config: &ServerConfig,
     dhcp: &Message,
@@ -403,27 +454,20 @@ async fn handle_dhcp_discover(
         client_mac
     );
 
-    let Some(leased_ip) = find_or_allocate_discover_ip(event_tx, config, client_mac, &leases).await
+    let Some(offered_ip) =
+        find_or_allocate_discover_ip(event_tx, config, client_mac, &leases).await
     else {
         error!("[dhcp-server] DHCP IP pool exhausted!");
         return;
     };
 
-    let requested_hostname = extract_sanitized_hostname(dhcp);
-    leases
-        .confirm_lease(
-            client_mac,
-            leased_ip,
-            Duration::from_secs(LAN_LEASE_SECS as u64),
-            requested_hostname,
-        )
-        .await;
-
+    // Keep only the short candidate hold (or existing active lease) until DHCPREQUEST;
+    // never commit a full 1-hour lease or client-supplied hostname on DHCPDISCOVER.
     let broadcast = dhcp.flags().broadcast();
     let msg = DhcpServerWorkerToParentMsg::SendOffer {
         client_mac,
         xid: dhcp.xid(),
-        offered_ip: leased_ip,
+        offered_ip,
         broadcast,
     };
     let _ = event_tx.send(msg).await;
@@ -1123,9 +1167,10 @@ mod tests {
         // Non-relayed packet with spoofed L2 MAC: spoofed
         assert!(is_spoofed_l2_packet(mac1, mac2, Ipv4Addr::UNSPECIFIED));
 
-        // Relayed packet through DHCP relay agent (giaddr set): allowed
+        // Direct LAN packet with spoofed giaddr must be rejected
         let relay_ip = Ipv4Addr::new(192, 168, 1, 254);
-        assert!(!is_spoofed_l2_packet(mac1, mac2, relay_ip));
+        assert!(is_spoofed_l2_packet(mac1, mac2, relay_ip));
+        assert!(is_spoofed_l2_packet(mac1, mac1, relay_ip));
     }
 
     #[test]
@@ -1511,6 +1556,65 @@ mod tests {
             leases.get_existing_ip(client_mac).await,
             None,
             "Conflicting DHCPREQUEST must not leave a committed lease for client_mac"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_discover_only_holds_short_candidate_without_hostname_and_decline_records_conflict()
+     {
+        let net: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let config = Arc::new(ServerConfig {
+            server_ip: Ipv4Addr::new(192, 168, 1, 1),
+            net,
+        });
+        let leases = spawn_lease_actor();
+        let client_mac = MacAddr::new(0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01);
+        let (ipc_tx, mut ipc_rx) = tokio::sync::mpsc::channel(8);
+
+        let mut discover = Message::default();
+        discover.set_opcode(Opcode::BootRequest);
+        discover.set_xid(0x1111);
+        discover.set_chaddr(&client_mac.octets());
+        discover
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Discover));
+        discover
+            .opts_mut()
+            .insert(DhcpOption::Hostname("squatter".to_string()));
+
+        handle_dhcp_discover(&config, &discover, client_mac, leases.clone(), &ipc_tx).await;
+        let _probe = ipc_rx.recv().await.unwrap();
+        let offer = ipc_rx.recv().await.unwrap();
+        let offered_ip = match offer {
+            DhcpServerWorkerToParentMsg::SendOffer { offered_ip, .. } => offered_ip,
+            other => panic!("expected SendOffer, got {:?}", other),
+        };
+
+        // Candidate hold must be short (<= 10s, NOT 3600s) and must NOT store squatted hostname.
+        let active = leases.get_active_leases().await;
+        assert_eq!(active.len(), 1);
+        assert!(active[0].expires_in_seconds <= 10);
+        assert_eq!(active[0].hostname, None);
+
+        // DHCPDECLINE must release the lease AND place a conflict hold on the declined IP.
+        let mut decline = Message::default();
+        decline.set_opcode(Opcode::BootRequest);
+        decline.set_xid(0x2222);
+        decline.set_chaddr(&client_mac.octets());
+        decline
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Decline));
+        decline
+            .opts_mut()
+            .insert(DhcpOption::RequestedIpAddress(offered_ip));
+
+        handle_dhcp_decline(&config, &decline, client_mac, leases.clone(), &ipc_tx).await;
+        assert_eq!(
+            leases
+                .validate_request_ip(client_mac, Some(offered_ip), config.server_ip, config.net)
+                .await,
+            None,
+            "declined IP must be held in conflict and rejected"
         );
     }
 }

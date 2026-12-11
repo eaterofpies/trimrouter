@@ -6,7 +6,6 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
-const LEASE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const CANDIDATE_HOLD_DURATION: Duration = Duration::from_secs(10);
 const NEIGHBOR_HOLD_DURATION: Duration = Duration::from_secs(300);
 const LEASE_CHANNEL_CAPACITY: usize = 64;
@@ -644,17 +643,8 @@ pub fn spawn_lease_actor() -> LeaseHandle {
 
 async fn run_lease_actor_loop(mut rx: mpsc::Receiver<LeaseCommand>) {
     let mut leases = LeaseTable::new();
-    let mut cleanup_interval = tokio::time::interval(LEASE_CLEANUP_INTERVAL);
-    loop {
-        tokio::select! {
-            _ = cleanup_interval.tick() => {
-                leases.evict_expired();
-            }
-            cmd = rx.recv() => {
-                let Some(cmd) = cmd else { break };
-                handle_lease_command(cmd, &mut leases);
-            }
-        }
+    while let Some(cmd) = rx.recv().await {
+        handle_lease_command(cmd, &mut leases);
     }
 }
 
@@ -671,10 +661,13 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
             client_mac,
             reply_tx,
         } => {
+            let now = Instant::now();
             let ip = if let Some(static_lease) = leases.static_leases.get(&client_mac) {
-                Some(static_lease.ip)
+                (!leases.is_conflict_active(static_lease.ip)).then_some(static_lease.ip)
             } else {
-                leases.get(&client_mac).map(|l| l.ip)
+                leases.get(&client_mac).and_then(|l| {
+                    (l.expiry > now && !leases.is_conflict_active(l.ip)).then_some(l.ip)
+                })
             };
             let _ = reply_tx.send(ip);
         }
@@ -1099,5 +1092,27 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_existing_ip_ignores_expired_and_conflicted_leases() {
+        let leases = spawn_lease_actor();
+        let mac = MacAddr::new(0x02, 0x01, 0x02, 0x03, 0x04, 0x05);
+        let ip = Ipv4Addr::new(192, 168, 1, 50);
+
+        // Zero-duration lease expires immediately
+        leases
+            .confirm_lease(mac, ip, Duration::from_secs(0), None)
+            .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(leases.get_existing_ip(mac).await, None);
+
+        // Active lease placed under conflict hold must not be returned
+        leases
+            .confirm_lease(mac, ip, Duration::from_secs(60), None)
+            .await;
+        assert_eq!(leases.get_existing_ip(mac).await, Some(ip));
+        leases.record_conflict(ip, Duration::from_secs(60)).await;
+        assert_eq!(leases.get_existing_ip(mac).await, None);
     }
 }
