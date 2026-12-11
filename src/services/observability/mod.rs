@@ -2,7 +2,7 @@ pub mod html;
 pub mod server;
 pub mod status;
 
-pub use html::DASHBOARD_HTML;
+pub use html::{DASHBOARD_HTML, DASHBOARD_JS};
 pub use server::{HTTP_PORT, HttpServer, LogFilterParam};
 pub use status::{
     ArpEntry, DEFAULT_LAN_INTERFACE, DEFAULT_WAN_INTERFACE, DhcpLeasesReceiver, DhcpLeasesSender,
