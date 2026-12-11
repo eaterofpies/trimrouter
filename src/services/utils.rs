@@ -4,7 +4,7 @@ use dhcproto::v4::Message;
 use dhcproto::{Decodable, Decoder};
 use futures_util::TryStreamExt;
 use libc::{SO_ATTACH_FILTER, SOL_SOCKET, sock_filter, sock_fprog, socklen_t};
-use log::{info, warn};
+use log::{debug, info, warn};
 use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
 use pktbaffle::{LinkType, Program, Target, compile};
 use pnet::packet::Packet;
@@ -312,19 +312,30 @@ pub fn parse_dhcp_payload(buf: &[u8], expected_port: u16) -> Option<Message> {
     Message::decode(&mut Decoder::new(udp_pkt.payload())).ok()
 }
 
-fn map_transient_raw_error(err: std::io::Error) -> std::io::Error {
-    if err.kind() == ErrorKind::Interrupted || err.raw_os_error() == Some(libc::ENOBUFS) {
-        std::io::Error::new(ErrorKind::WouldBlock, err)
-    } else {
-        err
+const MAX_RAW_SEND_ENOBUFS_RETRIES: u32 = 3;
+const RAW_ENOBUFS_BACKOFF: Duration = Duration::from_millis(5);
+
+fn retry_on_eintr<F>(mut op: F) -> std::io::Result<usize>
+where
+    F: FnMut() -> std::io::Result<usize>,
+{
+    loop {
+        match op() {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            other => return other,
+        }
     }
+}
+
+fn is_enobufs(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOBUFS)
 }
 
 pub fn try_read_raw(
     guard: &mut AsyncFdReadyGuard<'_, Socket>,
     buf: &mut [u8],
 ) -> Result<Option<usize>, std::io::Error> {
-    match guard.try_io(|inner| inner.get_ref().read(buf).map_err(map_transient_raw_error)) {
+    match guard.try_io(|inner| retry_on_eintr(|| inner.get_ref().read(buf))) {
         Ok(res) => res.map(Some),
         Err(_would_block) => Ok(None),
     }
@@ -334,12 +345,7 @@ pub fn try_write_raw(
     guard: &mut AsyncFdReadyGuard<'_, Socket>,
     frame: &[u8],
 ) -> Result<Option<usize>, std::io::Error> {
-    match guard.try_io(|inner| {
-        inner
-            .get_ref()
-            .write(frame)
-            .map_err(map_transient_raw_error)
-    }) {
+    match guard.try_io(|inner| retry_on_eintr(|| inner.get_ref().write(frame))) {
         Ok(res) => res.map(Some),
         Err(_would_block) => Ok(None),
     }
@@ -361,15 +367,23 @@ impl RawPacketSocket {
     }
 
     pub async fn send(&self, frame: &[u8]) {
+        let mut enobufs_retries = 0;
         loop {
-            let mut guard = match self.socket.writable().await {
-                Ok(g) => g,
-                Err(_) => break,
+            let Ok(mut guard) = self.socket.writable().await else {
+                break;
             };
 
             match try_write_raw(&mut guard, frame) {
                 Ok(None) => continue,
-                _ => break,
+                Ok(Some(_)) => break,
+                Err(err) if is_enobufs(&err) && enobufs_retries < MAX_RAW_SEND_ENOBUFS_RETRIES => {
+                    enobufs_retries += 1;
+                    tokio::time::sleep(RAW_ENOBUFS_BACKOFF).await;
+                }
+                Err(err) => {
+                    debug!("[raw-socket] Dropping outgoing frame: {}", err);
+                    break;
+                }
             }
         }
     }
@@ -377,8 +391,14 @@ impl RawPacketSocket {
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize, std::io::Error> {
         loop {
             let mut guard = self.socket.readable().await?;
-            if let Some(n) = try_read_raw(&mut guard, buf)? {
-                return Ok(n);
+            match try_read_raw(&mut guard, buf) {
+                Ok(Some(n)) => return Ok(n),
+                Ok(None) => continue,
+                Err(err) if is_enobufs(&err) => {
+                    debug!("[raw-socket] Transient ENOBUFS on receive; backing off briefly");
+                    tokio::time::sleep(RAW_ENOBUFS_BACKOFF).await;
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -1036,24 +1056,26 @@ mod tests {
     }
 
     #[test]
-    fn test_map_transient_raw_error_converts_interrupted_and_enobufs() {
-        let interrupted = std::io::Error::new(ErrorKind::Interrupted, "interrupted");
-        assert_eq!(
-            map_transient_raw_error(interrupted).kind(),
-            ErrorKind::WouldBlock
-        );
+    fn test_retry_on_eintr_retries_interrupted_without_masking_enobufs() {
+        let mut attempts = 0;
+        let res = retry_on_eintr(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::new(ErrorKind::Interrupted, "EINTR"))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(res.expect("should succeed after EINTR"), 42);
+        assert_eq!(attempts, 3);
 
-        let enobufs = std::io::Error::from_raw_os_error(libc::ENOBUFS);
-        assert_eq!(
-            map_transient_raw_error(enobufs).kind(),
-            ErrorKind::WouldBlock
-        );
+        let enobufs_err =
+            retry_on_eintr(|| Err(std::io::Error::from_raw_os_error(libc::ENOBUFS))).unwrap_err();
+        assert!(is_enobufs(&enobufs_err));
+        assert_ne!(enobufs_err.kind(), ErrorKind::WouldBlock);
 
         let perm_denied = std::io::Error::new(ErrorKind::PermissionDenied, "denied");
-        assert_eq!(
-            map_transient_raw_error(perm_denied).kind(),
-            ErrorKind::PermissionDenied
-        );
+        assert!(!is_enobufs(&perm_denied));
     }
 
     #[tokio::test]
