@@ -7,6 +7,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
+use axum::http::uri::Authority;
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -131,28 +132,33 @@ impl<S: Stream + Unpin> Stream for StreamPermitGuard<S> {
     }
 }
 
-pub fn extract_host_name(host_header: &str) -> &str {
+pub fn extract_host_name(host_header: &str) -> Option<String> {
     let trimmed = host_header.trim();
-    if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        return &trimmed[..=end + 1];
+    if trimmed.is_empty() {
+        return None;
     }
-    if trimmed.matches(':').count() > 1 {
-        return trimmed;
+    let authority = trimmed.parse::<Authority>().ok()?;
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
     }
-    trimmed.split(':').next().unwrap_or("")
+    let expected = match authority.port() {
+        Some(port) => format!("{}:{}", host, port.as_str()),
+        None => host.to_string(),
+    };
+    if trimmed != expected {
+        return None;
+    }
+    Some(host.to_string())
 }
 
 pub fn is_allowed_host(host_header: &str, lan_ip: &str) -> bool {
-    let host = extract_host_name(host_header);
-    if host.is_empty() {
+    let Some(host) = extract_host_name(host_header) else {
         return false;
-    }
+    };
 
     if host.eq_ignore_ascii_case("localhost")
         || host == "127.0.0.1"
-        || host == "::1"
         || host == "[::1]"
         || host.eq_ignore_ascii_case("router.lan")
         || host.eq_ignore_ascii_case("router")
@@ -550,7 +556,6 @@ mod tests {
         assert!(is_allowed_host("localhost:80", lan_ip));
         assert!(is_allowed_host("127.0.0.1", lan_ip));
         assert!(is_allowed_host("127.0.0.1:8080", lan_ip));
-        assert!(is_allowed_host("::1", lan_ip));
         assert!(is_allowed_host("[::1]", lan_ip));
         assert!(is_allowed_host("[::1]:80", lan_ip));
         assert!(is_allowed_host("router.lan", lan_ip));
@@ -564,6 +569,14 @@ mod tests {
         assert!(!is_allowed_host("attacker.com", lan_ip));
         assert!(!is_allowed_host("evil.router.lan", lan_ip));
         assert!(!is_allowed_host("192.168.1.2", lan_ip));
+        // Malformed Host headers that must be rejected (RFC 9110 §7.2)
+        assert!(!is_allowed_host("::1", lan_ip));
+        assert!(!is_allowed_host("[::1].evil.com", lan_ip));
+        assert!(!is_allowed_host("[::1]:junk", lan_ip));
+        assert!(!is_allowed_host("192.168.1.1:junk", lan_ip));
+        assert!(!is_allowed_host("router.lan:", lan_ip));
+        assert!(!is_allowed_host("router.lan:99999", lan_ip));
+        assert!(!is_allowed_host("evil@localhost", lan_ip));
     }
 
     #[tokio::test]
