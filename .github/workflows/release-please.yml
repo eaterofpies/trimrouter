@@ -40,4 +40,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ steps.release.outputs.tag_name }}" ./dist/trimrouter-x86_64.img.xz --clobber
+          gh release upload "${{ steps.release.outputs.tag_name }}" ./dist/trimrouter-x86_64.img.xz ./dist/trimrouter-x86_64-upgrade.tar.xz --clobber

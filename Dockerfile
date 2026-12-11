@@ -83,8 +83,8 @@ COPY tests/ ./tests/
 # 1. Run integration tests (for x86_64) or unit tests
 RUN if [ "${ARCH}" = "x86_64" ]; then make test-x86_64; else cargo test --lib; fi
 
-# 2. Build the production disk image from scratch
-RUN make target/${ARCH}/trimrouter.img
+# 2. Build the production disk image and upgrade archive from scratch
+RUN make target/${ARCH}/trimrouter.img target/${ARCH}/trimrouter-upgrade.tar.xz
 
 # 3. Compress the final raw disk image with xz
 RUN xz -9 -k target/${ARCH}/trimrouter.img
@@ -97,3 +97,4 @@ FROM scratch
 ARG ARCH="x86_64"
 
 COPY --from=builder /build/target/${ARCH}/trimrouter.img.xz /trimrouter-${ARCH}.img.xz
+COPY --from=builder /build/target/${ARCH}/trimrouter-upgrade.tar.xz /trimrouter-${ARCH}-upgrade.tar.xz

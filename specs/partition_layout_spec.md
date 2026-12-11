@@ -49,6 +49,13 @@ The raw disk image is constructed by the `scripts/build_image.sh` script, invoke
 
 No log partition is created at build time. The `7 MiB` of space after the boot partition in the image file remains unallocated.
 
+### 2.1 Boot Partition Upgrade Archive
+
+`scripts/build_image.sh` (invoked via `make upgrade-<arch>`) also supports packaging the staged boot partition payloads into a compressed archive (`target/<arch>/trimrouter-upgrade.tar.xz`, exported alongside the compressed disk image in container builds as `trimrouter-<arch>-upgrade.tar.xz`):
+
+- **Included payloads**: All architecture-specific boot payloads from §3 (`EFI/BOOT/BOOTX64.EFI`, `cmdline.txt`, and `modules.erofs` on `x86_64`; kernel, initramfs, `raspi-firmware`, DTBs/overlays, boot scripts, and `modules.erofs` on `arm64`/`armhf`).
+- **Excluded files**: `/config/trimrouter.toml` (and `/config/`) is intentionally omitted so extracting the archive over an existing mounted boot partition upgrades the kernel, initramfs, UKI, firmware, and modules without overwriting the device's existing router configuration or touching partition 2 logs.
+
 ---
 
 ## 3. Boot Partition Contents
