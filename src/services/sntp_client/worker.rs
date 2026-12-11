@@ -18,6 +18,16 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(1800); // 30 minutes
 const RETRY_INTERVAL: Duration = Duration::from_secs(60); // 60 seconds
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(900); // 15 minutes
 const NANOS_PER_MICRO: u32 = 1_000;
+const NTP_LEAP_ALARM: u8 = 3;
+const NTP_MIN_VALID_STRATUM: u8 = 1;
+const NTP_MAX_VALID_STRATUM: u8 = 15;
+const MAX_NTP_ROUNDTRIP_MICROS: u64 = 5_000_000; // 5 seconds
+
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedNtpTime {
+    datetime: DateTime<Utc>,
+    stratum: u8,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct SyncScheduleResult {
@@ -62,8 +72,9 @@ pub fn run_sntp_client_worker(ipc_fd: OwnedFd, ntp_socket_fd: OwnedFd) -> Result
 
 async fn run_sntp_worker_loop(ipc: IpcEndpoint<SntpParentToClientMsg>, ntp_socket: &UdpSocket) {
     let mut current_retry_delay = RETRY_INTERVAL;
+    // `tokio::time::interval` ticks immediately at t=0, triggering the initial startup sync
+    // without duplicating `ResolveTimeServer`.
     let mut sync_timer = tokio::time::interval(SYNC_INTERVAL);
-    let _ = ipc.send(&SntpClientToParentMsg::ResolveTimeServer).await;
 
     loop {
         tokio::select! {
@@ -108,12 +119,12 @@ async fn handle_time_server_resolved(
         Ok(ntp_server_ip) if is_valid_ntp_server_ip(ntp_server_ip) => {
             let ntp_addr = std::net::SocketAddr::new(std::net::IpAddr::V4(ntp_server_ip), NTP_PORT);
             match query_ntp_time(ntp_addr, ntp_socket).await {
-                Ok(chrono_dt) => {
+                Ok(verified) => {
                     info!(
-                        "[sntp-client-worker] Successfully fetched NTP time: {}",
-                        chrono_dt
+                        "[sntp-client-worker] Successfully fetched NTP time: {} (stratum {})",
+                        verified.datetime, verified.stratum
                     );
-                    send_time_to_parent(ipc, chrono_dt).await;
+                    send_time_to_parent(ipc, verified.datetime, verified.stratum).await;
                     SyncScheduleResult {
                         next_sync_delay: SYNC_INTERVAL,
                         next_retry_delay: RETRY_INTERVAL,
@@ -170,11 +181,16 @@ fn datetime_to_time_components(chrono_dt: DateTime<Utc>) -> Option<TimeComponent
     })
 }
 
-async fn send_time_to_parent(ipc: &IpcEndpoint<SntpParentToClientMsg>, chrono_dt: DateTime<Utc>) {
+async fn send_time_to_parent(
+    ipc: &IpcEndpoint<SntpParentToClientMsg>,
+    chrono_dt: DateTime<Utc>,
+    stratum: u8,
+) {
     if let Some(components) = datetime_to_time_components(chrono_dt) {
         let msg = SntpClientToParentMsg::SetSystemTime {
             seconds: components.seconds,
             nanoseconds: components.nanoseconds,
+            stratum,
         };
         if let Err(e) = ipc.send(&msg).await {
             error!("[sntp-client] Failed to send SetSystemTime IPC msg: {}", e);
@@ -182,10 +198,29 @@ async fn send_time_to_parent(ipc: &IpcEndpoint<SntpParentToClientMsg>, chrono_dt
     }
 }
 
+fn validate_ntp_metadata(leap_indicator: u8, stratum: u8, roundtrip_us: u64) -> Result<(), String> {
+    if leap_indicator == NTP_LEAP_ALARM {
+        return Err("NTP server reports unsynchronized alarm condition (LI=3)".to_string());
+    }
+    if !(NTP_MIN_VALID_STRATUM..=NTP_MAX_VALID_STRATUM).contains(&stratum) {
+        return Err(format!(
+            "Invalid NTP stratum {} (expected {}..={})",
+            stratum, NTP_MIN_VALID_STRATUM, NTP_MAX_VALID_STRATUM
+        ));
+    }
+    if roundtrip_us > MAX_NTP_ROUNDTRIP_MICROS {
+        return Err(format!(
+            "Excessive NTP roundtrip delay {}us (limit {}us)",
+            roundtrip_us, MAX_NTP_ROUNDTRIP_MICROS
+        ));
+    }
+    Ok(())
+}
+
 async fn query_ntp_time(
     ntp_addr: std::net::SocketAddr,
     ntp_socket: &UdpSocket,
-) -> Result<DateTime<Utc>, String> {
+) -> Result<VerifiedNtpTime, String> {
     let ntp_context = NtpContext::new(StdTimestampGen::default());
     let socket_wrapper = TokioUdpSocketRef(ntp_socket);
 
@@ -197,13 +232,24 @@ async fn query_ntp_time(
     .map_err(|_| "Timeout while waiting for SNTP server reply".to_string())?
     .map_err(|e| format!("SNTP get_time failed: {:?}", e))?;
 
+    validate_ntp_metadata(
+        result.leap_indicator(),
+        result.stratum(),
+        result.roundtrip(),
+    )?;
+
     let unix_secs = result.sec() as i64;
     let micros = fraction_to_microseconds(result.sec_fraction());
     let nanos = micros.saturating_mul(NANOS_PER_MICRO);
 
-    Utc.timestamp_opt(unix_secs, nanos)
+    let datetime = Utc
+        .timestamp_opt(unix_secs, nanos)
         .single()
-        .ok_or_else(|| format!("Invalid timestamp: secs={}, nanos={}", unix_secs, nanos))
+        .ok_or_else(|| format!("Invalid timestamp: secs={}, nanos={}", unix_secs, nanos))?;
+    Ok(VerifiedNtpTime {
+        datetime,
+        stratum: result.stratum(),
+    })
 }
 
 // =========================================================================
@@ -323,5 +369,19 @@ mod tests {
                 next_retry_delay: Duration::from_secs(120),
             }
         );
+    }
+
+    #[test]
+    fn test_validate_ntp_metadata_rejects_alarm_kod_high_stratum_and_excessive_rtt() {
+        assert!(validate_ntp_metadata(0, 1, 50_000).is_ok());
+        assert!(validate_ntp_metadata(1, 15, MAX_NTP_ROUNDTRIP_MICROS).is_ok());
+
+        // LI=3 unsynchronized alarm
+        assert!(validate_ntp_metadata(3, 1, 50_000).is_err());
+        // Stratum 0 (Kiss-o'-Death) and >= 16 (unsynchronized)
+        assert!(validate_ntp_metadata(0, 0, 50_000).is_err());
+        assert!(validate_ntp_metadata(0, 16, 50_000).is_err());
+        // Excessive roundtrip > 5s
+        assert!(validate_ntp_metadata(0, 2, MAX_NTP_ROUNDTRIP_MICROS + 1).is_err());
     }
 }
