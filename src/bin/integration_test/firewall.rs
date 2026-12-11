@@ -86,6 +86,41 @@ pub async fn test_conntrack_invalid_drop() -> Result<(), String> {
 }
 
 const ANTI_SPOOFING_TEST_PORT: u16 = 23459;
+const FORWARD_LEAK_VERIFY_PORT: u16 = 23460;
+
+pub async fn test_firewall_wan_forward_drop() -> Result<(), String> {
+    std::println!("[test] Starting Firewall Unsolicited WAN-to-LAN Forward Drop test...");
+
+    let bind_addr = format!("192.168.1.1:{}", FORWARD_LEAK_VERIFY_PORT);
+    let socket = UdpSocket::bind(&bind_addr).map_err(|e| e.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+
+    std::println!("[test-control] TRIGGER_UNSOLICITED_WAN_FORWARD_TEST");
+
+    let mut buf = [0u8; 512];
+    match socket.recv_from(&mut buf) {
+        Ok((amt, src)) => Err(format!(
+            "FORWARD firewall failure: unsolicited WAN packet leaked to LAN host (reported by {}: {:?})",
+            src,
+            String::from_utf8_lossy(&buf[..amt])
+        )),
+        Err(ref e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            std::println!(
+                "[test] Firewall WAN-to-LAN forward drop verified: unsolicited packet was dropped."
+            );
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "Socket read error during WAN-to-LAN forward drop test: {}",
+            e
+        )),
+    }
+}
 
 pub async fn test_anti_spoofing_wan_drop() -> Result<(), String> {
     std::println!("[test] Starting Anti-Spoofing Reverse Path Filtering WAN Drop test...");

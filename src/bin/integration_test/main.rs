@@ -346,6 +346,17 @@ async fn run_integration_suite() {
                 failed += 1;
             }
         }
+        // Test 4c: Firewall Unsolicited WAN-to-LAN Forward Drop
+        match firewall::test_firewall_wan_forward_drop().await {
+            Ok(_) => {
+                std::println!("[test-control] TEST_PASSED firewall_wan_forward_drop");
+                passed += 1;
+            }
+            Err(e) => {
+                std::println!("[test-control] TEST_FAILED firewall_wan_forward_drop {}", e);
+                failed += 1;
+            }
+        }
     } else {
         std::println!("[test] Skipping NAT Routing tests (DHCP Client binding failed).");
     }
