@@ -1,4 +1,5 @@
 use crate::config::StaticLease;
+use crate::services::utils::ROUTER_HOSTNAME;
 use pnet::util::MacAddr;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -79,12 +80,29 @@ impl LeaseTable {
         self.by_mac.get(mac)
     }
 
-    /// Returns `true` if `hostname` is actively leased to a MAC *other* than `client_mac`.
+    /// Returns `true` if `hostname` is reserved (router or another MAC's static lease)
+    /// or actively leased to a MAC *other* than `client_mac`.
     pub fn is_hostname_taken_by_other(&self, hostname: &str, client_mac: MacAddr) -> bool {
+        if hostname.eq_ignore_ascii_case(ROUTER_HOSTNAME) {
+            return true;
+        }
+        let reserved_by_other = self.static_leases.iter().any(|(mac, static_lease)| {
+            *mac != client_mac
+                && static_lease
+                    .hostname
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(hostname))
+        });
+        if reserved_by_other {
+            return true;
+        }
         self.by_mac.iter().any(|(mac, lease)| {
             *mac != client_mac
                 && lease.expiry > Instant::now()
-                && lease.hostname.as_deref() == Some(hostname)
+                && lease
+                    .hostname
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(hostname))
         })
     }
 
@@ -903,5 +921,52 @@ mod tests {
         assert_eq!(entry.ip, reserved_ip);
         assert_eq!(entry.hostname.as_deref(), Some("printer"));
         assert!(entry.is_static);
+    }
+
+    #[test]
+    fn test_dynamic_lease_cannot_hijack_router_or_static_reservation_hostname() {
+        let net: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+        let static_mac = MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55);
+        let rogue_mac = MacAddr::new(0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee);
+
+        let mut table = LeaseTable::with_static_leases(vec![StaticLease {
+            mac: static_mac,
+            ip: Ipv4Addr::new(192, 168, 1, 50),
+            hostname: Some("nas".to_string()),
+        }]);
+
+        // 1. Rogue client cannot claim "router" (any case)
+        assert!(table.is_hostname_taken_by_other("router", rogue_mac));
+        assert!(table.is_hostname_taken_by_other("ROUTER", rogue_mac));
+        let conf_router = table
+            .validate_and_confirm(
+                rogue_mac,
+                Some(Ipv4Addr::new(192, 168, 1, 10)),
+                server_ip,
+                net,
+                Duration::from_secs(3600),
+                Some("router".to_string()),
+            )
+            .expect("Lease itself still succeeds without hijacked hostname");
+        assert_eq!(conf_router.hostname, None);
+
+        // 2. Rogue client cannot claim a static reservation's hostname even while offline
+        assert!(table.is_hostname_taken_by_other("nas", rogue_mac));
+        assert!(table.is_hostname_taken_by_other("NAS", rogue_mac));
+        let conf_static = table
+            .validate_and_confirm(
+                rogue_mac,
+                Some(Ipv4Addr::new(192, 168, 1, 10)),
+                server_ip,
+                net,
+                Duration::from_secs(3600),
+                Some("nas".to_string()),
+            )
+            .expect("Lease succeeds without hijacked static hostname");
+        assert_eq!(conf_static.hostname, None);
+
+        // 3. Static client itself can still claim its own reserved hostname
+        assert!(!table.is_hostname_taken_by_other("nas", static_mac));
     }
 }
