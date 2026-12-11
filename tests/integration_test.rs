@@ -2,6 +2,9 @@
 
 use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
 use dhcproto::{Decodable, Encodable, Encoder};
+use hickory_proto::op::{Message as DnsMessage, OpCode as DnsOpCode, ResponseCode};
+use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 use pnet::packet::arp::{ArpHardwareTypes, MutableArpPacket};
 use pnet::packet::ethernet::{EtherTypes, MutableEthernetPacket};
 use pnet::packet::icmp::echo_reply::MutableEchoReplyPacket;
@@ -914,6 +917,44 @@ struct WanUdpPacket<'a> {
     payload: &'a [u8],
 }
 
+fn build_mock_wan_dns_reply(query_payload: &[u8]) -> Vec<u8> {
+    if query_payload.len() >= 2 && query_payload[2..] == DNS_QUERY[2..] {
+        let mut response_payload = DNS_RESPONSE.to_vec();
+        response_payload[0] = query_payload[0];
+        response_payload[1] = query_payload[1];
+        return response_payload;
+    }
+
+    if let Ok(query) = DnsMessage::from_bytes(query_payload)
+        && let Some(question) = query.queries.first()
+    {
+        let mut response = DnsMessage::response(query.id, DnsOpCode::Query);
+        response.metadata.recursion_desired = query.recursion_desired;
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = ResponseCode::NoError;
+        response.add_query(question.clone());
+        if question.query_type() == RecordType::A {
+            response.add_answer(Record::from_rdata(
+                question.name().clone(),
+                300,
+                RData::A(A(Ipv4Addr::new(8, 8, 8, 8))),
+            ));
+        }
+        let mut encoded = Vec::new();
+        let mut encoder = BinEncoder::new(&mut encoded);
+        if response.emit(&mut encoder).is_ok() {
+            return encoded;
+        }
+    }
+
+    let mut response_payload = DNS_RESPONSE.to_vec();
+    if query_payload.len() >= 2 {
+        response_payload[0] = query_payload[0];
+        response_payload[1] = query_payload[1];
+    }
+    response_payload
+}
+
 async fn process_wan_dns_query(
     mock: &mut UnixStreamMock,
     verification_tx: &tokio::sync::mpsc::Sender<String>,
@@ -930,11 +971,7 @@ async fn process_wan_dns_query(
         let _ = verification_tx.send("DNS_VERIFIED".to_string()).await;
     }
 
-    let mut response_payload = DNS_RESPONSE.to_vec();
-    if pkt.payload.len() >= 2 {
-        response_payload[0] = pkt.payload[0];
-        response_payload[1] = pkt.payload[1];
-    }
+    let response_payload = build_mock_wan_dns_reply(pkt.payload);
 
     println!(
         "[isp-test] Sending DNS Reply to {}:{} from {}:{} with client MAC: {}",
