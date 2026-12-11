@@ -96,6 +96,7 @@ pub struct Logger {
     pub last_rotation_date: (i32, u32), // (year, ordinal_day)
     pub log_disabled: bool,
     pub space_checker: Option<SpaceChecker>,
+    ring_buffer_flushed: bool,
 }
 
 static GLOBAL_LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
@@ -327,6 +328,7 @@ impl Logger {
             last_rotation_date: (now.year(), now.ordinal()),
             log_disabled: false,
             space_checker: None,
+            ring_buffer_flushed: false,
         }
     }
 
@@ -340,6 +342,10 @@ impl Logger {
     }
 
     pub fn open_log_file(&mut self) {
+        self.open_log_file_inner(!self.ring_buffer_flushed);
+    }
+
+    fn open_log_file_inner(&mut self, flush_early_logs: bool) {
         if !self.log_dir.exists() {
             self.log_file = None;
             return;
@@ -354,10 +360,9 @@ impl Logger {
             && self.max_size_bytes >= total
         {
             // For smaller partitions (e.g. test images), cap max log size to half the partition
-            self.max_size_bytes = (total / 2).max(1024 * 1024);
+            self.max_size_bytes = (total / 2).max(BYTES_PER_MB);
         }
 
-        let was_unattached = self.log_file.is_none();
         match OpenOptions::new()
             .create(true)
             .append(true)
@@ -366,8 +371,9 @@ impl Logger {
             Ok(mut file) => {
                 let size = file.metadata().map(|m| m.len()).unwrap_or(0);
                 self.current_size = size;
-                if was_unattached {
+                if flush_early_logs {
                     self.flush_ring_buffer_to_file(&mut file);
+                    self.ring_buffer_flushed = true;
                 }
                 self.log_file = Some(file);
                 self.log_disabled = false;
@@ -491,7 +497,7 @@ impl Logger {
 
         self.last_rotation_date = (now.year(), now.ordinal());
         self.current_size = 0;
-        self.open_log_file();
+        self.open_log_file_inner(false);
     }
 
     pub fn reclaim_space(&mut self) {
@@ -848,6 +854,53 @@ mod tests {
             content.contains(&unique_early_msg),
             "system.log must contain early ring buffer messages replayed upon file attach"
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_rotation_does_not_replay_ring_buffer_or_duplicate_trigger_line() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("trimrouter_rot_replay_{}", rand::random::<u64>()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let active_path = temp_dir.join("system.log");
+        let mut logger = Logger::new(&temp_dir, &active_path, 1, LevelFilter::Info);
+        logger.open_log_file();
+
+        let entry1 = format!(
+            "[2026-10-04T12:00:01Z] [INFO] [init] Before rotation {}\n",
+            rand::random::<u64>()
+        );
+        let entry2 = format!(
+            "[2026-10-04T12:00:02Z] [INFO] [init] Triggering rotation {}\n",
+            rand::random::<u64>()
+        );
+
+        let threshold = logger.current_size + entry1.len() as u64 + 1;
+        logger.max_size_bytes = threshold;
+        let abundant_space = threshold.saturating_mul(4);
+        logger = logger.with_space_checker(move |_| Ok(abundant_space));
+
+        logger.write_entry(&entry1);
+        assert!(list_rotated_log_files(&temp_dir).unwrap().is_empty());
+
+        logger.write_entry(&entry2);
+
+        let rotated = list_rotated_log_files(&temp_dir).unwrap();
+        assert_eq!(rotated.len(), 1);
+
+        let rotated_content = fs::read_to_string(&rotated[0].1).unwrap();
+        assert!(rotated_content.contains(&entry1));
+        assert!(!rotated_content.contains(&entry2));
+
+        let active_content = fs::read_to_string(&active_path).unwrap();
+        assert_eq!(
+            active_content, entry2,
+            "Rotated system.log must contain only the post-rotation line once without ring-buffer replay"
+        );
+        assert_eq!(logger.current_size, entry2.len() as u64);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
