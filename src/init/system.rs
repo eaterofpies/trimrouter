@@ -308,6 +308,7 @@ pub mod mock {
         pub pid: Pid,
         pub config_content: String,
         pub mount_calls: Mutex<Vec<MountCall>>,
+        pub mount_results: Mutex<Vec<Result<(), nix::Error>>>,
         pub reboot_call: Mutex<Option<RebootMode>>,
         pub sync_calls: Mutex<usize>,
         pub waitpid_results: Mutex<Vec<Result<WaitStatus, nix::Error>>>,
@@ -326,6 +327,7 @@ pub mod mock {
                 pid: Pid::from_raw(1),
                 config_content: "".to_string(),
                 mount_calls: Mutex::new(Vec::new()),
+                mount_results: Mutex::new(Vec::new()),
                 reboot_call: Mutex::new(None),
                 sync_calls: Mutex::new(0),
                 waitpid_results: Mutex::new(Vec::new()),
@@ -350,7 +352,12 @@ pub mod mock {
                 flags,
                 data: data.map(|d| d.to_string()),
             });
-            Ok(())
+            let mut results = self.mount_results.lock().unwrap();
+            if results.is_empty() {
+                Ok(())
+            } else {
+                results.remove(0)
+            }
         }
     }
 
