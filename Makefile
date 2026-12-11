@@ -3,13 +3,13 @@
 # =========================================================================
 
 .PHONY: all clean help \
-        initramfs-x86_64 initramfs-arm64 initramfs-armhf \
-        image-x86_64 image-arm64 image-armhf \
-        qemu-x86_64 qemu-arm64 qemu-armhf \
-        test-x86_64 test-arm64 test-armhf
+        initramfs-x86_64 initramfs-arm64 \
+        image-x86_64 image-arm64 \
+        qemu-x86_64 qemu-arm64 \
+        test-x86_64 test-arm64
 
 # Architectures
-ARCHS := x86_64 arm64 armhf
+ARCHS := x86_64 arm64
 
 # Source files for dependency tracking
 SRCS := $(shell find src -name "*.rs")
@@ -17,7 +17,6 @@ SRCS := $(shell find src -name "*.rs")
 # Architecture mapping variables
 RUST_TARGET_x86_64 := x86_64-unknown-linux-musl
 RUST_TARGET_arm64  := aarch64-unknown-linux-musl
-RUST_TARGET_armhf  := arm-unknown-linux-musleabihf
 
 # Configuration override path (defaults to config/trimrouter.toml)
 TRIMROUTER_CONFIG ?= config/trimrouter.toml
@@ -34,13 +33,13 @@ endif
 all: image-x86_64
 
 help:
-	@echo "trimrouter build targets (Supported architectures: x86_64, arm64, armhf):"
+	@echo "trimrouter build targets (Supported architectures: x86_64, arm64):"
 	@echo ""
 	@echo "  Host (x86_64)"
 	@echo "    make / make all          Build static binary and VM image for x86_64"
 	@echo ""
 	@echo "  Architecture-specific"
-	@echo "    make initramfs-<arch>    Build initramfs for a specific arch (x86_64, arm64, armhf)"
+	@echo "    make initramfs-<arch>    Build initramfs for a specific arch (x86_64, arm64)"
 	@echo "    make image-<arch>        Build partitioned disk/SD image for a specific arch"
 	@echo "    make qemu-<arch>         Boot VM image for a specific arch in QEMU"
 	@echo "    make test-<arch>         Run integration tests for a specific arch"
@@ -55,7 +54,7 @@ help:
 # Generic Architecture Rules Template
 # =========================================================================
 define ARCH_RULES
-# $(1): Architecture (x86_64, arm64, armhf)
+# $(1): Architecture (x86_64, arm64)
 
 initramfs-$(1): target/$(1)/initramfs.cpio.gz
 initramfs-test-$(1): target/$(1)/initramfs-test.cpio.gz
@@ -134,4 +133,4 @@ $(foreach arch,$(ARCHS),$(eval $(call ARCH_RULES,$(arch))))
 clean:
 	@echo "[clean] Cleaning all build targets and staging directories..."
 	@cargo clean
-	@rm -rf target/x86_64 target/arm64 target/armhf target/trimrouter.img target/trimrouter-test.img target/pi_boot target/.config_path
+	@rm -rf target/x86_64 target/arm64 target/trimrouter.img target/trimrouter-test.img target/pi_boot target/.config_path

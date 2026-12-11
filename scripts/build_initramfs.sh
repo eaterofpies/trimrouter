@@ -19,9 +19,6 @@ case "$ARCH" in
     arm64)
         RUST_TARGET="aarch64-unknown-linux-musl"
         ;;
-    armhf)
-        RUST_TARGET="arm-unknown-linux-musleabihf"
-        ;;
     *)
         echo "Unsupported architecture: $ARCH"
         exit 1

@@ -35,7 +35,7 @@ struct ServerConfig {
     net: ipnet::Ipv4Net,
 }
 
-pub async fn run_dhcp_server_worker(
+pub fn run_dhcp_server_worker(
     ipc_fd: OwnedFd,
     lan_interface: String,
     lan_ip: String,
@@ -64,7 +64,6 @@ pub async fn run_dhcp_server_worker(
             Ok(())
         },
     )
-    .await
 }
 
 async fn sync_initial_static_leases(
@@ -369,6 +368,7 @@ async fn probe_and_allocate_ip(
                 "[dhcp-server] CONFLICT DETECTED: IP {} is active on LAN. Marking as temporarily reserved.",
                 ip
             );
+            leases.release(client_mac).await;
             leases.record_conflict(ip, CONFLICT_HOLD_DURATION).await;
         } else {
             return Some(ip);
@@ -482,15 +482,8 @@ async fn handle_dhcp_request(
 
     let requested_hostname = extract_sanitized_hostname(dhcp);
 
-    let Some(confirmation) = leases
-        .validate_and_confirm_request(
-            client_mac,
-            requested_ip_opt,
-            config.server_ip,
-            config.net,
-            Duration::from_secs(LAN_LEASE_SECS as u64),
-            requested_hostname,
-        )
+    let Some(target_ip) = leases
+        .validate_request_ip(client_mac, requested_ip_opt, config.server_ip, config.net)
         .await
     else {
         warn!(
@@ -506,8 +499,8 @@ async fn handle_dhcp_request(
         return;
     };
 
-    let leased_ip = confirmation.ip;
-    if verify_arp_conflict(event_tx, leased_ip, client_mac, &leases).await {
+    if verify_arp_conflict(event_tx, target_ip, client_mac, &leases).await {
+        leases.release(client_mac).await;
         let msg = DhcpServerWorkerToParentMsg::SendNak {
             client_mac,
             xid: dhcp.xid(),
@@ -515,6 +508,31 @@ async fn handle_dhcp_request(
         let _ = event_tx.send(msg).await;
         return;
     }
+
+    let Some(confirmation) = leases
+        .validate_and_confirm_request(
+            client_mac,
+            Some(target_ip),
+            config.server_ip,
+            config.net,
+            Duration::from_secs(LAN_LEASE_SECS as u64),
+            requested_hostname,
+        )
+        .await
+    else {
+        warn!(
+            "[dhcp-server] WARNING: Client {} lost lease race for IP {}. Sending NAK.",
+            client_mac, target_ip
+        );
+        let msg = DhcpServerWorkerToParentMsg::SendNak {
+            client_mac,
+            xid: dhcp.xid(),
+        };
+        let _ = event_tx.send(msg).await;
+        return;
+    };
+
+    let leased_ip = confirmation.ip;
 
     let broadcast = dhcp.flags().broadcast();
     let msg = DhcpServerWorkerToParentMsg::SendAck {
@@ -1434,5 +1452,65 @@ mod tests {
         assert_eq!(active_leases.len(), 1);
         assert_eq!(active_leases[0].mac, client_mac);
         assert_eq!(active_leases[0].ip, renewing_ip);
+    }
+
+    #[tokio::test]
+    async fn test_handle_dhcp_request_conflict_nak_does_not_leak_committed_lease() {
+        let config = make_config("192.168.1.1/24");
+        let leases = spawn_lease_actor();
+        let client_mac = MacAddr::new(0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01);
+        let conflict_mac = MacAddr::new(0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02);
+        let target_ip = Ipv4Addr::new(192, 168, 1, 77);
+
+        let (ipc_tx, mut ipc_rx) = tokio::sync::mpsc::channel(8);
+        let mut request_msg = Message::default();
+        request_msg.set_opcode(Opcode::BootRequest);
+        request_msg.set_xid(0x7777);
+        request_msg.set_chaddr(&client_mac.octets());
+        request_msg
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Request));
+        request_msg
+            .opts_mut()
+            .insert(DhcpOption::RequestedIpAddress(target_ip));
+        request_msg
+            .opts_mut()
+            .insert(DhcpOption::ServerIdentifier(config.server_ip));
+
+        // Simulate neighbor discovery arriving while ARP probe is in flight
+        let leases_for_neighbor = leases.clone();
+        let req_task = tokio::spawn(async move {
+            handle_dhcp_request(
+                &config,
+                &request_msg,
+                client_mac,
+                leases_for_neighbor,
+                &ipc_tx,
+            )
+            .await;
+        });
+
+        let probe_msg = ipc_rx.recv().await.unwrap();
+        assert_eq!(
+            probe_msg,
+            DhcpServerWorkerToParentMsg::ProbeArpConflict { target_ip }
+        );
+        leases.add_neighbor(conflict_mac, target_ip).await;
+
+        req_task.await.unwrap();
+
+        let nak_msg = ipc_rx.recv().await.unwrap();
+        assert_eq!(
+            nak_msg,
+            DhcpServerWorkerToParentMsg::SendNak {
+                client_mac,
+                xid: 0x7777,
+            }
+        );
+        assert_eq!(
+            leases.get_existing_ip(client_mac).await,
+            None,
+            "Conflicting DHCPREQUEST must not leave a committed lease for client_mac"
+        );
     }
 }

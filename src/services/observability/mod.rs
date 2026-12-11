@@ -2,7 +2,7 @@ pub mod html;
 pub mod server;
 pub mod status;
 
-pub use html::DASHBOARD_HTML;
+pub use html::{DASHBOARD_HTML, DASHBOARD_JS};
 pub use server::{HTTP_PORT, HttpServer, LogFilterParam};
 pub use status::{
     ArpEntry, DEFAULT_LAN_INTERFACE, DEFAULT_WAN_INTERFACE, DhcpLeasesReceiver, DhcpLeasesSender,
@@ -46,10 +46,20 @@ impl ObservabilityService {
     }
 }
 
-fn resolve_bind_socket_addr(lan_ip: &str, port: u16) -> SocketAddr {
-    let ip_str = lan_ip.split('/').next().unwrap_or("0.0.0.0");
-    let ip_addr = ip_str.parse::<Ipv4Addr>().unwrap_or(Ipv4Addr::UNSPECIFIED);
-    SocketAddr::new(IpAddr::V4(ip_addr), port)
+fn resolve_bind_socket_addr(lan_ip: &str, port: u16) -> Result<SocketAddr, ServiceError> {
+    let ip_str = lan_ip.split('/').next().unwrap_or("").trim();
+    let ip_addr = ip_str.parse::<Ipv4Addr>().map_err(|e| {
+        ServiceError::FailedToStart(format!(
+            "Invalid observability LAN bind IP '{}': {}",
+            lan_ip, e
+        ))
+    })?;
+    if ip_addr.is_unspecified() {
+        return Err(ServiceError::FailedToStart(
+            "Refusing to bind observability dashboard to unspecified address 0.0.0.0".to_string(),
+        ));
+    }
+    Ok(SocketAddr::new(IpAddr::V4(ip_addr), port))
 }
 
 fn configure_socket_binding(
@@ -58,29 +68,20 @@ fn configure_socket_binding(
     lan_ip: &str,
     port: u16,
 ) -> Result<(), ServiceError> {
-    let _ = socket.set_reuse_address(true);
-    let _ = socket.set_nonblocking(true);
+    socket.set_reuse_address(true).map_err(ServiceError::Io)?;
+    socket.set_nonblocking(true).map_err(ServiceError::Io)?;
 
     if !lan_interface.is_empty()
         && let Err(e) = socket.bind_device(Some(lan_interface.as_bytes()))
     {
         debug!(
-            "[observability] SO_BINDTODEVICE on '{}' failed ({}), continuing with standard bind",
+            "[observability] SO_BINDTODEVICE on '{}' failed ({}), continuing with IP-scoped bind",
             lan_interface, e
         );
     }
 
-    let bind_addr = resolve_bind_socket_addr(lan_ip, port);
-    if let Err(e) = socket.bind(&bind_addr.into()) {
-        debug!(
-            "[observability] Binding to {} failed ({}), falling back to 0.0.0.0:{}",
-            bind_addr, e, port
-        );
-        let fallback_addr = SocketAddr::from(([0, 0, 0, 0], port));
-        socket
-            .bind(&fallback_addr.into())
-            .map_err(ServiceError::Io)?;
-    }
+    let bind_addr = resolve_bind_socket_addr(lan_ip, port)?;
+    socket.bind(&bind_addr.into()).map_err(ServiceError::Io)?;
 
     socket
         .listen(TCP_LISTEN_BACKLOG)
@@ -147,14 +148,33 @@ mod tests {
             ObservabilityReceivers::new(lease_rx, dhcp_rx, dns_rx, sntp_rx, watchdog_rx);
 
         let mut svc = ObservabilityService::new(
-            "lan".to_string(),
-            "192.168.1.1/24".to_string(),
+            String::new(),
+            "127.0.0.1/32".to_string(),
             receivers,
-            0, // Bind to random ephemeral port for testing
+            0, // Bind to random ephemeral port on loopback for host testing
         );
 
         assert!(svc.start().await.is_ok());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(svc.stop().await.is_ok());
+    }
+
+    #[test]
+    fn test_resolve_bind_socket_addr_rejects_invalid_and_unspecified() {
+        assert_eq!(
+            resolve_bind_socket_addr("192.168.1.1/24", 80).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 80)
+        );
+        assert!(resolve_bind_socket_addr("0.0.0.0/24", 80).is_err());
+        assert!(resolve_bind_socket_addr("0.0.0.0", 80).is_err());
+        assert!(resolve_bind_socket_addr("not-an-ip", 80).is_err());
+        assert!(resolve_bind_socket_addr("", 80).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_observability_bind_does_not_fallback_to_wildcard() {
+        // 198.51.100.1 (TEST-NET-2) is not assigned on the host; binding must fail instead of falling back to 0.0.0.0
+        let res = create_bound_tcp_listener("", "198.51.100.1/24", 0).await;
+        assert!(res.is_err());
     }
 }

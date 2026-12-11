@@ -16,6 +16,8 @@ const BOOT_MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 // MBR Layout Constants
 const MBR_SECTOR_SIZE: usize = 512;
 const MBR_PART_TYPE_FAT32_LBA: u8 = 0x0C;
+const MBR_PART_TYPE_GPT_PROTECTIVE: u8 = 0xEE;
+const MIN_LOG_PARTITION_SECTORS: u64 = 2048; // 1 MiB minimum usable FAT32 log partition
 
 // Device node polling constants
 const DEV_NODE_POLL_RETRIES: u32 = 50;
@@ -57,6 +59,11 @@ pub fn calculate_p2_layout(
     p1_sectors: u32,
     disk_sectors: u64,
 ) -> Result<(u32, u32), RouterError> {
+    if p1_starting_lba == 0 {
+        return Err(RouterError::Generic(
+            "Boot partition 1 has invalid starting LBA 0".to_string(),
+        ));
+    }
     if p1_sectors == 0 {
         return Err(RouterError::Generic(
             "Boot partition 1 has zero sectors".to_string(),
@@ -70,15 +77,52 @@ pub fn calculate_p2_layout(
         )));
     }
     let p2_sectors = disk_sectors - start_sector;
-    if p2_sectors == 0 {
-        return Err(RouterError::Generic(
-            "Calculated zero sectors for log partition".to_string(),
-        ));
+    if p2_sectors < MIN_LOG_PARTITION_SECTORS {
+        return Err(RouterError::Generic(format!(
+            "Remaining space for log partition is too small ({} sectors, minimum required: {} sectors)",
+            p2_sectors, MIN_LOG_PARTITION_SECTORS
+        )));
     }
     let p2_lba = u32::try_from(start_sector).map_err(|_| {
         RouterError::Generic("Starting sector exceeds 32-bit MBR LBA limit".to_string())
     })?;
     let p2_len = (p2_sectors.min(u32::MAX as u64)) as u32;
+    Ok((p2_lba, p2_len))
+}
+
+fn validate_mbr_for_p2(mbr: &mbrman::MBR, disk_sectors: u64) -> Result<(u32, u32), RouterError> {
+    if (1..=4).any(|idx| mbr[idx].sys == MBR_PART_TYPE_GPT_PROTECTIVE) {
+        return Err(RouterError::Generic(
+            "Refusing to modify GPT protective MBR partition table".to_string(),
+        ));
+    }
+
+    if mbr[2].sectors != 0 || mbr[2].sys != 0 {
+        return Err(RouterError::Generic(format!(
+            "Refusing to overwrite existing MBR partition 2 (type=0x{:02X}, lba={}, sectors={})",
+            mbr[2].sys, mbr[2].starting_lba, mbr[2].sectors
+        )));
+    }
+
+    let (p2_lba, p2_len) = calculate_p2_layout(mbr[1].starting_lba, mbr[1].sectors, disk_sectors)?;
+    let p2_start = p2_lba as u64;
+    let p2_end = p2_start.saturating_add(p2_len as u64);
+
+    for idx in [3usize, 4usize] {
+        let entry = &mbr[idx];
+        if entry.sectors == 0 {
+            continue;
+        }
+        let entry_start = entry.starting_lba as u64;
+        let entry_end = entry_start.saturating_add(entry.sectors as u64);
+        if p2_start < entry_end && entry_start < p2_end {
+            return Err(RouterError::Generic(format!(
+                "Refusing to create MBR partition 2 ({}..{}): overlaps existing partition {} ({}..{})",
+                p2_start, p2_end, idx, entry_start, entry_end
+            )));
+        }
+    }
+
     Ok((p2_lba, p2_len))
 }
 
@@ -125,7 +169,7 @@ fn write_mbr_partition_2(parent_disk: &str) -> Result<(), RouterError> {
     let mut mbr = mbrman::MBR::read_from(&mut disk_file, MBR_SECTOR_SIZE as u32)
         .map_err(|e| RouterError::Generic(format!("Failed to read MBR: {:?}", e)))?;
 
-    let (p2_lba, p2_len) = calculate_p2_layout(mbr[1].starting_lba, mbr[1].sectors, disk_sectors)?;
+    let (p2_lba, p2_len) = validate_mbr_for_p2(&mbr, disk_sectors)?;
 
     mbr[2] = mbrman::MBRPartitionEntry {
         boot: mbrman::BOOT_INACTIVE,
@@ -318,6 +362,66 @@ pub fn mount_boot_partition<S: MountOps>(sys: &S, boot_dev: &str) -> Result<(), 
     Ok(())
 }
 
+fn partition_has_valid_fat(p2_dev: &str) -> Result<bool, RouterError> {
+    let mut file = File::open(p2_dev).map_err(|e| {
+        RouterError::Generic(format!(
+            "Failed to open partition {} to inspect filesystem: {}",
+            p2_dev, e
+        ))
+    })?;
+    Ok(fatfs::FileSystem::new(&mut file, fatfs::FsOptions::new()).is_ok())
+}
+
+fn mount_or_format_log_partition<S: MountOps>(
+    sys: &S,
+    p2_dev_path: &str,
+) -> Result<(), RouterError> {
+    let first_err = match sys.mount(
+        Some(p2_dev_path),
+        "/var/log",
+        "vfat",
+        MsFlags::empty(),
+        None,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if first_err != nix::Error::EINVAL {
+        return Err(RouterError::Generic(format!(
+            "Failed to mount log partition {}: {} (refusing to format on non-EINVAL error)",
+            p2_dev_path, first_err
+        )));
+    }
+
+    if partition_has_valid_fat(p2_dev_path)? {
+        return Err(RouterError::Generic(format!(
+            "Mount of {} failed with EINVAL despite valid FAT header (refusing to format)",
+            p2_dev_path
+        )));
+    }
+
+    warn!(
+        "[init] Log partition {} appears unformatted ({}). Formatting as FAT32 and retrying...",
+        p2_dev_path, first_err
+    );
+    format_partition_as_fat32(p2_dev_path)?;
+
+    sys.mount(
+        Some(p2_dev_path),
+        "/var/log",
+        "vfat",
+        MsFlags::empty(),
+        None,
+    )
+    .map_err(|e| {
+        RouterError::Generic(format!(
+            "Failed to mount log partition after formatting: {}",
+            e
+        ))
+    })
+}
+
 pub fn setup_log_partition<S: MountOps>(
     sys: &S,
     boot_dev: &str,
@@ -329,33 +433,7 @@ pub fn setup_log_partition<S: MountOps>(
         warn!("[init] Warning: failed to create /var/log: {}", e);
     }
 
-    if let Err(e) = sys.mount(
-        Some(&p2_dev_path),
-        "/var/log",
-        "vfat",
-        MsFlags::empty(),
-        None,
-    ) {
-        warn!(
-            "[init] Log partition mount failed: {}. Formatting and retrying...",
-            e
-        );
-        format_partition_as_fat32(&p2_dev_path)?;
-
-        sys.mount(
-            Some(&p2_dev_path),
-            "/var/log",
-            "vfat",
-            MsFlags::empty(),
-            None,
-        )
-        .map_err(|e| {
-            RouterError::Generic(format!(
-                "Failed to mount log partition after formatting: {}",
-                e
-            ))
-        })?;
-    }
+    mount_or_format_log_partition(sys, &p2_dev_path)?;
 
     info!("[init] Log partition mounted successfully on /var/log.");
     // Reopen active log file immediately now that /var/log partition is mounted
@@ -400,7 +478,7 @@ mod tests {
     fn test_calculate_p2_layout_overflow_protection() {
         let p1_start = u32::MAX - 10;
         let p1_sectors = 20;
-        let disk_sectors = (u32::MAX as u64) + 100;
+        let disk_sectors = (u32::MAX as u64) + MIN_LOG_PARTITION_SECTORS + 100;
 
         let res = calculate_p2_layout(p1_start, p1_sectors, disk_sectors);
         assert!(res.is_err());
@@ -409,6 +487,99 @@ mod tests {
                 .to_string()
                 .contains("exceeds 32-bit MBR LBA limit")
         );
+    }
+
+    #[test]
+    fn test_calculate_p2_layout_rejects_zero_p1_start() {
+        let res = calculate_p2_layout(0, 204800, 2_097_152);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("starting LBA 0"));
+    }
+
+    #[test]
+    fn test_calculate_p2_layout_rejects_too_few_remaining_sectors() {
+        let p1_start = 2048;
+        let p1_sectors = 204800;
+        let disk_sectors = (p1_start as u64) + (p1_sectors as u64) + MIN_LOG_PARTITION_SECTORS - 1;
+
+        let res = calculate_p2_layout(p1_start, p1_sectors, disk_sectors);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("too small"));
+    }
+
+    fn make_test_mbr_with_p1(p1_start: u32, p1_sectors: u32, p1_sys: u8) -> mbrman::MBR {
+        let mut mbr = mbrman::MBR::new_from(
+            &mut std::io::Cursor::new(vec![0u8; MBR_SECTOR_SIZE]),
+            MBR_SECTOR_SIZE as u32,
+            [0x11, 0x22, 0x33, 0x44],
+        )
+        .unwrap();
+        mbr[1] = mbrman::MBRPartitionEntry {
+            boot: mbrman::BOOT_ACTIVE,
+            first_chs: mbrman::CHS::empty(),
+            sys: p1_sys,
+            last_chs: mbrman::CHS::empty(),
+            starting_lba: p1_start,
+            sectors: p1_sectors,
+        };
+        mbr
+    }
+
+    #[test]
+    fn test_validate_mbr_for_p2_valid() {
+        let mbr = make_test_mbr_with_p1(2048, 204800, MBR_PART_TYPE_FAT32_LBA);
+        let (p2_lba, p2_len) = validate_mbr_for_p2(&mbr, 524_288).unwrap();
+        assert_eq!(p2_lba, 206_848);
+        assert_eq!(p2_len, 524_288 - 206_848);
+    }
+
+    #[test]
+    fn test_validate_mbr_for_p2_rejects_gpt_protective_mbr() {
+        let mbr = make_test_mbr_with_p1(1, 524_287, MBR_PART_TYPE_GPT_PROTECTIVE);
+        let err = validate_mbr_for_p2(&mbr, 524_288).unwrap_err();
+        assert!(err.to_string().contains("GPT protective MBR"));
+    }
+
+    #[test]
+    fn test_validate_mbr_for_p2_rejects_existing_p2() {
+        let mut mbr = make_test_mbr_with_p1(2048, 204800, MBR_PART_TYPE_FAT32_LBA);
+        mbr[2] = mbrman::MBRPartitionEntry {
+            boot: mbrman::BOOT_INACTIVE,
+            first_chs: mbrman::CHS::empty(),
+            sys: 0x83,
+            last_chs: mbrman::CHS::empty(),
+            starting_lba: 206_848,
+            sectors: 100_000,
+        };
+        let err = validate_mbr_for_p2(&mbr, 524_288).unwrap_err();
+        assert!(err.to_string().contains("existing MBR partition 2"));
+    }
+
+    #[test]
+    fn test_validate_mbr_for_p2_rejects_overlap_with_p3_or_p4() {
+        let mut mbr = make_test_mbr_with_p1(2048, 204800, MBR_PART_TYPE_FAT32_LBA);
+        mbr[3] = mbrman::MBRPartitionEntry {
+            boot: mbrman::BOOT_INACTIVE,
+            first_chs: mbrman::CHS::empty(),
+            sys: 0x83,
+            last_chs: mbrman::CHS::empty(),
+            starting_lba: 400_000,
+            sectors: 100_000,
+        };
+        let err = validate_mbr_for_p2(&mbr, 524_288).unwrap_err();
+        assert!(err.to_string().contains("overlaps existing partition 3"));
+
+        mbr[3] = mbrman::MBRPartitionEntry::empty();
+        mbr[4] = mbrman::MBRPartitionEntry {
+            boot: mbrman::BOOT_INACTIVE,
+            first_chs: mbrman::CHS::empty(),
+            sys: 0x83,
+            last_chs: mbrman::CHS::empty(),
+            starting_lba: 300_000,
+            sectors: 50_000,
+        };
+        let err = validate_mbr_for_p2(&mbr, 524_288).unwrap_err();
+        assert!(err.to_string().contains("overlaps existing partition 4"));
     }
 
     #[test]
@@ -459,5 +630,93 @@ mod tests {
         assert_eq!(calls[0].source.as_deref(), Some("/dev/vda2"));
         assert_eq!(calls[0].target, "/var/log");
         assert_eq!(calls[0].fstype, "vfat");
+    }
+
+    #[test]
+    fn test_mount_or_format_refuses_format_on_non_einval_error() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "trimrouter_p2_non_einval_{}.img",
+            rand::random::<u64>()
+        ));
+        let img_size = (MIN_LOG_PARTITION_SECTORS as usize) * MBR_SECTOR_SIZE;
+        fs::write(&temp_path, vec![0u8; img_size]).unwrap();
+
+        let sys = crate::init::system::mock::MockSystem::new();
+        sys.mount_results.lock().unwrap().push(Err(nix::Error::EIO));
+
+        let err = mount_or_format_log_partition(&sys, temp_path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("non-EINVAL"));
+        assert_eq!(sys.mount_calls.lock().unwrap().len(), 1);
+        assert!(!partition_has_valid_fat(temp_path.to_str().unwrap()).unwrap());
+
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn test_mount_or_format_formats_unformatted_partition_on_einval() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "trimrouter_p2_unformatted_{}.img",
+            rand::random::<u64>()
+        ));
+        let img_size = 16 * 1024 * 1024; // 16 MiB (matches test disk image P2 size)
+        let f = File::create(&temp_path).unwrap();
+        f.set_len(img_size).unwrap();
+        drop(f);
+
+        let sys = crate::init::system::mock::MockSystem::new();
+        {
+            let mut results = sys.mount_results.lock().unwrap();
+            results.push(Err(nix::Error::EINVAL));
+            results.push(Ok(()));
+        }
+
+        mount_or_format_log_partition(&sys, temp_path.to_str().unwrap()).unwrap();
+        assert_eq!(sys.mount_calls.lock().unwrap().len(), 2);
+        assert!(partition_has_valid_fat(temp_path.to_str().unwrap()).unwrap());
+
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn test_mount_or_format_refuses_format_when_valid_fat_exists() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "trimrouter_p2_valid_fat_{}.img",
+            rand::random::<u64>()
+        ));
+        let img_size = 16 * 1024 * 1024;
+        let f = File::create(&temp_path).unwrap();
+        f.set_len(img_size).unwrap();
+        drop(f);
+
+        format_partition_as_fat32(temp_path.to_str().unwrap()).unwrap();
+        {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&temp_path)
+                .unwrap();
+            let fs_vol = fatfs::FileSystem::new(&mut file, fatfs::FsOptions::new()).unwrap();
+            let mut sentinel = fs_vol.root_dir().create_file("SENTINEL.TXT").unwrap();
+            std::io::Write::write_all(&mut sentinel, b"keep-me").unwrap();
+        }
+
+        let sys = crate::init::system::mock::MockSystem::new();
+        sys.mount_results
+            .lock()
+            .unwrap()
+            .push(Err(nix::Error::EINVAL));
+
+        let err = mount_or_format_log_partition(&sys, temp_path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("valid FAT header"));
+        assert_eq!(sys.mount_calls.lock().unwrap().len(), 1);
+
+        let mut file = File::open(&temp_path).unwrap();
+        let fs_vol = fatfs::FileSystem::new(&mut file, fatfs::FsOptions::new()).unwrap();
+        let mut sentinel = fs_vol.root_dir().open_file("SENTINEL.TXT").unwrap();
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut sentinel, &mut buf).unwrap();
+        assert_eq!(buf, "keep-me");
+
+        let _ = fs::remove_file(&temp_path);
     }
 }

@@ -1,5 +1,5 @@
 use crate::logging::{LevelFilter, get_recent_logs, get_ring_buffer_len, subscribe_logs};
-use crate::services::observability::html::DASHBOARD_HTML;
+use crate::services::observability::html::{DASHBOARD_HTML, DASHBOARD_JS};
 use crate::services::observability::status::{
     LogsResponse, ObservabilityReceivers, StatusResponse, collect_status_response,
 };
@@ -7,6 +7,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
+use axum::http::uri::Authority;
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -131,28 +132,33 @@ impl<S: Stream + Unpin> Stream for StreamPermitGuard<S> {
     }
 }
 
-pub fn extract_host_name(host_header: &str) -> &str {
+pub fn extract_host_name(host_header: &str) -> Option<String> {
     let trimmed = host_header.trim();
-    if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        return &trimmed[..=end + 1];
+    if trimmed.is_empty() {
+        return None;
     }
-    if trimmed.matches(':').count() > 1 {
-        return trimmed;
+    let authority = trimmed.parse::<Authority>().ok()?;
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
     }
-    trimmed.split(':').next().unwrap_or("")
+    let expected = match authority.port() {
+        Some(port) => format!("{}:{}", host, port.as_str()),
+        None => host.to_string(),
+    };
+    if trimmed != expected {
+        return None;
+    }
+    Some(host.to_string())
 }
 
 pub fn is_allowed_host(host_header: &str, lan_ip: &str) -> bool {
-    let host = extract_host_name(host_header);
-    if host.is_empty() {
+    let Some(host) = extract_host_name(host_header) else {
         return false;
-    }
+    };
 
     if host.eq_ignore_ascii_case("localhost")
         || host == "127.0.0.1"
-        || host == "::1"
         || host == "[::1]"
         || host.eq_ignore_ascii_case("router.lan")
         || host.eq_ignore_ascii_case("router")
@@ -195,7 +201,7 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';",
         ),
     );
     headers.insert(
@@ -250,6 +256,7 @@ impl HttpServer {
 pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(handle_dashboard))
+        .route("/dashboard.js", get(handle_dashboard_js))
         .route("/api/status", get(handle_status))
         .route("/api/logs", get(handle_logs))
         .route("/api/logs/stream", get(handle_logs_stream))
@@ -264,6 +271,16 @@ pub fn create_router(state: AppState) -> Router {
 
 async fn handle_dashboard() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
+}
+
+async fn handle_dashboard_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        DASHBOARD_JS,
+    )
 }
 
 async fn handle_status(State(state): State<AppState>) -> Json<StatusResponse> {
@@ -493,7 +510,29 @@ mod tests {
         assert!(headers_buf.contains("x-frame-options: DENY"));
         assert!(headers_buf.contains("x-content-type-options: nosniff"));
         assert!(headers_buf.contains("content-security-policy"));
+        assert!(headers_buf.contains("script-src 'self';"));
+        assert!(!headers_buf.contains("script-src 'self' 'unsafe-inline'"));
         assert!(headers_buf.contains("referrer-policy: no-referrer"));
+
+        // 6b. Test /dashboard.js serves external script cleanly
+        let mut client_js = TcpStream::connect(addr).await.unwrap();
+        client_js
+            .write_all(b"GET /dashboard.js HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reader_js = BufReader::new(client_js);
+        let mut js_headers = String::new();
+        loop {
+            let mut line = String::new();
+            if reader_js.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            js_headers.push_str(&line);
+        }
+        assert!(js_headers.contains("200 OK"));
+        assert!(js_headers.contains("content-type: application/javascript; charset=utf-8"));
+        assert!(!DASHBOARD_HTML.contains("onclick="));
+        assert!(!DASHBOARD_JS.contains("innerHTML"));
 
         // 7. Test Invalid Host Header Rejected (DNS Rebinding Mitigation)
         let mut client7 = TcpStream::connect(addr).await.unwrap();
@@ -517,7 +556,6 @@ mod tests {
         assert!(is_allowed_host("localhost:80", lan_ip));
         assert!(is_allowed_host("127.0.0.1", lan_ip));
         assert!(is_allowed_host("127.0.0.1:8080", lan_ip));
-        assert!(is_allowed_host("::1", lan_ip));
         assert!(is_allowed_host("[::1]", lan_ip));
         assert!(is_allowed_host("[::1]:80", lan_ip));
         assert!(is_allowed_host("router.lan", lan_ip));
@@ -531,6 +569,14 @@ mod tests {
         assert!(!is_allowed_host("attacker.com", lan_ip));
         assert!(!is_allowed_host("evil.router.lan", lan_ip));
         assert!(!is_allowed_host("192.168.1.2", lan_ip));
+        // Malformed Host headers that must be rejected (RFC 9110 §7.2)
+        assert!(!is_allowed_host("::1", lan_ip));
+        assert!(!is_allowed_host("[::1].evil.com", lan_ip));
+        assert!(!is_allowed_host("[::1]:junk", lan_ip));
+        assert!(!is_allowed_host("192.168.1.1:junk", lan_ip));
+        assert!(!is_allowed_host("router.lan:", lan_ip));
+        assert!(!is_allowed_host("router.lan:99999", lan_ip));
+        assert!(!is_allowed_host("evil@localhost", lan_ip));
     }
 
     #[tokio::test]

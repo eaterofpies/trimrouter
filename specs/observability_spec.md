@@ -41,7 +41,8 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
 
 | Path | Method | Content-Type | Description |
 | :--- | :--- | :--- | :--- |
-| `/` | `GET` | `text/html` | Embedded, single-file HTML/CSS/JS status dashboard |
+| `/` | `GET` | `text/html` | Embedded HTML/CSS status dashboard |
+| `/dashboard.js` | `GET` | `application/javascript` | Embedded dashboard client script (loaded via `script-src 'self'`) |
 | `/api/status` | `GET` | `application/json` | Snapshot of system health, network interfaces, and services |
 | `/api/logs` | `GET` | `application/json` | Returns the recent lines from the in-memory log ring buffer |
 | `/api/logs/stream` | `GET` | `text/event-stream` | Live real-time log stream via Server-Sent Events (SSE) |
@@ -134,16 +135,16 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
    * Incoming traffic on the WAN interface targeting port `80` is rejected by the Netfilter default-drop rule.
    * The HTTP server binds to the LAN interface using `SO_BINDTODEVICE` and the active LAN gateway IP address, supervised directly by the `LanManager` to migrate seamlessly across subnet shifts.
 2. **Host Header Validation (DNS Rebinding Mitigation)**:
-   * Every incoming HTTP request must include a valid `Host` header matching allowed router hostnames (`router.lan`, `router`, `router.local`), local loopback addresses (`localhost`, `127.0.0.1`, `::1`), or the current LAN gateway IP address.
+   * Every incoming HTTP request must include a valid RFC 9110 `Host` header (parsed via `http::uri::Authority`, forbidding userinfo and invalid/empty ports) matching allowed router hostnames (`router.lan`, `router`, `router.local`), local loopback addresses (`localhost`, `127.0.0.1`, `[::1]`), or the current LAN gateway IP address.
    * Requests with unauthorized or foreign `Host` headers are rejected with `HTTP 400 Bad Request`.
 3. **HTTP Security Headers**:
    * All HTTP responses include standard defensive headers:
      * `X-Frame-Options: DENY` (clickjacking defense).
      * `X-Content-Type-Options: nosniff` (MIME sniffing mitigation).
-     * `Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';`
+     * `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';`
      * `Referrer-Policy: no-referrer`
-4. **HTML Sanitization (XSS Prevention)**:
-   * Dynamic fields rendered into the dashboard DOM (such as DHCP hostnames, IP addresses, MAC addresses, and log message payloads) are strictly HTML-escaped before insertion into innerHTML or table rows.
+4. **DOM Construction & XSS Prevention**:
+   * Dynamic fields rendered into the dashboard DOM (such as DHCP hostnames, IP addresses, MAC addresses, and log message payloads) are constructed exclusively via `document.createElement` and `.textContent` (no `innerHTML` sinks or inline `onclick` handlers), with log-level CSS classes restricted to a strict allowlist (`INFO`, `WARN`, `ERROR`, `DEBUG`, `TRACE`).
 5. **Connection & Concurrency Limits**:
    * **Maximum Concurrent HTTP Connections**: 16.
    * **Maximum Global Concurrent Live Log Streams (SSE)**: 4.

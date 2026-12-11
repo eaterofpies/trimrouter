@@ -2,6 +2,9 @@
 
 use dhcproto::v4::{DhcpOption, Message, MessageType, Opcode};
 use dhcproto::{Decodable, Encodable, Encoder};
+use hickory_proto::op::{Message as DnsMessage, OpCode as DnsOpCode, ResponseCode};
+use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 use pnet::packet::arp::{ArpHardwareTypes, MutableArpPacket};
 use pnet::packet::ethernet::{EtherTypes, MutableEthernetPacket};
 use pnet::packet::icmp::echo_reply::MutableEchoReplyPacket;
@@ -196,6 +199,8 @@ async fn main() {
                                 let _ = env.lan_cmd_tx.send("TRIGGER_FORWARDED_NAT_TEST".to_string()).await;
                             } else if line.contains("[test-control] TRIGGER_PORT_FORWARDING_TEST") {
                                 let _ = env.wan_cmd_tx.send("TRIGGER_PORT_FORWARDING_TEST".to_string()).await;
+                            } else if line.contains("[test-control] TRIGGER_UNSOLICITED_WAN_FORWARD_TEST") {
+                                let _ = env.wan_cmd_tx.send("TRIGGER_UNSOLICITED_WAN_FORWARD_TEST".to_string()).await;
                             } else if line.contains("[test-control] TRIGGER_DNS_CLIENT_TEST") {
                                 let _ = env.lan_cmd_tx.send("TRIGGER_DNS_CLIENT_TEST".to_string()).await;
                             } else if line.contains("[test-control] SUITE_PASSED") {
@@ -447,16 +452,6 @@ async fn startup_stage() -> TestEnv {
                 "virt".to_string(),
                 "-cpu".to_string(),
                 "cortex-a53".to_string(),
-            ],
-        )
-    } else if test_arch == "armhf" {
-        (
-            "qemu-system-arm",
-            vec![
-                "-M".to_string(),
-                "virt".to_string(),
-                "-cpu".to_string(),
-                "cortex-a7".to_string(),
             ],
         )
     } else {
@@ -898,6 +893,21 @@ async fn handle_port_forwarding_wan_traffic(mock: &mut UnixStreamMock, client_ma
     let _ = mock.send_frame(&pkt).await;
 }
 
+async fn handle_unsolicited_wan_forward_traffic(mock: &mut UnixStreamMock, client_mac: MacAddr) {
+    println!("[isp-test] Sending unsolicited WAN packet directly to LAN host 192.168.1.2:9999...");
+    let pkt = packet::build_raw_packet(
+        MOCK_SERVER_MAC,
+        client_mac,
+        MOCK_SERVER_IP,
+        Ipv4Addr::new(192, 168, 1, 2),
+        54322,
+        9999,
+        b"UNSOLICITED_WAN_FORWARD_TEST",
+    )
+    .expect("valid unsolicited forward test packet");
+    let _ = mock.send_frame(&pkt).await;
+}
+
 struct WanUdpPacket<'a> {
     client_mac: MacAddr,
     src_ip: Ipv4Addr,
@@ -905,6 +915,44 @@ struct WanUdpPacket<'a> {
     src_port: u16,
     dest_port: u16,
     payload: &'a [u8],
+}
+
+fn build_mock_wan_dns_reply(query_payload: &[u8]) -> Vec<u8> {
+    if query_payload.len() >= 2 && query_payload[2..] == DNS_QUERY[2..] {
+        let mut response_payload = DNS_RESPONSE.to_vec();
+        response_payload[0] = query_payload[0];
+        response_payload[1] = query_payload[1];
+        return response_payload;
+    }
+
+    if let Ok(query) = DnsMessage::from_bytes(query_payload)
+        && let Some(question) = query.queries.first()
+    {
+        let mut response = DnsMessage::response(query.id, DnsOpCode::Query);
+        response.metadata.recursion_desired = query.recursion_desired;
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = ResponseCode::NoError;
+        response.add_query(question.clone());
+        if question.query_type() == RecordType::A {
+            response.add_answer(Record::from_rdata(
+                question.name().clone(),
+                300,
+                RData::A(A(Ipv4Addr::new(8, 8, 8, 8))),
+            ));
+        }
+        let mut encoded = Vec::new();
+        let mut encoder = BinEncoder::new(&mut encoded);
+        if response.emit(&mut encoder).is_ok() {
+            return encoded;
+        }
+    }
+
+    let mut response_payload = DNS_RESPONSE.to_vec();
+    if query_payload.len() >= 2 {
+        response_payload[0] = query_payload[0];
+        response_payload[1] = query_payload[1];
+    }
+    response_payload
 }
 
 async fn process_wan_dns_query(
@@ -923,11 +971,7 @@ async fn process_wan_dns_query(
         let _ = verification_tx.send("DNS_VERIFIED".to_string()).await;
     }
 
-    let mut response_payload = DNS_RESPONSE.to_vec();
-    if pkt.payload.len() >= 2 {
-        response_payload[0] = pkt.payload[0];
-        response_payload[1] = pkt.payload[1];
-    }
+    let response_payload = build_mock_wan_dns_reply(pkt.payload);
 
     println!(
         "[isp-test] Sending DNS Reply to {}:{} from {}:{} with client MAC: {}",
@@ -1099,6 +1143,8 @@ async fn run_mock_wan_isp(
                         handle_spoofed_internal_wan_traffic(&mut mock, &verification_tx, client_mac).await;
                     } else if cmd_str == "TRIGGER_PORT_FORWARDING_TEST" {
                         handle_port_forwarding_wan_traffic(&mut mock, client_mac).await;
+                    } else if cmd_str == "TRIGGER_UNSOLICITED_WAN_FORWARD_TEST" {
+                        handle_unsolicited_wan_forward_traffic(&mut mock, client_mac).await;
                     } else if cmd_str == "SIMULATE_DNS_OUTAGE" {
                         println!("[isp-test] Simulating upstream DNS outage.");
                         dns_outage_active = true;
@@ -1804,6 +1850,21 @@ async fn process_lan_udp_dnat(
         )
         .expect("valid confirm pkt");
         let _ = mock.send_frame(&confirm_pkt).await;
+    } else if dest_port == 9999 && payload == b"UNSOLICITED_WAN_FORWARD_TEST" {
+        println!(
+            "[lan-client] SECURITY FAILURE: Received unsolicited WAN-forwarded packet on port 9999!"
+        );
+        let leak_pkt = packet::build_raw_packet(
+            client_mac,
+            MacAddr(0x52, 0x54, 0x00, 0x12, 0x34, 0x57), // router's LAN MAC
+            Ipv4Addr::new(192, 168, 1, 2),
+            Ipv4Addr::new(192, 168, 1, 1),
+            9999,
+            23460,
+            b"FORWARD_LEAK_DETECTED",
+        )
+        .expect("valid leak notification pkt");
+        let _ = mock.send_frame(&leak_pkt).await;
     }
 }
 

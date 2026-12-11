@@ -1,20 +1,33 @@
 use crate::init::watchdog::{HeartbeatSender, MonitoredService, send_service_heartbeat};
 use crate::services::DNS_FORWARDER_SERVICE_NAME;
+use crate::services::dns_forwarder::{
+    DNS_HEADER_SIZE, UPSTREAM_TCP_TIMEOUT, get_upstream_resolvers, read_tcp_dns_message,
+    write_tcp_dns_message,
+};
 use crate::services::ipc::{
     DnsParentToWorkerMsg, DnsWorkerToParentMsg, IpcEndpoint, LocalHostEvent, LocalHostReceiver,
     create_ipc_channel,
 };
 use crate::services::observability::{DnsStatsSender, null_dns_stats_sender};
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
-use crate::services::utils::{DNS_PORT, WanLeaseReceiver, terminate_worker};
-use log::{error, info};
+use crate::services::utils::{
+    DNS_PORT, WanLeaseReceiver, is_valid_upstream_resolver, terminate_worker,
+};
+use log::{error, info, warn};
 use std::collections::HashMap;
 use std::io::Error as IoError;
-use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::net::TcpStream as TokioTcpStream;
+use tokio::sync::mpsc::{Sender as MpscSender, channel as mpsc_channel};
 use tokio::sync::watch::Receiver;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
+
+const MAX_CONCURRENT_UPSTREAM_TCP_QUERIES: usize = 16;
+const MAX_UPSTREAM_TCP_QUERY_BYTES: usize = 4096;
+const TCP_REPLY_CHANNEL_CAPACITY: usize = MAX_CONCURRENT_UPSTREAM_TCP_QUERIES * 2;
 
 #[derive(Clone)]
 struct LocalHostsState {
@@ -151,9 +164,18 @@ async fn run_parent_dns_monitor(
     }
 
     // 3. Reactive supervisor loop
+    let tcp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_TCP_QUERIES));
+    let (tcp_reply_tx, mut tcp_reply_rx) =
+        mpsc_channel::<DnsParentToWorkerMsg>(TCP_REPLY_CHANNEL_CAPACITY);
+
     while !*params.shutdown_rx.borrow() {
         tokio::select! {
             _ = params.shutdown_rx.changed() => break,
+            Some(reply_msg) = tcp_reply_rx.recv() => {
+                if let Err(e) = ipc.send(&reply_msg).await {
+                    error!("[dns-forwarder-parent] Failed to send UpstreamTcpReply: {}", e);
+                }
+            }
             ipc_msg = ipc.recv() => {
                 match ipc_msg {
                     Ok(Some(DnsWorkerToParentMsg::Heartbeat { stats })) => {
@@ -162,6 +184,20 @@ async fn run_parent_dns_monitor(
                             MonitoredService::DnsForwarder,
                         );
                         let _ = params.stats_tx.send(stats);
+                    }
+                    Ok(Some(DnsWorkerToParentMsg::UpstreamTcpQuery {
+                        request_id,
+                        server,
+                        query,
+                    })) => {
+                        spawn_upstream_tcp_relay(
+                            request_id,
+                            server,
+                            query,
+                            &last_dns_servers,
+                            &tcp_semaphore,
+                            &tcp_reply_tx,
+                        );
                     }
                     Ok(None) | Err(_) => {
                         info!("[dns-forwarder-parent] Worker closed IPC. Shutting down monitor.");
@@ -212,6 +248,84 @@ async fn run_parent_dns_monitor(
     }
 
     terminate_worker(params.child_pid).await;
+}
+
+fn validate_upstream_tcp_target(
+    server: Ipv4Addr,
+    active_servers: &[Ipv4Addr],
+) -> Result<(), String> {
+    let allowed = get_upstream_resolvers(active_servers);
+    if !is_valid_upstream_resolver(server) || !allowed.contains(&server) {
+        return Err(format!(
+            "Target {} is not an active upstream DNS resolver",
+            server
+        ));
+    }
+    Ok(())
+}
+
+async fn relay_upstream_tcp_query(
+    dest: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if !(DNS_HEADER_SIZE..=MAX_UPSTREAM_TCP_QUERY_BYTES).contains(&query.len()) {
+        return Err(format!("Invalid DNS query length: {}", query.len()));
+    }
+
+    let mut stream = tokio::time::timeout(timeout, TokioTcpStream::connect(dest))
+        .await
+        .map_err(|_| "Upstream TCP connect timed out".to_string())?
+        .map_err(|e| format!("Upstream TCP connect failed: {}", e))?;
+
+    tokio::time::timeout(timeout, write_tcp_dns_message(&mut stream, query))
+        .await
+        .map_err(|_| "Upstream TCP write timed out".to_string())?
+        .map_err(|e| format!("Upstream TCP write failed: {}", e))?;
+
+    let (mut reader, _) = stream.into_split();
+    read_tcp_dns_message(&mut reader, timeout)
+        .await
+        .ok_or_else(|| "Failed to read upstream TCP DNS reply".to_string())
+}
+
+fn spawn_upstream_tcp_relay(
+    request_id: u64,
+    server: Ipv4Addr,
+    query: Vec<u8>,
+    active_servers: &[Ipv4Addr],
+    semaphore: &Arc<Semaphore>,
+    reply_tx: &MpscSender<DnsParentToWorkerMsg>,
+) {
+    if let Err(reason) = validate_upstream_tcp_target(server, active_servers) {
+        warn!(
+            "[dns-forwarder-parent] Rejecting upstream TCP query {} from worker: {}",
+            request_id, reason
+        );
+        let _ = reply_tx.try_send(DnsParentToWorkerMsg::UpstreamTcpReply {
+            request_id,
+            reply: Err(reason),
+        });
+        return;
+    }
+
+    let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+        let _ = reply_tx.try_send(DnsParentToWorkerMsg::UpstreamTcpReply {
+            request_id,
+            reply: Err("Upstream TCP relay concurrency limit reached".to_string()),
+        });
+        return;
+    };
+
+    let tx = reply_tx.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let dest = SocketAddr::new(IpAddr::V4(server), DNS_PORT);
+        let reply = relay_upstream_tcp_query(dest, &query, UPSTREAM_TCP_TIMEOUT).await;
+        let _ = tx
+            .send(DnsParentToWorkerMsg::UpstreamTcpReply { request_id, reply })
+            .await;
+    });
 }
 
 async fn update_upstream_resolvers(
@@ -329,5 +443,113 @@ mod tests {
             received,
             Some(DnsParentToWorkerMsg::SetUpstreamResolvers { servers })
         );
+    }
+
+    #[test]
+    fn test_validate_upstream_tcp_target() {
+        let active = vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)];
+        assert!(validate_upstream_tcp_target(Ipv4Addr::new(1, 1, 1, 1), &active).is_ok());
+        assert!(validate_upstream_tcp_target(Ipv4Addr::new(9, 9, 9, 9), &active).is_ok());
+
+        // Non-active external IP must be rejected
+        assert!(validate_upstream_tcp_target(Ipv4Addr::new(8, 8, 8, 8), &active).is_err());
+        // Loopback / unspecified must always be rejected even if somehow listed
+        assert!(validate_upstream_tcp_target(Ipv4Addr::LOCALHOST, &[Ipv4Addr::LOCALHOST]).is_err());
+        // Empty active list falls back to 8.8.8.8
+        assert!(validate_upstream_tcp_target(Ipv4Addr::new(8, 8, 8, 8), &[]).is_ok());
+        assert!(validate_upstream_tcp_target(Ipv4Addr::new(1, 1, 1, 1), &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_relay_upstream_tcp_query_roundtrip_and_bounds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let expected_query = vec![0x12u8; 32];
+        let expected_reply = vec![0x34u8; 64];
+        let reply_for_server = expected_reply.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_tcp_dns_message(&mut stream, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(req, vec![0x12u8; 32]);
+            write_tcp_dns_message(&mut stream, &reply_for_server)
+                .await
+                .unwrap();
+        });
+
+        let got = relay_upstream_tcp_query(addr, &expected_query, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(got, expected_reply);
+        server_task.await.unwrap();
+
+        // Reject query shorter than DNS header or larger than max query bytes
+        assert!(
+            relay_upstream_tcp_query(addr, &[0u8; 4], Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            relay_upstream_tcp_query(
+                addr,
+                &vec![0u8; MAX_UPSTREAM_TCP_QUERY_BYTES + 1],
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spawn_upstream_tcp_relay_rejects_unauthorized_server_and_semaphore_limit() {
+        let active = vec![Ipv4Addr::new(1, 1, 1, 1)];
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (tx, mut rx) = mpsc_channel(8);
+
+        // Unauthorized server is rejected immediately without spawning
+        spawn_upstream_tcp_relay(
+            7,
+            Ipv4Addr::new(192, 168, 1, 10),
+            vec![0u8; 24],
+            &active,
+            &semaphore,
+            &tx,
+        );
+        let msg = rx.recv().await.unwrap();
+        match msg {
+            DnsParentToWorkerMsg::UpstreamTcpReply {
+                request_id,
+                reply: Err(reason),
+            } => {
+                assert_eq!(request_id, 7);
+                assert!(reason.contains("not an active upstream DNS resolver"));
+            }
+            other => panic!("Unexpected IPC reply: {:?}", other),
+        }
+
+        // Saturated semaphore rejects immediately without spawning
+        let _held = semaphore.clone().acquire_owned().await.unwrap();
+        spawn_upstream_tcp_relay(
+            8,
+            Ipv4Addr::new(1, 1, 1, 1),
+            vec![0u8; 24],
+            &active,
+            &semaphore,
+            &tx,
+        );
+        let msg = rx.recv().await.unwrap();
+        match msg {
+            DnsParentToWorkerMsg::UpstreamTcpReply {
+                request_id,
+                reply: Err(reason),
+            } => {
+                assert_eq!(request_id, 8);
+                assert!(reason.contains("concurrency limit"));
+            }
+            other => panic!("Unexpected IPC reply: {:?}", other),
+        }
     }
 }

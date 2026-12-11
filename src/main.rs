@@ -1,5 +1,4 @@
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
-    trimrouter::modes::run(args).await;
+    trimrouter::modes::run(args);
 }

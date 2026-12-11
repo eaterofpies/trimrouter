@@ -4,28 +4,54 @@ use crate::services::{
     SNTP_CLIENT_SERVICE_NAME, dhcp_client, dhcp_server, dns_forwarder, sntp_client,
 };
 use log::error;
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::process::exit;
 
-async fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, std::io::Error)> {
+const MIN_WORKER_CLOSE_FD: RawFd = 3;
+
+/// Closes any inherited file descriptors >= 3 not explicitly owned by `service`
+/// (including pre-`F_DUPFD_CLOEXEC` descriptors and any leaked FDs) before sandboxing.
+fn close_unexpected_fds(service: &WorkerService) {
+    let keep: HashSet<RawFd> = service
+        .child_fds()
+        .iter()
+        .map(|fd| fd.as_raw_fd())
+        .collect();
+    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let to_close: Vec<RawFd> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<RawFd>().ok())
+        .filter(|&fd| fd >= MIN_WORKER_CLOSE_FD && !keep.contains(&fd))
+        .collect();
+    for fd in to_close {
+        // SAFETY: `fd` is not in `keep` (owned by `service`) and not stdio (`0..=2`);
+        // closing unexpected descriptors before sandboxing prevents FD leaks.
+        let _ = unsafe { libc::close(fd) };
+    }
+}
+
+fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, std::io::Error)> {
+    close_unexpected_fds(&service);
     match service {
         WorkerService::SntpClient {
             ipc_fd,
             ntp_socket_fd,
         } => sntp_client::run_sntp_client_worker(ipc_fd.into(), ntp_socket_fd.into())
-            .await
             .map_err(|e| (SNTP_CLIENT_SERVICE_NAME, e)),
         WorkerService::DhcpClient {
             ipc_fd,
             wan_interface,
         } => dhcp_client::run_dhcp_client_worker(ipc_fd.into(), wan_interface)
-            .await
             .map_err(|e| (DHCP_CLIENT_SERVICE_NAME, e)),
         WorkerService::DhcpServer {
             ipc_fd,
             wan_interface,
             lan_ip,
         } => dhcp_server::run_dhcp_server_worker(ipc_fd.into(), wan_interface, lan_ip)
-            .await
             .map_err(|e| (DHCP_SERVER_SERVICE_NAME, e)),
         WorkerService::DnsForwarder {
             ipc_fd,
@@ -38,14 +64,13 @@ async fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, st
             upstream_socket_fd.into(),
             dns_tcp_listener_fd.into(),
         )
-        .await
         .map_err(|e| (DNS_FORWARDER_SERVICE_NAME, e)),
     }
 }
 
-pub async fn run_worker(service: WorkerService) {
+pub fn run_worker(service: WorkerService) {
     crate::logging::init_early_logging();
-    if let Err((name, e)) = dispatch_worker(service).await {
+    if let Err((name, e)) = dispatch_worker(service) {
         error!("[{}-worker] ERROR: {}", name, e);
         crate::logging::flush();
         exit(1);

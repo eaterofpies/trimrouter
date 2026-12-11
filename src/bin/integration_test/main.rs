@@ -24,18 +24,25 @@ mod observability;
 mod sntp;
 mod supervisor;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_modprobe = args.first().is_some_and(|arg0| arg0.contains("modprobe"))
         || args.get(1).is_some_and(|arg1| arg1 == "modprobe");
     let is_worker = args.get(1).is_some_and(|arg1| arg1 == "worker");
 
     if is_modprobe || is_worker {
-        trimrouter::modes::run(args).await;
+        trimrouter::modes::run(args);
         std::process::exit(0);
     }
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to create Tokio runtime for integration test");
+    rt.block_on(run_integration_suite());
+}
+
+async fn run_integration_suite() {
     // 1. Redirect console output for PID 1
     let sys = Arc::new(RealSystem);
     if sys.getpid() == Pid::from_raw(1)
@@ -336,6 +343,17 @@ async fn main() {
             }
             Err(e) => {
                 std::println!("[test-control] TEST_FAILED dnat_port_forwarding {}", e);
+                failed += 1;
+            }
+        }
+        // Test 4c: Firewall Unsolicited WAN-to-LAN Forward Drop
+        match firewall::test_firewall_wan_forward_drop().await {
+            Ok(_) => {
+                std::println!("[test-control] TEST_PASSED firewall_wan_forward_drop");
+                passed += 1;
+            }
+            Err(e) => {
+                std::println!("[test-control] TEST_FAILED firewall_wan_forward_drop {}", e);
                 failed += 1;
             }
         }

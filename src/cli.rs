@@ -50,9 +50,29 @@ impl AsFd for CliFd {
     }
 }
 
+const MIN_INHERITED_FD: RawFd = 3;
+
 fn parse_cli_fd(s: &str) -> Result<CliFd, String> {
     let fd_num = s.parse::<RawFd>().map_err(|e| e.to_string())?;
-    Ok(CliFd(unsafe { OwnedFd::from_raw_fd(fd_num) }))
+    if fd_num < MIN_INHERITED_FD {
+        return Err(format!(
+            "invalid inherited file descriptor {}: must be >= {}",
+            fd_num, MIN_INHERITED_FD
+        ));
+    }
+    // Duplicate to a fresh CLOEXEC descriptor so ownership is strictly unique and
+    // closed/invalid FD numbers are rejected with EBADF instead of causing UB.
+    // SAFETY: `fd_num >= 3`; `F_DUPFD_CLOEXEC` validates liveness and returns a brand-new FD.
+    let dup_fd = unsafe { libc::fcntl(fd_num, libc::F_DUPFD_CLOEXEC, MIN_INHERITED_FD) };
+    if dup_fd < 0 {
+        return Err(format!(
+            "invalid or closed file descriptor {}: {}",
+            fd_num,
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `dup_fd` is a newly created, open, exclusively owned descriptor (>= 3).
+    Ok(CliFd(unsafe { OwnedFd::from_raw_fd(dup_fd) }))
 }
 
 #[derive(Parser, Debug)]
@@ -385,6 +405,12 @@ mod tests {
     #[test]
     fn test_parse_cli_fd_invalid() {
         assert!(parse_cli_fd("not-a-number").is_err());
+        assert!(parse_cli_fd("-1").is_err());
+        assert!(parse_cli_fd("-42").is_err());
+        assert!(parse_cli_fd("0").is_err());
+        assert!(parse_cli_fd("1").is_err());
+        assert!(parse_cli_fd("2").is_err());
+        assert!(parse_cli_fd("999999").is_err());
     }
 
     #[test]

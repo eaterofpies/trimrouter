@@ -5,7 +5,7 @@ use dhcproto::{Decodable, Decoder};
 use futures_util::TryStreamExt;
 use libc::{SO_ATTACH_FILTER, SOL_SOCKET, sock_filter, sock_fprog, socklen_t};
 use log::{info, warn};
-use nix::unistd::{Gid, Uid, setgid, setuid};
+use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
 use pktbaffle::{LinkType, Program, Target, compile};
 use pnet::packet::Packet;
 use pnet::packet::ethernet::EthernetPacket;
@@ -25,6 +25,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
+use tokio::runtime::Builder;
 
 pub const CHROOT_JAIL_PATH: &str = "/run/empty";
 pub const NOBODY_UID: u32 = 65534;
@@ -182,6 +183,23 @@ pub async fn get_interface_mac(ifname: &str) -> Result<MacAddr, String> {
     })
 }
 
+pub fn read_interface_mac_sync(ifname: &str) -> Result<MacAddr, std::io::Error> {
+    if ifname.is_empty() || ifname.contains('/') || ifname.contains("..") || ifname.contains('\0') {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("Invalid interface name: {}", ifname),
+        ));
+    }
+    let path = format!("/sys/class/net/{}/address", ifname);
+    let mac_str = fs::read_to_string(&path)?;
+    mac_str.trim().parse::<MacAddr>().map_err(|e| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Invalid MAC address in {}: {}", path, e),
+        )
+    })
+}
+
 pub fn compile_dhcp_bpf_filter(target_port: u16) -> Result<Program, std::io::Error> {
     let filter_expr = format!("ip and udp dst port {}", target_port);
     compile(&filter_expr, LinkType::Ethernet, Target::Classic)
@@ -190,11 +208,25 @@ pub fn compile_dhcp_bpf_filter(target_port: u16) -> Result<Program, std::io::Err
 
 pub fn attach_dhcp_bpf_filter(fd: RawFd, target_port: u16) -> Result<(), std::io::Error> {
     let prog = compile_dhcp_bpf_filter(target_port)?;
-    let insns = prog.instructions();
+    let mut filters: Vec<sock_filter> = prog
+        .instructions()
+        .iter()
+        .map(|insn| sock_filter {
+            code: insn.code,
+            jt: insn.jt,
+            jf: insn.jf,
+            k: insn.k,
+        })
+        .collect();
+    let len = u16::try_from(filters.len()).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidInput, "BPF filter exceeds u16 length")
+    })?;
     let mut sock_prog = sock_fprog {
-        len: insns.len() as u16,
-        filter: insns.as_ptr() as *const sock_filter as *mut sock_filter,
+        len,
+        filter: filters.as_mut_ptr(),
     };
+    // SAFETY: `sock_prog` points to the live `filters` buffer of length `len` for the
+    // duration of `setsockopt(SO_ATTACH_FILTER)`.
     let ret = unsafe {
         libc::setsockopt(
             fd,
@@ -321,8 +353,9 @@ pub struct RawPacketSocket {
 
 impl RawPacketSocket {
     pub fn from_socket(std_sock: Socket) -> Result<Self, std::io::Error> {
-        // SAFETY: `Socket` owns a valid, open file descriptor for its entire lifetime
-        // and never replaces or closes it until dropped.
+        std_sock.set_nonblocking(true)?;
+        // SAFETY: `Socket` owns a valid, open, non-blocking file descriptor for its
+        // entire lifetime and never replaces or closes it until dropped.
         let socket = unsafe { AsyncFd::register(std_sock) }?;
         Ok(Self { socket })
     }
@@ -401,10 +434,7 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_clone,
     #[cfg(target_arch = "x86_64")]
     libc::SYS_clone3,
-    #[cfg(not(target_arch = "arm"))]
     libc::SYS_mmap,
-    #[cfg(target_arch = "arm")]
-    libc::SYS_mmap2,
     libc::SYS_mprotect,
     libc::SYS_munmap,
     libc::SYS_brk,
@@ -459,39 +489,56 @@ pub fn apply_seccomp() -> Result<(), std::io::Error> {
     .map_err(std::io::Error::other)?;
 
     let prog: BpfProgram = filter.try_into().map_err(std::io::Error::other)?;
-    seccompiler::apply_filter(&prog).map_err(std::io::Error::other)?;
+    seccompiler::apply_filter_all_threads(&prog).map_err(std::io::Error::other)?;
 
     Ok(())
 }
 
 pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), std::io::Error> {
     fs::create_dir_all(CHROOT_JAIL_PATH)?;
-    let metadata = fs::metadata(CHROOT_JAIL_PATH)?;
-    let mut perms = metadata.permissions();
+    let sym_meta = fs::symlink_metadata(CHROOT_JAIL_PATH)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("Chroot jail '{}' is not a real directory", CHROOT_JAIL_PATH),
+        ));
+    }
+    let mut perms = sym_meta.permissions();
     perms.set_mode(0o555);
     fs::set_permissions(CHROOT_JAIL_PATH, perms)?;
 
     let chroot_path = std::ffi::CString::new(CHROOT_JAIL_PATH).map_err(std::io::Error::other)?;
+    // SAFETY: `chroot_path` is a valid NUL-terminated C string pointing to a verified directory.
     let res = unsafe { libc::chroot(chroot_path.as_ptr()) };
     if res != 0 {
         return Err(std::io::Error::last_os_error());
     }
 
     let chdir_path = std::ffi::CString::new("/").map_err(std::io::Error::other)?;
+    // SAFETY: `chdir_path` is a valid NUL-terminated C string (`"/"`).
     let res = unsafe { libc::chdir(chdir_path.as_ptr()) };
     if res != 0 {
         return Err(std::io::Error::last_os_error());
     }
 
     caps::clear(None, caps::CapSet::Bounding).map_err(std::io::Error::other)?;
+    caps::clear(None, caps::CapSet::Ambient).map_err(std::io::Error::other)?;
 
-    setgid(Gid::from_raw(gid)).map_err(std::io::Error::other)?;
-
-    setuid(Uid::from_raw(uid)).map_err(std::io::Error::other)?;
+    let target_gid = Gid::from_raw(gid);
+    let target_uid = Uid::from_raw(uid);
+    setgroups(&[]).map_err(std::io::Error::other)?;
+    setresgid(target_gid, target_gid, target_gid).map_err(std::io::Error::other)?;
+    setresuid(target_uid, target_uid, target_uid).map_err(std::io::Error::other)?;
 
     caps::clear(None, caps::CapSet::Inheritable).map_err(std::io::Error::other)?;
     caps::clear(None, caps::CapSet::Effective).map_err(std::io::Error::other)?;
     caps::clear(None, caps::CapSet::Permitted).map_err(std::io::Error::other)?;
+
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` takes `(1, 0, 0, 0)` and cannot cause memory unsafety.
+    let nnp = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if nnp != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
 
     apply_seccomp()?;
 
@@ -500,10 +547,14 @@ pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), std::io::Error> {
 
 /// Runs an asynchronous worker function in an unprivileged sandboxed process environment.
 ///
+/// Drops privileges (chroot, supplementary groups, UID/GID, capabilities, NO_NEW_PRIVS,
+/// and seccomp-BPF) synchronously while single-threaded **before** creating a current-thread
+/// Tokio runtime, guaranteeing every thread in the worker is strictly sandboxed.
+///
 /// NOTE: The provided `IpcEndpoint` must remain in scope for the worker's entire execution.
 /// Dropping it closes the Unix SEQPACKET socket, which the parent supervisor detects as EOF
 /// and terminates the worker.
-pub async fn run_sandboxed_worker<InMsg, F, Fut>(
+pub fn run_sandboxed_worker<InMsg, F, Fut>(
     service_name: &str,
     uid: u32,
     gid: u32,
@@ -516,16 +567,22 @@ where
     Fut: std::future::Future<Output = Result<(), std::io::Error>>,
 {
     info!("[{}-worker] Starting unprivileged worker...", service_name);
-    let ipc = IpcEndpoint::from_owned_fd(ipc_fd)?;
 
-    drop_privileges(uid, gid)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    // Build a single-threaded Tokio runtime before installing seccomp so Tokio's
+    // internal I/O and signal drivers can initialize their epoll/socketpair FDs
+    // while keeping the process strictly single-threaded during privilege drop.
+    let rt = Builder::new_current_thread().enable_all().build()?;
+
+    drop_privileges(uid, gid).map_err(|e| std::io::Error::new(ErrorKind::PermissionDenied, e))?;
     info!(
         "[{}-worker] Privileges dropped successfully (running as {} inside chroot jail).",
         service_name, service_name
     );
 
-    worker_fn(ipc).await
+    rt.block_on(async move {
+        let ipc = IpcEndpoint::from_owned_fd(ipc_fd)?;
+        worker_fn(ipc).await
+    })
 }
 
 pub fn setup_worker_sockets<InMsg: for<'a> Deserialize<'a>>(

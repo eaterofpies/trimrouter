@@ -58,20 +58,6 @@ elif [ "$ARCH" = "arm64" ]; then
       -netdev user,id=lan0,net=192.168.1.0/24,hostfwd=tcp:127.0.0.1:8080-192.168.1.1:80 \
       -append "console=ttyAMA0,115200 root=/dev/ram0 rdinit=/init quiet net.ifnames=0" \
       -nographic
-elif [ "$ARCH" = "armhf" ]; then
-    exec qemu-system-arm \
-      -M virt \
-      -cpu cortex-a7 \
-      -m 1024 \
-      -kernel "$KERNEL" \
-      -initrd "$INITRAMFS" \
-      -drive file="$IMAGE",format=raw,media=disk,if=virtio \
-      -device virtio-net-pci,netdev=wan0,mac=52:54:00:12:34:56 \
-      -netdev user,id=wan0 \
-      -device virtio-net-pci,netdev=lan0,mac=52:54:00:12:34:57 \
-      -netdev user,id=lan0,net=192.168.1.0/24,hostfwd=tcp:127.0.0.1:8080-192.168.1.1:80 \
-      -append "console=ttyAMA0,115200 root=/dev/ram0 rdinit=/init quiet net.ifnames=0" \
-      -nographic
 else
     echo "[qemu] ERROR: Unsupported architecture: $ARCH"
     exit 1

@@ -9,18 +9,23 @@ use crate::services::ipc::{
 use crate::services::observability::DhcpLeasesSender;
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{
-    RawPacketSocket, get_interface_mac, setup_worker_sockets, terminate_worker,
+    ROUTER_HOSTNAME, RawPacketSocket, get_interface_mac, sanitize_hostname, setup_worker_sockets,
+    terminate_worker,
 };
 use dhcproto::v4::{MessageType, SERVER_PORT};
 use futures_util::StreamExt;
 use ipnet::Ipv4Net;
 use log::{error, info, warn};
 use pnet::util::MacAddr;
-use rtnetlink::MulticastGroup;
 use rtnetlink::packet_core::NetlinkPayload;
-use rtnetlink::packet_route::RouteNetlinkMessage;
-use rtnetlink::packet_route::neighbour::{NeighbourAddress, NeighbourAttribute};
-use std::net::Ipv4Addr;
+use rtnetlink::packet_route::neighbour::{
+    NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
+};
+use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
+use rtnetlink::{Handle, MulticastGroup};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::watch::Receiver;
 use tokio::task::JoinHandle;
 
@@ -97,6 +102,49 @@ struct ServerNetworkConfig {
     lan_net: Ipv4Net,
 }
 
+fn is_valid_lan_client_ip(ip: Ipv4Addr, lan_net: &Ipv4Net, server_ip: Ipv4Addr) -> bool {
+    lan_net.contains(&ip) && ip != server_ip && ip != lan_net.network() && ip != lan_net.broadcast()
+}
+
+fn validate_worker_local_hostname(name: &str) -> Option<String> {
+    let sanitized = sanitize_hostname(name)?;
+    if sanitized != name || sanitized == ROUTER_HOSTNAME {
+        return None;
+    }
+    Some(sanitized)
+}
+
+fn validate_register_local_host(
+    name: &str,
+    ip: Ipv4Addr,
+    lan_net: &Ipv4Net,
+    server_ip: Ipv4Addr,
+    static_leases: &[StaticLease],
+) -> Option<(String, Ipv4Addr)> {
+    let valid_name = validate_worker_local_hostname(name)?;
+    if !is_valid_lan_client_ip(ip, lan_net, server_ip) {
+        return None;
+    }
+    let conflicts_with_static = static_leases
+        .iter()
+        .any(|s| s.hostname.as_deref() == Some(valid_name.as_str()) && s.ip != ip);
+    if conflicts_with_static {
+        return None;
+    }
+    Some((valid_name, ip))
+}
+
+fn validate_deregister_local_host(name: &str, static_leases: &[StaticLease]) -> Option<String> {
+    let valid_name = validate_worker_local_hostname(name)?;
+    let is_static = static_leases
+        .iter()
+        .any(|s| s.hostname.as_deref() == Some(valid_name.as_str()));
+    if is_static {
+        return None;
+    }
+    Some(valid_name)
+}
+
 async fn handle_send_offer(
     raw_sock: &RawPacketSocket,
     config: &ServerNetworkConfig,
@@ -105,9 +153,9 @@ async fn handle_send_offer(
     offered_ip: Ipv4Addr,
     broadcast: bool,
 ) {
-    if !config.lan_net.contains(&offered_ip) || offered_ip == config.server_ip {
+    if !is_valid_lan_client_ip(offered_ip, &config.lan_net, config.server_ip) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid offered IP {} outside LAN subnet",
+            "[dhcp-server-parent] Rejected invalid offered IP {} outside usable LAN host range",
             offered_ip
         );
         return;
@@ -165,9 +213,9 @@ async fn handle_send_ack(
     leased_ip: Ipv4Addr,
     broadcast: bool,
 ) {
-    if !config.lan_net.contains(&leased_ip) || leased_ip == config.server_ip {
+    if !is_valid_lan_client_ip(leased_ip, &config.lan_net, config.server_ip) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid leased IP {} outside LAN subnet",
+            "[dhcp-server-parent] Rejected invalid leased IP {} outside usable LAN host range",
             leased_ip
         );
         return;
@@ -230,34 +278,86 @@ async fn handle_send_nak(
     }
 }
 
+fn create_arp_probe_socket(
+    lan_interface: &str,
+    server_ip: Ipv4Addr,
+) -> Result<TokioUdpSocket, std::io::Error> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+    if !lan_interface.is_empty()
+        && let Err(e) = sock.bind_device(Some(lan_interface.as_bytes()))
+    {
+        warn!(
+            "[dhcp-server-parent] SO_BINDTODEVICE on '{}' failed for ARP probe socket: {}",
+            lan_interface, e
+        );
+    }
+    let bind_addr = SocketAddr::new(IpAddr::V4(server_ip), 0);
+    sock.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    TokioUdpSocket::from_std(std_sock)
+}
+
 async fn handle_probe_arp(
-    raw_sock: &RawPacketSocket,
-    server_mac: MacAddr,
+    probe_sock: Option<&TokioUdpSocket>,
     server_ip: Ipv4Addr,
     lan_net: &Ipv4Net,
     target_ip: Ipv4Addr,
 ) {
-    if !lan_net.contains(&target_ip) || target_ip == server_ip {
+    if !is_valid_lan_client_ip(target_ip, lan_net, server_ip) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid probe IP {} outside LAN subnet",
+            "[dhcp-server-parent] Rejected invalid probe IP {} outside usable LAN host range",
             target_ip
         );
         return;
     }
-    match build_raw_packet(
-        server_mac,
-        MacAddr::broadcast(),
-        server_ip,
-        target_ip,
-        super::worker::DISCARD_PORT,
-        super::worker::DISCARD_PORT,
-        &[0u8],
-    ) {
-        Ok(frame) => raw_sock.send(&frame).await,
-        Err(e) => error!(
-            "[dhcp-server-parent] Failed to build raw arp probe packet: {}",
-            e
-        ),
+    let Some(sock) = probe_sock else {
+        warn!(
+            "[dhcp-server-parent] ARP probe socket unavailable; skipping probe for {}",
+            target_ip
+        );
+        return;
+    };
+    let dest = SocketAddr::new(IpAddr::V4(target_ip), super::worker::DISCARD_PORT);
+    if let Err(e) = sock.send_to(&[0u8], dest).await {
+        warn!(
+            "[dhcp-server-parent] Failed to send kernel ARP probe UDP datagram to {}: {}",
+            target_ip, e
+        );
+    }
+}
+
+async fn sync_initial_lan_neighbors(
+    handle: &Handle,
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    lan_ifindex: Option<u32>,
+    lan_net: &Ipv4Net,
+    lan_gateway_ip: Ipv4Addr,
+) {
+    let mut neighbours = handle
+        .neighbours()
+        .get()
+        .set_address_family(AddressFamily::Inet)
+        .execute();
+    while let Some(res) = neighbours.next().await {
+        let Ok(msg) = res else {
+            continue;
+        };
+        if let Some((ip, mac)) =
+            parse_neighbour_message(&msg, lan_ifindex, Some(lan_net), Some(lan_gateway_ip))
+        {
+            let ipc_msg = DhcpServerParentToWorkerMsg::AddNeighbor {
+                ip_address: ip,
+                mac_address: mac,
+            };
+            if let Err(e) = ipc.send(&ipc_msg).await {
+                error!(
+                    "[dhcp-server-parent] Failed to send initial neighbor update over IPC: {}",
+                    e
+                );
+                break;
+            }
+        }
     }
 }
 
@@ -265,6 +365,7 @@ async fn handle_worker_ipc_msg(
     msg: DhcpServerWorkerToParentMsg,
     params: &DhcpMonitorParams,
     raw_sock: &RawPacketSocket,
+    probe_sock: Option<&TokioUdpSocket>,
     server_mac: MacAddr,
     lan_net: &Ipv4Net,
 ) {
@@ -282,13 +383,37 @@ async fn handle_worker_ipc_msg(
             let _ = params.leases_tx.send(leases);
         }
         DhcpServerWorkerToParentMsg::RegisterLocalHost { name, ip } => {
+            let Some((valid_name, valid_ip)) =
+                validate_register_local_host(&name, ip, lan_net, server_ip, &params.static_leases)
+            else {
+                warn!(
+                    "[dhcp-server-parent] Rejected invalid RegisterLocalHost ('{}' -> {}) from worker",
+                    name, ip
+                );
+                return;
+            };
             if let Some(ref tx) = params.local_hosts_tx {
-                let _ = tx.send(LocalHostEvent::Register { name, ip }).await;
+                let _ = tx
+                    .send(LocalHostEvent::Register {
+                        name: valid_name,
+                        ip: valid_ip,
+                    })
+                    .await;
             }
         }
         DhcpServerWorkerToParentMsg::DeregisterLocalHost { name } => {
+            let Some(valid_name) = validate_deregister_local_host(&name, &params.static_leases)
+            else {
+                warn!(
+                    "[dhcp-server-parent] Rejected invalid DeregisterLocalHost ('{}') from worker",
+                    name
+                );
+                return;
+            };
             if let Some(ref tx) = params.local_hosts_tx {
-                let _ = tx.send(LocalHostEvent::Deregister { name }).await;
+                let _ = tx
+                    .send(LocalHostEvent::Deregister { name: valid_name })
+                    .await;
             }
         }
         DhcpServerWorkerToParentMsg::SendOffer {
@@ -311,7 +436,7 @@ async fn handle_worker_ipc_msg(
             handle_send_nak(raw_sock, server_mac, server_ip, client_mac, xid).await;
         }
         DhcpServerWorkerToParentMsg::ProbeArpConflict { target_ip } => {
-            handle_probe_arp(raw_sock, server_mac, server_ip, lan_net, target_ip).await;
+            handle_probe_arp(probe_sock, server_ip, lan_net, target_ip).await;
         }
     }
 }
@@ -353,7 +478,7 @@ async fn run_parent_dhcp_server_monitor(
         }
     };
 
-    let (connection, _handle, mut messages) =
+    let (connection, handle, mut messages) =
         match rtnetlink::new_multicast_connection(&[MulticastGroup::Neigh]) {
             Ok(res) => res,
             Err(e) => {
@@ -368,6 +493,18 @@ async fn run_parent_dhcp_server_monitor(
     tokio::spawn(connection);
 
     let lan_ifindex = read_lan_ifindex(&params.lan_interface);
+    sync_initial_lan_neighbors(&handle, &ipc, lan_ifindex, &lan_net, lan_gateway_ip).await;
+
+    let probe_sock = match create_arp_probe_socket(&params.lan_interface, lan_gateway_ip) {
+        Ok(sock) => Some(sock),
+        Err(e) => {
+            warn!(
+                "[dhcp-server-parent] Failed to bind kernel ARP probe socket on {} ({}): {}",
+                params.lan_interface, lan_gateway_ip, e
+            );
+            None
+        }
+    };
 
     info!(
         "[dhcp-server-parent] Supervising DHCP server worker (PID {})",
@@ -400,6 +537,7 @@ async fn run_parent_dhcp_server_monitor(
                             msg,
                             &params,
                             &raw_sock,
+                            probe_sock.as_ref(),
                             server_mac,
                             &lan_net,
                         )
@@ -441,15 +579,18 @@ async fn run_parent_dhcp_server_monitor(
     terminate_worker(params.child_pid).await;
 }
 
-pub fn parse_neighbor_update(
-    payload: &NetlinkPayload<RouteNetlinkMessage>,
+fn parse_neighbour_message(
+    msg: &NeighbourMessage,
     lan_ifindex: Option<u32>,
     lan_net: Option<&Ipv4Net>,
     lan_gateway_ip: Option<Ipv4Addr>,
 ) -> Option<(Ipv4Addr, MacAddr)> {
-    let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(msg)) = payload else {
+    if matches!(
+        msg.header.state,
+        NeighbourState::Failed | NeighbourState::Incomplete
+    ) {
         return None;
-    };
+    }
     if let Some(target_idx) = lan_ifindex
         && msg.header.ifindex != target_idx
     {
@@ -478,6 +619,18 @@ pub fn parse_neighbor_update(
         return None;
     }
     Some((ip, mac))
+}
+
+pub fn parse_neighbor_update(
+    payload: &NetlinkPayload<RouteNetlinkMessage>,
+    lan_ifindex: Option<u32>,
+    lan_net: Option<&Ipv4Net>,
+    lan_gateway_ip: Option<Ipv4Addr>,
+) -> Option<(Ipv4Addr, MacAddr)> {
+    let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(msg)) = payload else {
+        return None;
+    };
+    parse_neighbour_message(msg, lan_ifindex, lan_net, lan_gateway_ip)
 }
 
 fn setup_dhcp_server_attempt(
@@ -665,5 +818,178 @@ mod tests {
         let (u_mac, u_ip) = get_dest_mac_ip(false, client_mac, leased_ip);
         assert_eq!(u_mac, client_mac);
         assert_eq!(u_ip, leased_ip);
+    }
+
+    #[test]
+    fn test_is_valid_lan_client_ip_bounds() {
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+
+        assert!(is_valid_lan_client_ip(
+            Ipv4Addr::new(192, 168, 1, 10),
+            &lan_net,
+            server_ip
+        ));
+        // Network, gateway, broadcast, and off-subnet IPs must be rejected
+        assert!(!is_valid_lan_client_ip(
+            Ipv4Addr::new(192, 168, 1, 0),
+            &lan_net,
+            server_ip
+        ));
+        assert!(!is_valid_lan_client_ip(server_ip, &lan_net, server_ip));
+        assert!(!is_valid_lan_client_ip(
+            Ipv4Addr::new(192, 168, 1, 255),
+            &lan_net,
+            server_ip
+        ));
+        assert!(!is_valid_lan_client_ip(
+            Ipv4Addr::new(10, 0, 0, 5),
+            &lan_net,
+            server_ip
+        ));
+    }
+
+    #[test]
+    fn test_validate_worker_local_host_registration_and_deregistration() {
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+        let static_leases = vec![StaticLease {
+            mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
+            ip: Ipv4Addr::new(192, 168, 1, 50),
+            hostname: Some("nas".to_string()),
+        }];
+
+        // Valid dynamic registration & deregistration
+        assert_eq!(
+            validate_register_local_host(
+                "laptop",
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            Some(("laptop".to_string(), Ipv4Addr::new(192, 168, 1, 20)))
+        );
+        assert_eq!(
+            validate_deregister_local_host("laptop", &static_leases),
+            Some("laptop".to_string())
+        );
+
+        // Rejects "router" registration and deregistration
+        assert_eq!(
+            validate_register_local_host(
+                ROUTER_HOSTNAME,
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+        assert_eq!(
+            validate_deregister_local_host(ROUTER_HOSTNAME, &static_leases),
+            None
+        );
+
+        // Rejects unsanitized names (uppercase, dots, invalid chars)
+        assert_eq!(
+            validate_register_local_host(
+                "Laptop",
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+        assert_eq!(
+            validate_register_local_host(
+                "evil.lan",
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+
+        // Rejects invalid IPs (gateway, network, broadcast, off-subnet)
+        for bad_ip in [
+            Ipv4Addr::new(192, 168, 1, 0),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(192, 168, 1, 255),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ] {
+            assert_eq!(
+                validate_register_local_host("laptop", bad_ip, &lan_net, server_ip, &static_leases),
+                None
+            );
+        }
+
+        // Rejects pointing static hostname to wrong IP or deregistering static hostname
+        assert_eq!(
+            validate_register_local_host(
+                "nas",
+                Ipv4Addr::new(192, 168, 1, 99),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+        assert_eq!(
+            validate_register_local_host(
+                "nas",
+                Ipv4Addr::new(192, 168, 1, 50),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            Some(("nas".to_string(), Ipv4Addr::new(192, 168, 1, 50)))
+        );
+        assert_eq!(validate_deregister_local_host("nas", &static_leases), None);
+    }
+
+    #[test]
+    fn test_parse_neighbour_message_ignores_failed_and_incomplete() {
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let lan_gw = Ipv4Addr::new(192, 168, 1, 1);
+
+        for state in [NeighbourState::Failed, NeighbourState::Incomplete] {
+            let mut msg = NeighbourMessage::default();
+            msg.header.ifindex = 2;
+            msg.header.state = state;
+            msg.attributes
+                .push(NeighbourAttribute::Destination(NeighbourAddress::Inet(
+                    Ipv4Addr::new(192, 168, 1, 50),
+                )));
+            msg.attributes
+                .push(NeighbourAttribute::LinkLayerAddress(vec![
+                    0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+                ]));
+            assert_eq!(
+                parse_neighbour_message(&msg, Some(2), Some(&lan_net), Some(lan_gw)),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_arp_probe_socket_and_reject_invalid_target() {
+        let probe_sock = create_arp_probe_socket("", Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(
+            probe_sock.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // Invalid probe IP (gateway/broadcast) returns cleanly without error
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        handle_probe_arp(
+            Some(&probe_sock),
+            Ipv4Addr::new(192, 168, 1, 1),
+            &lan_net,
+            Ipv4Addr::new(192, 168, 1, 255),
+        )
+        .await;
     }
 }
