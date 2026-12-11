@@ -5,7 +5,10 @@
 //! and orchestrates starting/stopping dependent network services when links appear or disappear.
 
 use crate::error::RouterError;
-use crate::init::watchdog::{HeartbeatSender, MonitoredService, send_service_heartbeat};
+use crate::init::watchdog::{
+    HeartbeatSender, MonitoredService, register_monitored_service, send_service_heartbeat,
+    unregister_monitored_service,
+};
 use crate::network;
 use crate::services::{self, Service};
 use futures_util::{StreamExt, TryStreamExt};
@@ -31,6 +34,17 @@ pub enum RouterService {
     LanManager(services::LanManager),
     /// Observability HTTP and Web Dashboard service.
     Observability(services::ObservabilityService),
+}
+
+impl RouterService {
+    /// Returns the watchdog service identity associated with this interface service, if any.
+    pub const fn monitored_service(&self) -> Option<MonitoredService> {
+        match self {
+            RouterService::DhcpClient(_) => Some(MonitoredService::DhcpClient),
+            RouterService::LanManager(_) => Some(MonitoredService::LanManager),
+            RouterService::SntpClient(_) | RouterService::Observability(_) => None,
+        }
+    }
 }
 
 impl Service for RouterService {
@@ -79,8 +93,11 @@ impl ManagedInterface {
     }
 
     /// Starts all instantiated services bound to this interface.
-    pub async fn start_services(&mut self) {
+    pub async fn start_services(&mut self, heartbeat_tx: Option<&HeartbeatSender>) {
         for service in &mut self.active_services {
+            if let Some(monitored) = service.monitored_service() {
+                register_monitored_service(heartbeat_tx, monitored).await;
+            }
             if let Err(e) = service.start().await {
                 error!(
                     "[interface] Failed to start service on interface {}: {}",
@@ -91,8 +108,11 @@ impl ManagedInterface {
     }
 
     /// Stops and terminates all running services bound to this interface.
-    pub async fn stop_services(&mut self) {
+    pub async fn stop_services(&mut self, heartbeat_tx: Option<&HeartbeatSender>) {
         for service in &mut self.active_services {
+            if let Some(monitored) = service.monitored_service() {
+                unregister_monitored_service(heartbeat_tx, monitored).await;
+            }
             if let Err(e) = service.stop().await {
                 error!(
                     "[interface] Failed to stop service on interface {}: {}",
@@ -250,6 +270,7 @@ async fn initial_link_scan(handle: &rtnetlink::Handle) -> HashMap<u32, (String, 
 async fn activate_startup_interfaces(
     interfaces: &mut [ManagedInterface],
     detected_indices: &mut HashSet<u32>,
+    heartbeat_tx: Option<&HeartbeatSender>,
 ) {
     for iface in interfaces {
         if let Some((index, name)) = find_interface_by_mac(iface.mac).await {
@@ -258,7 +279,7 @@ async fn activate_startup_interfaces(
                 iface.name, iface.mac
             );
             detected_indices.insert(index);
-            if let Err(e) = activate_interface(iface, index, &name).await {
+            if let Err(e) = activate_interface(iface, index, &name, heartbeat_tx).await {
                 panic!(
                     "CRITICAL: Failed to activate interface {} on startup: {}",
                     iface.name, e
@@ -289,7 +310,12 @@ pub async fn monitor_interfaces(
     let mut link_states = initial_link_scan(&handle).await;
     let mut detected_indices = HashSet::new();
 
-    activate_startup_interfaces(&mut interfaces, &mut detected_indices).await;
+    activate_startup_interfaces(
+        &mut interfaces,
+        &mut detected_indices,
+        heartbeat_tx.as_ref(),
+    )
+    .await;
 
     loop {
         tokio::select! {
@@ -306,6 +332,7 @@ pub async fn monitor_interfaces(
                         &mut interfaces,
                         &mut detected_indices,
                         &mut link_states,
+                        heartbeat_tx.as_ref(),
                     )
                     .await;
                     if let Err(e) = res {
@@ -350,13 +377,28 @@ async fn process_netlink_message(
     interfaces: &mut [ManagedInterface],
     detected_indices: &mut HashSet<u32>,
     link_states: &mut HashMap<u32, (String, MacAddr, bool)>,
+    heartbeat_tx: Option<&HeartbeatSender>,
 ) -> Result<(), RouterError> {
     match rtnl_msg {
         RouteNetlinkMessage::NewLink(link_msg) => {
-            handle_new_link_event(link_msg, interfaces, detected_indices, link_states).await?;
+            handle_new_link_event(
+                link_msg,
+                interfaces,
+                detected_indices,
+                link_states,
+                heartbeat_tx,
+            )
+            .await?;
         }
         RouteNetlinkMessage::DelLink(link_msg) => {
-            handle_del_link_event(link_msg, interfaces, detected_indices, link_states).await;
+            handle_del_link_event(
+                link_msg,
+                interfaces,
+                detected_indices,
+                link_states,
+                heartbeat_tx,
+            )
+            .await;
         }
         _ => {}
     }
@@ -369,6 +411,7 @@ async fn handle_new_link_event(
     interfaces: &mut [ManagedInterface],
     detected_indices: &mut HashSet<u32>,
     link_states: &mut HashMap<u32, (String, MacAddr, bool)>,
+    heartbeat_tx: Option<&HeartbeatSender>,
 ) -> Result<(), RouterError> {
     let index = link_msg.header.index;
     let (name, address) = parse_link_attributes(link_msg.attributes);
@@ -405,7 +448,7 @@ async fn handle_new_link_event(
 
     // 2. Route hotplug matching to the respective managed interface
     for iface in interfaces {
-        handle_new_link(iface, index, &n, addr).await?;
+        handle_new_link(iface, index, &n, addr, heartbeat_tx).await?;
     }
     Ok(())
 }
@@ -416,6 +459,7 @@ async fn handle_del_link_event(
     interfaces: &mut [ManagedInterface],
     detected_indices: &mut HashSet<u32>,
     link_states: &mut HashMap<u32, (String, MacAddr, bool)>,
+    heartbeat_tx: Option<&HeartbeatSender>,
 ) {
     let index = link_msg.header.index;
     detected_indices.remove(&index);
@@ -425,7 +469,7 @@ async fn handle_del_link_event(
         warn!("[interface] Interface {} (MAC: {}) lost link", n, addr);
     }
     for iface in interfaces {
-        handle_del_link(iface, index).await;
+        handle_del_link(iface, index, heartbeat_tx).await;
     }
 }
 
@@ -434,10 +478,11 @@ async fn activate_interface(
     iface: &mut ManagedInterface,
     index: u32,
     current_name: &str,
+    heartbeat_tx: Option<&HeartbeatSender>,
 ) -> Result<(), RouterError> {
     rename_and_up_interface(&iface.name, iface.mac, index, current_name).await?;
     network::ensure_interface_up(&iface.name).await?;
-    iface.start_services().await;
+    iface.start_services(heartbeat_tx).await;
     iface.active_index = Some(index);
     Ok(())
 }
@@ -448,6 +493,7 @@ async fn handle_new_link(
     index: u32,
     name: &str,
     mac: MacAddr,
+    heartbeat_tx: Option<&HeartbeatSender>,
 ) -> Result<(), RouterError> {
     if mac == iface.mac {
         if iface.active_index.is_none() {
@@ -455,7 +501,7 @@ async fn handle_new_link(
                 "[interface] Interface {} (MAC: {}) appeared. Renaming and starting services...",
                 iface.name, iface.mac
             );
-            activate_interface(iface, index, name).await?;
+            activate_interface(iface, index, name, heartbeat_tx).await?;
         } else if iface.active_index == Some(index) {
             // Watchdog: keep configured
             network::ensure_interface_up(&iface.name).await?;
@@ -474,13 +520,17 @@ async fn handle_new_link(
 }
 
 /// Handles dynamic cleanup of services when an active interface disappears.
-async fn handle_del_link(iface: &mut ManagedInterface, index: u32) {
+async fn handle_del_link(
+    iface: &mut ManagedInterface,
+    index: u32,
+    heartbeat_tx: Option<&HeartbeatSender>,
+) {
     if iface.active_index == Some(index) {
         warn!(
             "[interface] Interface {} (MAC: {}) disappeared. Stopping and deleting services...",
             iface.name, iface.mac
         );
-        iface.stop_services().await;
+        iface.stop_services(heartbeat_tx).await;
         iface.active_index = None;
     }
 }
@@ -660,8 +710,8 @@ mod tests {
         assert_eq!(iface.active_index, None);
         assert!(iface.active_services.is_empty());
 
-        iface.start_services().await;
-        iface.stop_services().await;
+        iface.start_services(None).await;
+        iface.stop_services(None).await;
     }
 
     #[tokio::test]
@@ -671,12 +721,26 @@ mod tests {
         iface.active_index = Some(42);
 
         // Deleting non-matching index does nothing
-        handle_del_link(&mut iface, 99).await;
+        handle_del_link(&mut iface, 99, None).await;
         assert_eq!(iface.active_index, Some(42));
 
         // Deleting matching index stops services and resets active_index
-        handle_del_link(&mut iface, 42).await;
+        handle_del_link(&mut iface, 42, None).await;
         assert_eq!(iface.active_index, None);
+    }
+
+    #[test]
+    fn test_router_service_monitored_service_mapping() {
+        let (lease_tx, lease_rx) = tokio::sync::watch::channel(services::WanLease::default());
+        let (sntp_tx, _) =
+            tokio::sync::watch::channel(services::observability::SntpStatus::default());
+
+        let dhcp =
+            RouterService::DhcpClient(services::DhcpClient::new("wan".to_string(), lease_tx));
+        assert_eq!(dhcp.monitored_service(), Some(MonitoredService::DhcpClient));
+
+        let sntp = RouterService::SntpClient(services::SntpClient::new(lease_rx, sntp_tx));
+        assert_eq!(sntp.monitored_service(), None);
     }
 
     #[test]
