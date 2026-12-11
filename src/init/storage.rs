@@ -362,6 +362,66 @@ pub fn mount_boot_partition<S: MountOps>(sys: &S, boot_dev: &str) -> Result<(), 
     Ok(())
 }
 
+fn partition_has_valid_fat(p2_dev: &str) -> Result<bool, RouterError> {
+    let mut file = File::open(p2_dev).map_err(|e| {
+        RouterError::Generic(format!(
+            "Failed to open partition {} to inspect filesystem: {}",
+            p2_dev, e
+        ))
+    })?;
+    Ok(fatfs::FileSystem::new(&mut file, fatfs::FsOptions::new()).is_ok())
+}
+
+fn mount_or_format_log_partition<S: MountOps>(
+    sys: &S,
+    p2_dev_path: &str,
+) -> Result<(), RouterError> {
+    let first_err = match sys.mount(
+        Some(p2_dev_path),
+        "/var/log",
+        "vfat",
+        MsFlags::empty(),
+        None,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if first_err != nix::Error::EINVAL {
+        return Err(RouterError::Generic(format!(
+            "Failed to mount log partition {}: {} (refusing to format on non-EINVAL error)",
+            p2_dev_path, first_err
+        )));
+    }
+
+    if partition_has_valid_fat(p2_dev_path)? {
+        return Err(RouterError::Generic(format!(
+            "Mount of {} failed with EINVAL despite valid FAT header (refusing to format)",
+            p2_dev_path
+        )));
+    }
+
+    warn!(
+        "[init] Log partition {} appears unformatted ({}). Formatting as FAT32 and retrying...",
+        p2_dev_path, first_err
+    );
+    format_partition_as_fat32(p2_dev_path)?;
+
+    sys.mount(
+        Some(p2_dev_path),
+        "/var/log",
+        "vfat",
+        MsFlags::empty(),
+        None,
+    )
+    .map_err(|e| {
+        RouterError::Generic(format!(
+            "Failed to mount log partition after formatting: {}",
+            e
+        ))
+    })
+}
+
 pub fn setup_log_partition<S: MountOps>(
     sys: &S,
     boot_dev: &str,
@@ -373,33 +433,7 @@ pub fn setup_log_partition<S: MountOps>(
         warn!("[init] Warning: failed to create /var/log: {}", e);
     }
 
-    if let Err(e) = sys.mount(
-        Some(&p2_dev_path),
-        "/var/log",
-        "vfat",
-        MsFlags::empty(),
-        None,
-    ) {
-        warn!(
-            "[init] Log partition mount failed: {}. Formatting and retrying...",
-            e
-        );
-        format_partition_as_fat32(&p2_dev_path)?;
-
-        sys.mount(
-            Some(&p2_dev_path),
-            "/var/log",
-            "vfat",
-            MsFlags::empty(),
-            None,
-        )
-        .map_err(|e| {
-            RouterError::Generic(format!(
-                "Failed to mount log partition after formatting: {}",
-                e
-            ))
-        })?;
-    }
+    mount_or_format_log_partition(sys, &p2_dev_path)?;
 
     info!("[init] Log partition mounted successfully on /var/log.");
     // Reopen active log file immediately now that /var/log partition is mounted
@@ -596,5 +630,93 @@ mod tests {
         assert_eq!(calls[0].source.as_deref(), Some("/dev/vda2"));
         assert_eq!(calls[0].target, "/var/log");
         assert_eq!(calls[0].fstype, "vfat");
+    }
+
+    #[test]
+    fn test_mount_or_format_refuses_format_on_non_einval_error() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "trimrouter_p2_non_einval_{}.img",
+            rand::random::<u64>()
+        ));
+        let img_size = (MIN_LOG_PARTITION_SECTORS as usize) * MBR_SECTOR_SIZE;
+        fs::write(&temp_path, vec![0u8; img_size]).unwrap();
+
+        let sys = crate::init::system::mock::MockSystem::new();
+        sys.mount_results.lock().unwrap().push(Err(nix::Error::EIO));
+
+        let err = mount_or_format_log_partition(&sys, temp_path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("non-EINVAL"));
+        assert_eq!(sys.mount_calls.lock().unwrap().len(), 1);
+        assert!(!partition_has_valid_fat(temp_path.to_str().unwrap()).unwrap());
+
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn test_mount_or_format_formats_unformatted_partition_on_einval() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "trimrouter_p2_unformatted_{}.img",
+            rand::random::<u64>()
+        ));
+        let img_size = 16 * 1024 * 1024; // 16 MiB (matches test disk image P2 size)
+        let f = File::create(&temp_path).unwrap();
+        f.set_len(img_size).unwrap();
+        drop(f);
+
+        let sys = crate::init::system::mock::MockSystem::new();
+        {
+            let mut results = sys.mount_results.lock().unwrap();
+            results.push(Err(nix::Error::EINVAL));
+            results.push(Ok(()));
+        }
+
+        mount_or_format_log_partition(&sys, temp_path.to_str().unwrap()).unwrap();
+        assert_eq!(sys.mount_calls.lock().unwrap().len(), 2);
+        assert!(partition_has_valid_fat(temp_path.to_str().unwrap()).unwrap());
+
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn test_mount_or_format_refuses_format_when_valid_fat_exists() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "trimrouter_p2_valid_fat_{}.img",
+            rand::random::<u64>()
+        ));
+        let img_size = 16 * 1024 * 1024;
+        let f = File::create(&temp_path).unwrap();
+        f.set_len(img_size).unwrap();
+        drop(f);
+
+        format_partition_as_fat32(temp_path.to_str().unwrap()).unwrap();
+        {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&temp_path)
+                .unwrap();
+            let fs_vol = fatfs::FileSystem::new(&mut file, fatfs::FsOptions::new()).unwrap();
+            let mut sentinel = fs_vol.root_dir().create_file("SENTINEL.TXT").unwrap();
+            std::io::Write::write_all(&mut sentinel, b"keep-me").unwrap();
+        }
+
+        let sys = crate::init::system::mock::MockSystem::new();
+        sys.mount_results
+            .lock()
+            .unwrap()
+            .push(Err(nix::Error::EINVAL));
+
+        let err = mount_or_format_log_partition(&sys, temp_path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("valid FAT header"));
+        assert_eq!(sys.mount_calls.lock().unwrap().len(), 1);
+
+        let mut file = File::open(&temp_path).unwrap();
+        let fs_vol = fatfs::FileSystem::new(&mut file, fatfs::FsOptions::new()).unwrap();
+        let mut sentinel = fs_vol.root_dir().open_file("SENTINEL.TXT").unwrap();
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut sentinel, &mut buf).unwrap();
+        assert_eq!(buf, "keep-me");
+
+        let _ = fs::remove_file(&temp_path);
     }
 }
