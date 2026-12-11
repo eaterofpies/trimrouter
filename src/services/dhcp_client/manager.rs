@@ -5,8 +5,9 @@ use crate::services::DHCP_CLIENT_SERVICE_NAME;
 use crate::services::ipc::{DhcpClientParentToWorkerMsg, DhcpClientToParentMsg, IpcEndpoint};
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{
-    CleanOption, RawPacketSocket, WanLease, WanLeaseSender, get_interface_mac, mask_to_prefix_len,
-    prefix_len_to_mask, setup_worker_sockets, terminate_worker,
+    CleanOption, RawPacketSocket, WanLease, WanLeaseSender, get_interface_mac,
+    is_valid_upstream_resolver, mask_to_prefix_len, prefix_len_to_mask, setup_worker_sockets,
+    terminate_worker,
 };
 use dhcproto::v4::CLIENT_PORT;
 use dhcproto::{Encodable, Encoder};
@@ -15,6 +16,10 @@ use log::{error, info, warn};
 use pnet::util::MacAddr;
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::task::JoinHandle;
+
+const MIN_WAN_PREFIX_LEN: u8 = 1;
+const MAX_WAN_PREFIX_LEN: u8 = 32;
+const POINT_TO_POINT_PREFIX_LEN: u8 = 31;
 
 pub struct DhcpClient {
     pub(super) wan_interface: String,
@@ -206,16 +211,25 @@ async fn handle_client_ipc_msg(
             dns_servers,
         } => {
             send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
-            let mask = prefix_len_to_mask(prefix_len);
-            apply_parent_lease(
-                lease_tx,
-                wan_interface,
-                ip_address,
-                mask,
-                gateway,
-                dns_servers,
-            )
-            .await;
+            match validate_wan_lease_ipc(ip_address, prefix_len, gateway, dns_servers) {
+                Ok((valid_ip, mask, valid_gw, sanitized_dns)) => {
+                    apply_parent_lease(
+                        lease_tx,
+                        wan_interface,
+                        valid_ip,
+                        mask,
+                        valid_gw,
+                        sanitized_dns,
+                    )
+                    .await;
+                }
+                Err(reason) => {
+                    warn!(
+                        "[dhcp-client-parent] Rejected invalid ApplyWanLease from worker: {}",
+                        reason
+                    );
+                }
+            }
         }
         DhcpClientToParentMsg::Heartbeat => {
             send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
@@ -423,12 +437,68 @@ pub async fn configure_wan(
     Ok(())
 }
 
+fn is_valid_unicast_wan_ip(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_link_local()
+}
+
 fn is_valid_gateway(gw: Ipv4Addr, ip: Ipv4Addr, prefix_len: u8) -> bool {
-    !gw.is_unspecified()
-        && !gw.is_broadcast()
-        && Ipv4Net::new(ip, prefix_len)
-            .map(|net| net.contains(&gw))
-            .unwrap_or(false)
+    if !is_valid_unicast_wan_ip(gw) || gw == ip {
+        return false;
+    }
+    let Ok(net) = Ipv4Net::new(ip, prefix_len) else {
+        return false;
+    };
+    if !net.contains(&gw) {
+        return false;
+    }
+    if prefix_len < POINT_TO_POINT_PREFIX_LEN && (gw == net.network() || gw == net.broadcast()) {
+        return false;
+    }
+    true
+}
+
+fn validate_wan_lease_ipc(
+    ip_address: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Ipv4Addr,
+    dns_servers: Vec<Ipv4Addr>,
+) -> Result<(Ipv4Addr, Ipv4Addr, Ipv4Addr, Vec<Ipv4Addr>), String> {
+    if !(MIN_WAN_PREFIX_LEN..=MAX_WAN_PREFIX_LEN).contains(&prefix_len) {
+        return Err(format!("Invalid WAN prefix length: {}", prefix_len));
+    }
+    if !is_valid_unicast_wan_ip(ip_address) {
+        return Err(format!("Invalid WAN unicast IP: {}", ip_address));
+    }
+    let net = Ipv4Net::new(ip_address, prefix_len)
+        .map_err(|e| format!("Invalid WAN subnet {}/{}: {}", ip_address, prefix_len, e))?;
+    if prefix_len < POINT_TO_POINT_PREFIX_LEN
+        && (ip_address == net.network() || ip_address == net.broadcast())
+    {
+        return Err(format!(
+            "WAN IP {} cannot be network or broadcast address for /{}",
+            ip_address, prefix_len
+        ));
+    }
+    if !is_valid_gateway(gateway, ip_address, prefix_len) {
+        return Err(format!(
+            "Invalid WAN gateway {} for {}/{}",
+            gateway, ip_address, prefix_len
+        ));
+    }
+
+    let mut sanitized_dns = Vec::new();
+    for server in dns_servers {
+        if is_valid_upstream_resolver(server) && !sanitized_dns.contains(&server) {
+            sanitized_dns.push(server);
+        }
+    }
+
+    let mask = prefix_len_to_mask(prefix_len);
+    Ok((ip_address, mask, gateway, sanitized_dns))
 }
 
 #[cfg(test)]
@@ -499,9 +569,83 @@ mod tests {
             prefix_len
         ));
 
-        // Unspecified (0.0.0.0) and broadcast (255.255.255.255)
+        // Unspecified (0.0.0.0), broadcast (255.255.255.255), self, network, and subnet broadcast
         assert!(!is_valid_gateway(Ipv4Addr::UNSPECIFIED, ip, prefix_len));
         assert!(!is_valid_gateway(Ipv4Addr::BROADCAST, ip, prefix_len));
+        assert!(!is_valid_gateway(ip, ip, prefix_len));
+        assert!(!is_valid_gateway(
+            Ipv4Addr::new(192, 168, 1, 0),
+            ip,
+            prefix_len
+        ));
+        assert!(!is_valid_gateway(
+            Ipv4Addr::new(192, 168, 1, 255),
+            ip,
+            prefix_len
+        ));
+
+        // RFC 3021 /31 point-to-point subnet allows both endpoints
+        assert!(is_valid_gateway(
+            Ipv4Addr::new(198, 51, 100, 0),
+            Ipv4Addr::new(198, 51, 100, 1),
+            31
+        ));
+    }
+
+    #[test]
+    fn test_validate_wan_lease_ipc_bounds_and_dns_sanitization() {
+        let valid_ip = Ipv4Addr::new(203, 0, 113, 10);
+        let valid_gw = Ipv4Addr::new(203, 0, 113, 1);
+
+        // Valid lease filters out invalid/duplicate DNS servers
+        let (ip, mask, gw, dns) = validate_wan_lease_ipc(
+            valid_ip,
+            24,
+            valid_gw,
+            vec![
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::BROADCAST,
+                Ipv4Addr::new(1, 1, 1, 1),
+                Ipv4Addr::new(1, 1, 1, 1),
+                Ipv4Addr::new(8, 8, 8, 8),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ip, valid_ip);
+        assert_eq!(mask, Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(gw, valid_gw);
+        assert_eq!(
+            dns,
+            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+        );
+
+        // Invalid prefix_len (0 or > 32)
+        assert!(validate_wan_lease_ipc(valid_ip, 0, valid_gw, vec![]).is_err());
+        assert!(validate_wan_lease_ipc(valid_ip, 33, valid_gw, vec![]).is_err());
+
+        // Invalid WAN IPs (loopback, unspecified, multicast, link-local, network, broadcast)
+        for bad_ip in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 1, 10),
+            Ipv4Addr::new(203, 0, 113, 0),
+            Ipv4Addr::new(203, 0, 113, 255),
+        ] {
+            assert!(validate_wan_lease_ipc(bad_ip, 24, valid_gw, vec![]).is_err());
+        }
+
+        // Invalid gateways (same as IP, off-subnet, subnet network/broadcast)
+        for bad_gw in [
+            valid_ip,
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(203, 0, 113, 0),
+            Ipv4Addr::new(203, 0, 113, 255),
+        ] {
+            assert!(validate_wan_lease_ipc(valid_ip, 24, bad_gw, vec![]).is_err());
+        }
     }
 
     #[test]
