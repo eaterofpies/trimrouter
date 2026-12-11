@@ -15,6 +15,7 @@ use tokio::time::{Instant as TokioInstant, Interval, interval_at, sleep};
 const DEFAULT_LEASE_SECS: u32 = 3600;
 const MAX_RETRY_DELAY_SECS: u32 = 64;
 const INITIAL_RETRY_DELAY_SECS: u32 = 4;
+const MAX_REQUEST_RETRIES: u32 = 4;
 const DEFAULT_SUBNET_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 const SOCKET_RESTART_DELAY_SECS: u64 = 5;
 const BOUND_HEARTBEAT_INTERVAL_SECS: u64 = 3;
@@ -72,6 +73,8 @@ struct DhcpAck {
     gateway: Option<Ipv4Addr>,
     server_ip: Option<Ipv4Addr>,
     lease_secs: u32,
+    renewal_secs: Option<u32>,
+    rebinding_secs: Option<u32>,
     dns_servers: Vec<Ipv4Addr>,
 }
 
@@ -80,6 +83,8 @@ struct LeaseOptions {
     gateway: Option<Ipv4Addr>,
     dns_servers: Vec<Ipv4Addr>,
     lease_secs: u32,
+    renewal_secs: Option<u32>,
+    rebinding_secs: Option<u32>,
 }
 
 enum ParseAckResult {
@@ -187,7 +192,7 @@ impl DhcpClientInternal {
     async fn request_phase(&self, xid: u32, offer: DhcpOffer) -> Result<DhcpAck, DhcpError> {
         let mut retry_delay_secs = INITIAL_RETRY_DELAY_SECS;
 
-        loop {
+        for attempt in 0..MAX_REQUEST_RETRIES {
             self.send_heartbeat().await;
             self.send_request(
                 xid,
@@ -206,8 +211,14 @@ impl DhcpClientInternal {
                 return result;
             }
 
-            retry_delay_secs = calculate_next_delay(retry_delay_secs);
+            if attempt + 1 < MAX_REQUEST_RETRIES {
+                retry_delay_secs = calculate_next_delay(retry_delay_secs);
+            }
         }
+
+        Err(DhcpError::Protocol(
+            "DHCPREQUEST timed out waiting for DHCPACK; restarting discovery".to_string(),
+        ))
     }
 
     async fn bound_phase(&self, mut ack: DhcpAck) -> Result<(), DhcpError> {
@@ -223,8 +234,8 @@ impl DhcpClientInternal {
                 return Err(DhcpError::Protocol("Lease expired".to_string()));
             }
 
-            // T1 Renewal time is lease_secs / 2
-            let t1_secs = ack.lease_secs / 2;
+            let (t1_secs, t2_secs) =
+                resolve_lease_timers(ack.lease_secs, ack.renewal_secs, ack.rebinding_secs);
             if elapsed < t1_secs {
                 self.send_heartbeat().await;
                 let sleep_duration = Duration::from_secs(std::cmp::min(
@@ -246,9 +257,6 @@ impl DhcpClientInternal {
                 }
                 continue;
             }
-
-            // T2 Rebinding time is 87.5% of lease (RFC 2131 section 4.4.5)
-            let t2_secs = (ack.lease_secs as f64 * 0.875) as u32;
 
             // Perform lease renewal phase
             match self
@@ -482,6 +490,16 @@ impl DhcpClientInternal {
     }
 }
 
+fn default_parameter_request_list() -> DhcpOption {
+    DhcpOption::ParameterRequestList(vec![
+        OptionCode::SubnetMask,
+        OptionCode::Router,
+        OptionCode::DomainNameServer,
+        OptionCode::Renewal,
+        OptionCode::Rebinding,
+    ])
+}
+
 pub(crate) fn build_discover_message(mac: MacAddr, xid: u32) -> Message {
     let mut discover = Message::default();
     discover.set_opcode(Opcode::BootRequest);
@@ -492,13 +510,7 @@ pub(crate) fn build_discover_message(mac: MacAddr, xid: u32) -> Message {
     discover
         .opts_mut()
         .insert(DhcpOption::MessageType(MessageType::Discover));
-    discover
-        .opts_mut()
-        .insert(DhcpOption::ParameterRequestList(vec![
-            OptionCode::SubnetMask,
-            OptionCode::Router,
-            OptionCode::DomainNameServer,
-        ]));
+    discover.opts_mut().insert(default_parameter_request_list());
 
     discover
 }
@@ -529,6 +541,7 @@ pub(crate) fn build_request_message(
     request
         .opts_mut()
         .insert(DhcpOption::MessageType(MessageType::Request));
+    request.opts_mut().insert(default_parameter_request_list());
 
     request
 }
@@ -594,13 +607,36 @@ fn calculate_renewal_params(
     (retry_interval, dest_ip, in_rebinding)
 }
 
+fn is_valid_assigned_yiaddr(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast() && !ip.is_loopback()
+}
+
+fn resolve_lease_timers(
+    lease_secs: u32,
+    renewal_opt: Option<u32>,
+    rebinding_opt: Option<u32>,
+) -> (u32, u32) {
+    let default_t1 = lease_secs / 2;
+    let default_t2 = ((lease_secs as u64 * 7) / 8) as u32;
+    let t2 = rebinding_opt
+        .filter(|&v| v > 0 && v < lease_secs)
+        .unwrap_or(default_t2);
+    let t1 = renewal_opt
+        .filter(|&v| v > 0 && v < t2)
+        .unwrap_or_else(|| default_t1.min(t2));
+    (t1, t2)
+}
+
 fn parse_offer(dhcp: &dhcproto::v4::Message, xid: u32) -> Option<DhcpOffer> {
-    if dhcp.xid() != xid {
+    if dhcp.opcode() != Opcode::BootReply || dhcp.xid() != xid {
         return None;
     }
     let msg_type = dhcp.opts().get(OptionCode::MessageType)?;
     if let DhcpOption::MessageType(MessageType::Offer) = msg_type {
         let offered_ip = dhcp.yiaddr();
+        if !is_valid_assigned_yiaddr(offered_ip) {
+            return None;
+        }
         let server_ip = get_server_identifier(dhcp);
         Some(DhcpOffer {
             offered_ip,
@@ -612,18 +648,24 @@ fn parse_offer(dhcp: &dhcproto::v4::Message, xid: u32) -> Option<DhcpOffer> {
 }
 
 fn parse_ack_nak(dhcp: &dhcproto::v4::Message, xid: u32) -> ParseAckResult {
-    if dhcp.xid() != xid {
+    if dhcp.opcode() != Opcode::BootReply || dhcp.xid() != xid {
         return ParseAckResult::None;
     }
     match dhcp.opts().get(OptionCode::MessageType) {
         Some(DhcpOption::MessageType(MessageType::Ack)) => {
+            let assigned_ip = dhcp.yiaddr();
+            if !is_valid_assigned_yiaddr(assigned_ip) {
+                return ParseAckResult::None;
+            }
             let opts = parse_lease_options(dhcp);
             ParseAckResult::Ack(DhcpAck {
-                ip: dhcp.yiaddr(),
+                ip: assigned_ip,
                 mask: opts.mask,
                 gateway: opts.gateway,
                 server_ip: get_server_identifier(dhcp),
                 lease_secs: opts.lease_secs,
+                renewal_secs: opts.renewal_secs,
+                rebinding_secs: opts.rebinding_secs,
                 dns_servers: opts.dns_servers,
             })
         }
@@ -656,8 +698,18 @@ fn parse_lease_options(dhcp: &dhcproto::v4::Message) -> LeaseOptions {
     };
 
     let lease_secs = match dhcp.opts().get(OptionCode::AddressLeaseTime) {
-        Some(DhcpOption::AddressLeaseTime(t)) => *t,
+        Some(DhcpOption::AddressLeaseTime(t)) if *t > 0 => *t,
         _ => DEFAULT_LEASE_SECS,
+    };
+
+    let renewal_secs = match dhcp.opts().get(OptionCode::Renewal) {
+        Some(DhcpOption::Renewal(t)) if *t > 0 => Some(*t),
+        _ => None,
+    };
+
+    let rebinding_secs = match dhcp.opts().get(OptionCode::Rebinding) {
+        Some(DhcpOption::Rebinding(t)) if *t > 0 => Some(*t),
+        _ => None,
     };
 
     LeaseOptions {
@@ -665,6 +717,8 @@ fn parse_lease_options(dhcp: &dhcproto::v4::Message) -> LeaseOptions {
         gateway,
         dns_servers: dns,
         lease_secs,
+        renewal_secs,
+        rebinding_secs,
     }
 }
 
@@ -685,6 +739,7 @@ mod tests {
     #[test]
     fn test_parse_offer_valid() {
         let mut msg = Message::default();
+        msg.set_opcode(Opcode::BootReply);
         msg.set_xid(0x12345678);
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Offer));
@@ -700,7 +755,9 @@ mod tests {
     #[test]
     fn test_parse_offer_mismatched_xid() {
         let mut msg = Message::default();
+        msg.set_opcode(Opcode::BootReply);
         msg.set_xid(0x11111111);
+        msg.set_yiaddr(MOCK_CLIENT_IP);
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Offer));
 
@@ -711,6 +768,7 @@ mod tests {
     #[test]
     fn test_parse_offer_missing_server_id() {
         let mut msg = Message::default();
+        msg.set_opcode(Opcode::BootReply);
         msg.set_xid(0x12345678);
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Offer));
@@ -724,6 +782,7 @@ mod tests {
     #[test]
     fn test_parse_ack_valid() {
         let mut msg = Message::default();
+        msg.set_opcode(Opcode::BootReply);
         msg.set_xid(0xabcdef);
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Ack));
@@ -753,6 +812,7 @@ mod tests {
     #[test]
     fn test_parse_nak() {
         let mut msg = Message::default();
+        msg.set_opcode(Opcode::BootReply);
         msg.set_xid(0x9999);
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Nak));
@@ -841,6 +901,8 @@ mod tests {
                 OptionCode::SubnetMask,
                 OptionCode::Router,
                 OptionCode::DomainNameServer,
+                OptionCode::Renewal,
+                OptionCode::Rebinding,
             ]))
         );
     }
@@ -947,6 +1009,8 @@ mod tests {
             gateway: Some(MOCK_SERVER_IP),
             dns_servers: vec![],
             lease_secs: 1800,
+            renewal_secs: None,
+            rebinding_secs: None,
             server_ip: Some(MOCK_SERVER_IP),
         };
 
@@ -963,6 +1027,8 @@ mod tests {
     #[test]
     fn test_parse_ack_empty_router_option_returns_none_gateway() {
         let mut msg = Message::default();
+        msg.set_opcode(Opcode::BootReply);
+        msg.set_yiaddr(MOCK_CLIENT_IP);
         msg.set_xid(0x1234);
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Ack));
@@ -978,6 +1044,8 @@ mod tests {
     #[test]
     fn test_parse_ack_multiple_routers_takes_first() {
         let mut msg = Message::default();
+        msg.set_opcode(Opcode::BootReply);
+        msg.set_yiaddr(MOCK_CLIENT_IP);
         msg.set_xid(0x1234);
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Ack));
@@ -995,8 +1063,10 @@ mod tests {
 
     #[test]
     fn test_parse_ack_extreme_lease_times() {
-        // Zero lease time
+        // Zero lease time falls back to DEFAULT_LEASE_SECS
         let mut msg_zero = Message::default();
+        msg_zero.set_opcode(Opcode::BootReply);
+        msg_zero.set_yiaddr(MOCK_CLIENT_IP);
         msg_zero.set_xid(0x1000);
         msg_zero
             .opts_mut()
@@ -1004,13 +1074,15 @@ mod tests {
         msg_zero.opts_mut().insert(DhcpOption::AddressLeaseTime(0));
 
         if let ParseAckResult::Ack(ack) = parse_ack_nak(&msg_zero, 0x1000) {
-            assert_eq!(ack.lease_secs, 0);
+            assert_eq!(ack.lease_secs, DEFAULT_LEASE_SECS);
         } else {
             panic!("Expected Ack");
         }
 
         // Max lease time (u32::MAX)
         let mut msg_max = Message::default();
+        msg_max.set_opcode(Opcode::BootReply);
+        msg_max.set_yiaddr(MOCK_CLIENT_IP);
         msg_max.set_xid(0x2000);
         msg_max
             .opts_mut()
@@ -1027,26 +1099,45 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_offer_special_yiaddr() {
-        let mut msg_zero = Message::default();
-        msg_zero.set_xid(0x5555);
-        msg_zero
+    fn test_parse_offer_and_ack_reject_invalid_yiaddr_and_boot_request() {
+        // BootRequest opcode must be rejected
+        let mut req_op = Message::default();
+        req_op.set_opcode(Opcode::BootRequest);
+        req_op.set_xid(0x5555);
+        req_op.set_yiaddr(MOCK_CLIENT_IP);
+        req_op
             .opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Offer));
-        msg_zero.set_yiaddr(Ipv4Addr::UNSPECIFIED);
+        assert!(parse_offer(&req_op, 0x5555).is_none());
 
-        let res = parse_offer(&msg_zero, 0x5555).unwrap();
-        assert_eq!(res.offered_ip, Ipv4Addr::UNSPECIFIED);
+        // Special/invalid yiaddr values must be rejected in both OFFER and ACK
+        for bad_ip in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(224, 0, 0, 1),
+        ] {
+            let mut offer_msg = Message::default();
+            offer_msg.set_opcode(Opcode::BootReply);
+            offer_msg.set_xid(0x5555);
+            offer_msg.set_yiaddr(bad_ip);
+            offer_msg
+                .opts_mut()
+                .insert(DhcpOption::MessageType(MessageType::Offer));
+            assert!(parse_offer(&offer_msg, 0x5555).is_none());
 
-        let mut msg_bcast = Message::default();
-        msg_bcast.set_xid(0x6666);
-        msg_bcast
-            .opts_mut()
-            .insert(DhcpOption::MessageType(MessageType::Offer));
-        msg_bcast.set_yiaddr(Ipv4Addr::BROADCAST);
-
-        let res_bcast = parse_offer(&msg_bcast, 0x6666).unwrap();
-        assert_eq!(res_bcast.offered_ip, Ipv4Addr::BROADCAST);
+            let mut ack_msg = Message::default();
+            ack_msg.set_opcode(Opcode::BootReply);
+            ack_msg.set_xid(0x6666);
+            ack_msg.set_yiaddr(bad_ip);
+            ack_msg
+                .opts_mut()
+                .insert(DhcpOption::MessageType(MessageType::Ack));
+            assert!(matches!(
+                parse_ack_nak(&ack_msg, 0x6666),
+                ParseAckResult::None
+            ));
+        }
     }
 
     #[test]
@@ -1168,6 +1259,7 @@ mod tests {
     #[test]
     fn test_parse_offer_and_ack_edge_cases() {
         let mut msg = dhcproto::v4::Message::default();
+        msg.set_opcode(Opcode::BootReply);
         msg.set_xid(0x5555);
         msg.set_yiaddr(Ipv4Addr::new(10, 0, 2, 15));
 
@@ -1188,6 +1280,45 @@ mod tests {
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Nak));
         assert!(matches!(parse_ack_nak(&msg, 0x5555), ParseAckResult::Nak));
+    }
+
+    #[test]
+    fn test_request_includes_option_55_and_t1_t2_options_are_honored() {
+        let mac = MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55);
+        let req = build_request_message(
+            mac,
+            0x1234,
+            MOCK_CLIENT_IP,
+            Some(MOCK_SERVER_IP),
+            Ipv4Addr::UNSPECIFIED,
+        );
+        assert!(
+            req.opts().get(OptionCode::ParameterRequestList).is_some(),
+            "DHCPREQUEST must include Option 55 Parameter Request List"
+        );
+
+        let mut ack_msg = Message::default();
+        ack_msg.set_opcode(Opcode::BootReply);
+        ack_msg.set_xid(0x1234);
+        ack_msg.set_yiaddr(MOCK_CLIENT_IP);
+        ack_msg
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Ack));
+        ack_msg
+            .opts_mut()
+            .insert(DhcpOption::AddressLeaseTime(1000));
+        ack_msg.opts_mut().insert(DhcpOption::Renewal(300));
+        ack_msg.opts_mut().insert(DhcpOption::Rebinding(700));
+
+        let ParseAckResult::Ack(ack) = parse_ack_nak(&ack_msg, 0x1234) else {
+            panic!("expected Ack");
+        };
+        assert_eq!(
+            resolve_lease_timers(ack.lease_secs, ack.renewal_secs, ack.rebinding_secs),
+            (300, 700)
+        );
+        // Out-of-order T1 >= T2 falls back cleanly
+        assert_eq!(resolve_lease_timers(1000, Some(900), Some(700)), (500, 700));
     }
 
     #[tokio::test]

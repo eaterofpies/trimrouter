@@ -12,9 +12,11 @@ use crate::services::utils::{
 use dhcproto::v4::CLIENT_PORT;
 use dhcproto::{Encodable, Encoder};
 use ipnet::Ipv4Net;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use pnet::util::MacAddr;
-use std::net::{IpAddr, Ipv4Addr};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::task::JoinHandle;
 
 const MIN_WAN_PREFIX_LEN: u8 = 1;
@@ -148,8 +150,30 @@ async fn handle_send_discover(raw_sock: &RawPacketSocket, wan_mac: MacAddr, xid:
     }
 }
 
+async fn send_unicast_renew_udp(
+    wan_interface: &str,
+    ciaddr: Ipv4Addr,
+    server_ip: Ipv4Addr,
+    payload: &[u8],
+) -> Result<(), std::io::Error> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    if !wan_interface.is_empty() {
+        sock.bind_device(Some(wan_interface.as_bytes()))?;
+    }
+    let bind_addr = SocketAddr::new(IpAddr::V4(ciaddr), CLIENT_PORT);
+    sock.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    let udp = TokioUdpSocket::from_std(std_sock)?;
+    let dest = SocketAddr::new(IpAddr::V4(server_ip), dhcproto::v4::SERVER_PORT);
+    udp.send_to(payload, dest).await?;
+    Ok(())
+}
+
 async fn handle_send_request(
     raw_sock: &RawPacketSocket,
+    wan_interface: &str,
     wan_mac: MacAddr,
     xid: u32,
     requested_ip: Ipv4Addr,
@@ -163,6 +187,23 @@ async fn handle_send_request(
         error!("[dhcp-client-parent] Failed to encode DHCPREQUEST: {}", e);
         return;
     }
+
+    // RFC 2131 §4.3.2: In RENEWING (ciaddr set and server IP known), send via kernel
+    // unicast UDP so ARP/routing resolves the L2 next-hop MAC (supports L3 relays).
+    if !ciaddr.is_unspecified()
+        && let Some(srv_ip) = server_ip
+    {
+        match send_unicast_renew_udp(wan_interface, ciaddr, srv_ip, &payload).await {
+            Ok(()) => return,
+            Err(e) => {
+                debug!(
+                    "[dhcp-client-parent] Unicast UDP renewal to {} failed ({}); falling back to raw frame",
+                    srv_ip, e
+                );
+            }
+        }
+    }
+
     let (src_ip, dest_ip) = if ciaddr.is_unspecified() {
         (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST)
     } else {
@@ -202,7 +243,16 @@ async fn handle_client_ipc_msg(
             ciaddr,
         } => {
             send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
-            handle_send_request(raw_sock, wan_mac, xid, requested_ip, server_ip, ciaddr).await;
+            handle_send_request(
+                raw_sock,
+                wan_interface,
+                wan_mac,
+                xid,
+                requested_ip,
+                server_ip,
+                ciaddr,
+            )
+            .await;
         }
         DhcpClientToParentMsg::ApplyWanLease {
             ip_address,
