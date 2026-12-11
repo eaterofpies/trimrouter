@@ -146,6 +146,18 @@ fn load_single_module(mod_name: &str) -> Result<LoadModuleResult, io::Error> {
     }
 }
 
+fn is_safe_relative_module_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return false;
+    }
+    path.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
+}
+
 fn parse_modules_dep(
     dep_file_path: &Path,
     modules_dir: &Path,
@@ -162,6 +174,13 @@ fn parse_modules_dep(
         }
         let mod_path_str = parts[0].trim();
         let mod_path = Path::new(mod_path_str);
+        if !is_safe_relative_module_path(mod_path) {
+            warn!(
+                "[init] Ignoring unsafe module path '{}' in modules.dep",
+                mod_path_str
+            );
+            continue;
+        }
         let stem = match mod_path
             .file_name()
             .and_then(|f| f.to_str())
@@ -229,7 +248,13 @@ fn resolve_deps_recursive_internal(
     }
 }
 
-fn load_resolved_module_paths(resolved: &[PathBuf]) -> bool {
+fn load_resolved_module_paths_with<F>(resolved: &[PathBuf], mut loader: F) -> bool
+where
+    F: FnMut(&Path) -> Result<LoadModuleResult, std::io::Error>,
+{
+    if resolved.is_empty() {
+        return false;
+    }
     let mut all_loaded = true;
     for path in resolved {
         let stem = match path
@@ -247,13 +272,14 @@ fn load_resolved_module_paths(resolved: &[PathBuf]) -> bool {
         let loaded = get_loaded_modules().lock().unwrap();
         if !loaded.contains(&stem) {
             drop(loaded);
-            match load_module(path) {
+            match loader(path) {
                 Ok(LoadModuleResult::Loaded) => {
                     info!("[init] Successfully loaded module {}", stem);
                     get_loaded_modules().lock().unwrap().insert(stem.clone());
                 }
                 Ok(LoadModuleResult::NoDevice) => {
-                    // Hardware not present; skip without logging an error
+                    // Hardware not present; signal caller to continue trying fallback candidates
+                    all_loaded = false;
                 }
                 Err(e) => {
                     error!("[init] Failed to load module {} ({:?}): {}", stem, path, e);
@@ -263,6 +289,10 @@ fn load_resolved_module_paths(resolved: &[PathBuf]) -> bool {
         }
     }
     all_loaded
+}
+
+fn load_resolved_module_paths(resolved: &[PathBuf]) -> bool {
+    load_resolved_module_paths_with(resolved, load_module)
 }
 
 fn load_module_with_dep_map(
@@ -287,7 +317,12 @@ fn load_module_with_dep_map(
         resolve_deps_recursive(actual_name, dep_map, &mut resolved, &mut visited);
 
         if resolved.is_empty() {
-            if !actual_name.contains(':') && load_single_module(actual_name).is_ok() {
+            if !actual_name.contains(':')
+                && matches!(
+                    load_single_module(actual_name),
+                    Ok(LoadModuleResult::Loaded)
+                )
+            {
                 any_success = true;
             }
             continue;
@@ -889,5 +924,51 @@ alias usb:v045Ep* usbnet\n\
     fn test_load_module_result_enum_variants() {
         assert_eq!(LoadModuleResult::Loaded, LoadModuleResult::Loaded);
         assert_ne!(LoadModuleResult::Loaded, LoadModuleResult::NoDevice);
+    }
+
+    #[test]
+    fn test_parse_modules_dep_rejects_path_traversal_and_absolute_paths() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "trimrouter_kmod_trav_test_{}",
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let dep_file = temp_dir.join("modules.dep");
+        let content = concat!(
+            "kernel/drivers/net/valid.ko:\n",
+            "/etc/evil.ko:\n",
+            "../../escape.ko:\n",
+            "kernel/../../../escape2.ko:\n",
+        );
+        fs::write(&dep_file, content).unwrap();
+
+        let map = parse_modules_dep(&dep_file, &temp_dir);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("valid"));
+        assert!(!map.contains_key("evil"));
+        assert!(!map.contains_key("escape"));
+        assert!(!map.contains_key("escape2"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_load_resolved_module_paths_returns_false_on_no_device_to_allow_fallback() {
+        let unique = rand::random::<u64>();
+        let hw_mod = PathBuf::from(format!("kernel/crypto/crc32c_intel_{}.ko", unique));
+        let generic_mod = PathBuf::from(format!("kernel/crypto/crc32c_generic_{}.ko", unique));
+
+        let first_ok =
+            load_resolved_module_paths_with(&[hw_mod], |_| Ok(LoadModuleResult::NoDevice));
+        assert!(
+            !first_ok,
+            "NoDevice must return false so alias candidate loop continues to fallback driver"
+        );
+
+        let fallback_ok =
+            load_resolved_module_paths_with(&[generic_mod], |_| Ok(LoadModuleResult::Loaded));
+        assert!(fallback_ok);
     }
 }
