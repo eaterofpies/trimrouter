@@ -6,11 +6,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tokio::time::{Duration, sleep};
 
 const MAX_INPUT_EVENT_DEVICES: usize = 32;
 const ACPI_DEVICE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
-const SIGNAL_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(500);
+
+pub type ShutdownSourceSender = watch::Sender<Option<&'static str>>;
+pub type ShutdownSourceReceiver = watch::Receiver<Option<&'static str>>;
 
 pub fn is_power_event(event_type: evdev::EventType, code: u16, value: i32) -> bool {
     event_type == evdev::EventType::KEY
@@ -20,15 +23,16 @@ pub fn is_power_event(event_type: evdev::EventType, code: u16, value: i32) -> bo
         && value == 1
 }
 
-pub async fn start_power_button_monitor<S: PowerOps + 'static>(
-    sys: Arc<S>,
+pub async fn start_power_button_monitor(
     shutdown_flag: Arc<AtomicBool>,
+    shutdown_source_tx: ShutdownSourceSender,
 ) {
     debug!("[init] Starting ACPI power button monitor loop...");
     let mut opened_devices = HashSet::new();
+    let mut shutdown_rx = shutdown_source_tx.subscribe();
 
     loop {
-        if shutdown_flag.load(Ordering::Relaxed) {
+        if shutdown_flag.load(Ordering::Relaxed) || shutdown_rx.borrow().is_some() {
             break;
         }
 
@@ -45,13 +49,16 @@ pub async fn start_power_button_monitor<S: PowerOps + 'static>(
                 opened_devices.insert(path);
                 tokio::spawn(monitor_single_power_device(
                     device,
-                    sys.clone(),
                     shutdown_flag.clone(),
+                    shutdown_source_tx.clone(),
                 ));
             }
         }
 
-        sleep(ACPI_DEVICE_SCAN_INTERVAL).await;
+        tokio::select! {
+            _ = sleep(ACPI_DEVICE_SCAN_INTERVAL) => {}
+            _ = shutdown_rx.changed() => {}
+        }
     }
 }
 
@@ -71,10 +78,10 @@ pub fn execute_clean_poweroff<S: PowerOps>(sys: &S, source: &'static str) {
     }
 }
 
-async fn monitor_single_power_device<S: PowerOps>(
+async fn monitor_single_power_device(
     device: evdev::Device,
-    sys: Arc<S>,
     shutdown_flag: Arc<AtomicBool>,
+    shutdown_source_tx: ShutdownSourceSender,
 ) {
     let Ok(mut stream) = device.into_event_stream() else {
         return;
@@ -85,14 +92,17 @@ async fn monitor_single_power_device<S: PowerOps>(
                 "[acpi] Power button pressed (event code: {}). Triggering system shutdown...",
                 event.code()
             );
-            shutdown_flag.store(true, Ordering::Relaxed);
-            execute_clean_poweroff(&*sys, "acpi");
+            shutdown_flag.store(true, Ordering::SeqCst);
+            let _ = shutdown_source_tx.send(Some("acpi"));
             break;
         }
     }
 }
 
-pub async fn start_signal_monitor<S: PowerOps>(sys: Arc<S>, shutdown_flag: Arc<AtomicBool>) {
+pub async fn start_signal_monitor(
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_source_tx: ShutdownSourceSender,
+) {
     debug!("[init] Starting system signal monitor...");
 
     let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
@@ -117,11 +127,19 @@ pub async fn start_signal_monitor<S: PowerOps>(sys: Arc<S>, shutdown_flag: Arc<A
     info!("[init] Received system signal: {}", received_signal);
     info!("[init] Performing clean shutdown...");
 
-    shutdown_flag.store(true, Ordering::Relaxed);
+    shutdown_flag.store(true, Ordering::SeqCst);
+    let _ = shutdown_source_tx.send(Some("init"));
+}
 
-    sleep(SIGNAL_SHUTDOWN_GRACE_PERIOD).await;
-
-    execute_clean_poweroff(&*sys, "init");
+pub async fn wait_for_shutdown_source(rx: &mut ShutdownSourceReceiver) -> &'static str {
+    loop {
+        if let Some(source) = *rx.borrow_and_update() {
+            return source;
+        }
+        if rx.changed().await.is_err() {
+            return "init";
+        }
+    }
 }
 
 #[cfg(test)]
@@ -216,5 +234,14 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], RebootMode::RB_POWER_OFF);
         assert_eq!(calls[1], RebootMode::RB_AUTOBOOT);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_shutdown_source_returns_triggered_source() {
+        let (tx, mut rx) = watch::channel(None);
+        let waiter = tokio::spawn(async move { wait_for_shutdown_source(&mut rx).await });
+        let _ = tx.send(Some("acpi"));
+        let source = waiter.await.expect("waiter should complete");
+        assert_eq!(source, "acpi");
     }
 }

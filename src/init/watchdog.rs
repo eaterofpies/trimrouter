@@ -5,10 +5,10 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 pub const DEFAULT_WATCHDOG_PATH: &str = "/dev/watchdog";
 pub const DEFAULT_WATCHDOG_INTERVAL_SECS: u64 = 5;
@@ -18,6 +18,8 @@ pub const KEEPALIVE_BYTE: u8 = b'\0';
 pub const MAGIC_CLOSE_BYTE: u8 = b'V';
 pub const MONITORED_SERVICE_COUNT: usize = 4;
 const WDIOC_GETTIMEOUT: u32 = 0x8004_5707;
+const DISARM_MAX_RETRIES: u32 = 10;
+const DISARM_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MonitoredService {
@@ -33,6 +35,12 @@ impl MonitoredService {
         MonitoredService::InterfaceMonitor,
         MonitoredService::DhcpClient,
         MonitoredService::LanManager,
+    ];
+
+    /// Services always active regardless of physical NIC presence.
+    pub const CORE: [MonitoredService; 2] = [
+        MonitoredService::DnsForwarder,
+        MonitoredService::InterfaceMonitor,
     ];
 
     pub const fn index(&self) -> usize {
@@ -55,16 +63,46 @@ impl std::fmt::Display for MonitoredService {
     }
 }
 
-pub type HeartbeatSender = Sender<MonitoredService>;
-pub type HeartbeatReceiver = Receiver<MonitoredService>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogMessage {
+    Heartbeat(MonitoredService),
+    Activate(MonitoredService),
+    Deactivate(MonitoredService),
+}
+
+pub type HeartbeatSender = Sender<WatchdogMessage>;
+pub type HeartbeatReceiver = Receiver<WatchdogMessage>;
 pub type ServiceLivenessMap = [Option<Instant>; MONITORED_SERVICE_COUNT];
+pub type MonitoredServiceMask = [bool; MONITORED_SERVICE_COUNT];
 
 pub fn send_service_heartbeat(tx: Option<&HeartbeatSender>, service: MonitoredService) {
     if let Some(sender) = tx
-        && let Err(e) = sender.try_send(service)
+        && let Err(e) = sender.try_send(WatchdogMessage::Heartbeat(service))
     {
         debug!(
             "[watchdog] Failed to send heartbeat for '{}': {}",
+            service, e
+        );
+    }
+}
+
+pub async fn register_monitored_service(tx: Option<&HeartbeatSender>, service: MonitoredService) {
+    if let Some(sender) = tx
+        && let Err(e) = sender.send(WatchdogMessage::Activate(service)).await
+    {
+        debug!(
+            "[watchdog] Failed to activate watchdog monitoring for '{}': {}",
+            service, e
+        );
+    }
+}
+
+pub async fn unregister_monitored_service(tx: Option<&HeartbeatSender>, service: MonitoredService) {
+    if let Some(sender) = tx
+        && let Err(e) = sender.send(WatchdogMessage::Deactivate(service)).await
+    {
+        debug!(
+            "[watchdog] Failed to deactivate watchdog monitoring for '{}': {}",
             service, e
         );
     }
@@ -120,6 +158,28 @@ impl LinuxWatchdog {
     }
 }
 
+fn write_byte_with_retry<W: Write>(writer: &mut W, byte: u8) -> io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..DISARM_MAX_RETRIES {
+        match writer.write_all(&[byte]).and_then(|()| writer.flush()) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                last_err = Some(e);
+                if attempt + 1 < DISARM_MAX_RETRIES {
+                    std::thread::sleep(DISARM_RETRY_DELAY);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("watchdog write retry exhausted")))
+}
+
 impl WatchdogDevice for LinuxWatchdog {
     fn keepalive(&mut self) -> io::Result<()> {
         let Some(file) = self.file.as_mut() else {
@@ -133,12 +193,12 @@ impl WatchdogDevice for LinuxWatchdog {
     }
 
     fn disarm(&mut self) -> io::Result<()> {
-        if let Some(mut file) = self.file.take() {
-            file.write_all(&[MAGIC_CLOSE_BYTE])?;
-            file.flush()
-        } else {
-            Ok(())
-        }
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        write_byte_with_retry(file, MAGIC_CLOSE_BYTE)?;
+        self.file = None;
+        Ok(())
     }
 
     fn driver_timeout(&self) -> Option<Duration> {
@@ -154,10 +214,42 @@ impl Drop for LinuxWatchdog {
     }
 }
 
-fn drain_heartbeats(rx: &mut HeartbeatReceiver, liveness: &mut ServiceLivenessMap) {
-    while let Ok(service) = rx.try_recv() {
-        liveness[service.index()] = Some(Instant::now());
+fn drain_watchdog_messages(
+    rx: &mut HeartbeatReceiver,
+    monitored: &mut MonitoredServiceMask,
+    liveness: &mut ServiceLivenessMap,
+) {
+    let now = Instant::now();
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            WatchdogMessage::Heartbeat(service) => {
+                liveness[service.index()] = Some(now);
+            }
+            WatchdogMessage::Activate(service) => {
+                info!(
+                    "[watchdog] Enabling watchdog supervision for '{}'.",
+                    service
+                );
+                monitored[service.index()] = true;
+                liveness[service.index()] = Some(now);
+            }
+            WatchdogMessage::Deactivate(service) => {
+                info!(
+                    "[watchdog] Disabling watchdog supervision for '{}' (interface removed).",
+                    service
+                );
+                monitored[service.index()] = false;
+                liveness[service.index()] = None;
+            }
+        }
     }
+}
+
+fn active_expected_services(monitored: &MonitoredServiceMask) -> Vec<MonitoredService> {
+    MonitoredService::ALL
+        .into_iter()
+        .filter(|svc| monitored[svc.index()])
+        .collect()
 }
 
 fn evaluate_health(
@@ -211,16 +303,9 @@ fn log_health_diagnostics(
     }
 }
 
-pub async fn start_watchdog_monitor<W>(
-    mut watchdog: W,
-    mut rx: HeartbeatReceiver,
-    expected_services: Vec<MonitoredService>,
-    shutdown_flag: Arc<AtomicBool>,
-) where
-    W: WatchdogDevice,
-{
+fn resolve_keepalive_interval<W: WatchdogDevice>(watchdog: &W) -> Duration {
     let base_interval = Duration::from_secs(DEFAULT_WATCHDOG_INTERVAL_SECS);
-    let interval = match watchdog.driver_timeout() {
+    match watchdog.driver_timeout() {
         Some(hw) if hw / 2 < base_interval && hw / 2 > Duration::from_secs(0) => {
             let clamped = hw / 2;
             info!(
@@ -231,13 +316,53 @@ pub async fn start_watchdog_monitor<W>(
             clamped
         }
         _ => base_interval,
-    };
+    }
+}
 
+fn disarm_on_shutdown<W: WatchdogDevice>(watchdog: &mut W) {
+    info!("[watchdog] Clean shutdown detected. Disarming watchdog...");
+    if let Err(e) = watchdog.disarm() {
+        warn!(
+            "[watchdog] Warning: failed to disarm watchdog on shutdown: {}",
+            e
+        );
+    }
+}
+
+fn pet_if_healthy<W: WatchdogDevice>(
+    watchdog: &mut W,
+    monitored: &MonitoredServiceMask,
+    liveness: &ServiceLivenessMap,
+    timeout: Duration,
+) {
+    let expected = active_expected_services(monitored);
+    if !evaluate_health(&expected, liveness, timeout) {
+        warn!("[watchdog] System health check failed! Skipping keepalive heartbeat.");
+        return;
+    }
+    if let Err(e) = watchdog.keepalive() {
+        error!("[watchdog] Failed to pet hardware watchdog: {}", e);
+    } else {
+        debug!("[watchdog] Petted hardware watchdog.");
+    }
+}
+
+pub async fn start_watchdog_monitor<W>(
+    mut watchdog: W,
+    mut rx: HeartbeatReceiver,
+    expected_services: Vec<MonitoredService>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    W: WatchdogDevice,
+{
+    let interval = resolve_keepalive_interval(&watchdog);
     let timeout = Duration::from_secs(DEFAULT_HEARTBEAT_TIMEOUT_SECS);
+    let mut monitored: MonitoredServiceMask = [false; MONITORED_SERVICE_COUNT];
     let mut liveness: ServiceLivenessMap = [None; MONITORED_SERVICE_COUNT];
 
     let start_time = Instant::now();
-    for &service in &expected_services {
+    for service in expected_services {
+        monitored[service.index()] = true;
         liveness[service.index()] = Some(start_time);
     }
 
@@ -250,29 +375,23 @@ pub async fn start_watchdog_monitor<W>(
     let mut ticker = tokio::time::interval(interval);
 
     loop {
-        ticker.tick().await;
-
-        if shutdown_flag.load(Ordering::Relaxed) {
-            info!("[watchdog] Clean shutdown detected. Disarming watchdog...");
-            if let Err(e) = watchdog.disarm() {
-                warn!(
-                    "[watchdog] Warning: failed to disarm watchdog on shutdown: {}",
-                    e
-                );
-            }
+        if *shutdown_rx.borrow_and_update() {
+            disarm_on_shutdown(&mut watchdog);
             break;
         }
 
-        drain_heartbeats(&mut rx, &mut liveness);
-
-        if evaluate_health(&expected_services, &liveness, timeout) {
-            if let Err(e) = watchdog.keepalive() {
-                error!("[watchdog] Failed to pet hardware watchdog: {}", e);
-            } else {
-                debug!("[watchdog] Petted hardware watchdog.");
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow_and_update() {
+                    disarm_on_shutdown(&mut watchdog);
+                    break;
+                }
             }
-        } else {
-            warn!("[watchdog] System health check failed! Skipping keepalive heartbeat.");
+            _ = ticker.tick() => {
+                drain_watchdog_messages(&mut rx, &mut monitored, &mut liveness);
+                pet_if_healthy(&mut watchdog, &monitored, &liveness, timeout);
+            }
         }
     }
 }
@@ -285,27 +404,27 @@ pub fn init_and_spawn_watchdog(
     enabled: bool,
     rx: HeartbeatReceiver,
     expected_services: Vec<MonitoredService>,
-    shutdown_flag: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
     watchdog_active_tx: WatchdogActiveSender,
-) {
+) -> Option<JoinHandle<()>> {
     if !enabled {
         info!(
             "[watchdog] Hardware watchdog is disabled by configuration. Spawning dummy heartbeat consumer."
         );
         let _ = watchdog_active_tx.send(false);
         spawn_dummy_heartbeat_consumer(rx);
-        return;
+        return None;
     }
 
     match LinuxWatchdog::open(DEFAULT_WATCHDOG_PATH) {
         Ok(watchdog) => {
             let _ = watchdog_active_tx.send(true);
-            tokio::spawn(start_watchdog_monitor(
+            Some(tokio::spawn(start_watchdog_monitor(
                 watchdog,
                 rx,
                 expected_services,
-                shutdown_flag,
-            ));
+                shutdown_rx,
+            )))
         }
         Err(e) => {
             info!(
@@ -314,6 +433,7 @@ pub fn init_and_spawn_watchdog(
             );
             let _ = watchdog_active_tx.send(false);
             spawn_dummy_heartbeat_consumer(rx);
+            None
         }
     }
 }
@@ -321,7 +441,7 @@ pub fn init_and_spawn_watchdog(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
 
     pub struct MockWatchdog {
@@ -363,29 +483,35 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn test_watchdog_monitor_pings_and_disarms() {
+    async fn test_watchdog_monitor_pings_and_disarms_immediately_on_shutdown() {
         let mock = MockWatchdog::new();
         let pings = mock.pings.clone();
         let disarmed = mock.disarmed.clone();
 
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (tx, rx) = mpsc::channel(HEARTBEAT_CHANNEL_CAPACITY);
 
-        let flag_clone = shutdown_flag.clone();
         let monitor_handle = tokio::spawn(async move {
-            start_watchdog_monitor(mock, rx, vec![MonitoredService::DnsForwarder], flag_clone)
+            start_watchdog_monitor(mock, rx, vec![MonitoredService::DnsForwarder], shutdown_rx)
                 .await;
         });
 
         // Send a heartbeat
-        let _ = tx.send(MonitoredService::DnsForwarder).await;
+        let _ = tx
+            .send(WatchdogMessage::Heartbeat(MonitoredService::DnsForwarder))
+            .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(*pings.lock().unwrap() >= 1);
 
-        // Trigger clean shutdown
-        shutdown_flag.store(true, Ordering::Relaxed);
-        let _ = monitor_handle.await;
+        // Trigger clean shutdown and verify watchdog disarms promptly (well under 5s tick)
+        let shutdown_start = Instant::now();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), monitor_handle)
+            .await
+            .expect("watchdog monitor must exit promptly on shutdown")
+            .expect("watchdog monitor task panicked");
 
+        assert!(shutdown_start.elapsed() < Duration::from_secs(1));
         assert!(*disarmed.lock().unwrap());
     }
 
@@ -393,10 +519,9 @@ pub mod tests {
     async fn test_watchdog_monitor_skips_when_heartbeat_stale() {
         let mock = MockWatchdog::new();
         let pings = mock.pings.clone();
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (_tx, rx) = mpsc::channel(HEARTBEAT_CHANNEL_CAPACITY);
 
-        let flag_clone = shutdown_flag.clone();
         let monitor_handle = tokio::spawn(async move {
             let mut liveness: ServiceLivenessMap = [None; MONITORED_SERVICE_COUNT];
             // Stale timestamp (35s ago)
@@ -410,11 +535,11 @@ pub mod tests {
                 timeout
             ));
 
-            start_watchdog_monitor(mock, rx, vec![MonitoredService::DhcpClient], flag_clone).await;
+            start_watchdog_monitor(mock, rx, vec![MonitoredService::DhcpClient], shutdown_rx).await;
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
-        shutdown_flag.store(true, Ordering::Relaxed);
+        let _ = shutdown_tx.send(true);
         let _ = monitor_handle.await;
         assert!(*pings.lock().unwrap() >= 1); // Startup initialized to now, so 1 initial ping
     }
@@ -424,9 +549,87 @@ pub mod tests {
         let (tx, rx) = mpsc::channel(2);
         spawn_dummy_heartbeat_consumer(rx);
 
-        assert!(tx.send(MonitoredService::DnsForwarder).await.is_ok());
-        assert!(tx.send(MonitoredService::DhcpClient).await.is_ok());
-        assert!(tx.send(MonitoredService::LanManager).await.is_ok());
+        assert!(
+            tx.send(WatchdogMessage::Heartbeat(MonitoredService::DnsForwarder))
+                .await
+                .is_ok()
+        );
+        assert!(
+            tx.send(WatchdogMessage::Activate(MonitoredService::DhcpClient))
+                .await
+                .is_ok()
+        );
+        assert!(
+            tx.send(WatchdogMessage::Deactivate(MonitoredService::LanManager))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_write_byte_with_retry_handles_transient_wouldblock_and_interrupted() {
+        struct FlakyWriter {
+            failures_remaining: usize,
+            written: Vec<u8>,
+        }
+
+        impl Write for FlakyWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.failures_remaining == 2 {
+                    self.failures_remaining -= 1;
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN"));
+                }
+                if self.failures_remaining == 1 {
+                    self.failures_remaining -= 1;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = FlakyWriter {
+            failures_remaining: 2,
+            written: Vec::new(),
+        };
+        write_byte_with_retry(&mut writer, MAGIC_CLOSE_BYTE).expect("retry should succeed");
+        assert_eq!(writer.written, vec![MAGIC_CLOSE_BYTE]);
+    }
+
+    #[tokio::test]
+    async fn test_drain_watchdog_messages_activates_and_deactivates_dynamic_services() {
+        let (tx, mut rx) = mpsc::channel(HEARTBEAT_CHANNEL_CAPACITY);
+        let mut monitored: MonitoredServiceMask = [false; MONITORED_SERVICE_COUNT];
+        let mut liveness: ServiceLivenessMap = [None; MONITORED_SERVICE_COUNT];
+        monitored[MonitoredService::DnsForwarder.index()] = true;
+        liveness[MonitoredService::DnsForwarder.index()] = Some(Instant::now());
+
+        // Without NIC activation, DhcpClient is not required.
+        let expected = active_expected_services(&monitored);
+        assert_eq!(expected, vec![MonitoredService::DnsForwarder]);
+        assert!(evaluate_health(
+            &expected,
+            &liveness,
+            Duration::from_secs(30)
+        ));
+
+        // Activate DhcpClient when WAN NIC appears.
+        register_monitored_service(Some(&tx), MonitoredService::DhcpClient).await;
+        drain_watchdog_messages(&mut rx, &mut monitored, &mut liveness);
+        let expected = active_expected_services(&monitored);
+        assert!(expected.contains(&MonitoredService::DhcpClient));
+        assert!(liveness[MonitoredService::DhcpClient.index()].is_some());
+
+        // Deactivate DhcpClient when WAN NIC disappears.
+        unregister_monitored_service(Some(&tx), MonitoredService::DhcpClient).await;
+        drain_watchdog_messages(&mut rx, &mut monitored, &mut liveness);
+        let expected = active_expected_services(&monitored);
+        assert!(!expected.contains(&MonitoredService::DhcpClient));
+        assert!(liveness[MonitoredService::DhcpClient.index()].is_none());
     }
 
     #[test]

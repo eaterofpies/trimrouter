@@ -23,35 +23,44 @@ use std::fs::{self, OpenOptions, metadata, set_permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, IntoRawFd};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use storage::{
     ensure_log_partition_in_mbr, mount_boot_partition, setup_log_partition, wait_for_boot_partition,
 };
 use system::{
     ProcessOps, RealSystem, mount_virtual_filesystems, register_panic_handler, setup_resolv_conf,
 };
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use watchdog::{
     HEARTBEAT_CHANNEL_CAPACITY, HeartbeatReceiver, HeartbeatSender, MonitoredService,
     init_and_spawn_watchdog,
 };
 
+const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const WATCHDOG_DISARM_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub async fn run_as_init(sys: Arc<RealSystem>) {
     let config = early_boot(sys.clone());
 
     let (heartbeat_tx, heartbeat_rx) = tokio::sync::mpsc::channel(HEARTBEAT_CHANNEL_CAPACITY);
-    let (watchdog_active_tx, watchdog_active_rx) = tokio::sync::watch::channel(false);
+    let (watchdog_active_tx, watchdog_active_rx) = watch::channel(false);
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let sig_handle = start_system_services(
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_source_tx, mut shutdown_source_rx) = watch::channel::<Option<&'static str>>(None);
+    let watchdog_handle = start_system_services(
         sys.clone(),
         shutdown_flag.clone(),
+        shutdown_rx,
+        shutdown_source_tx,
         config.watchdog,
         heartbeat_rx,
         watchdog_active_tx,
     );
 
     let mut dns_forwarder = configure_networking_and_services(
-        sys,
+        sys.clone(),
         config,
         heartbeat_tx,
         watchdog_active_rx,
@@ -59,15 +68,26 @@ pub async fn run_as_init(sys: Arc<RealSystem>) {
     )
     .await;
 
-    // Keep the main thread alive waiting for the signal handler to finish
-    if let Err(e) = sig_handle.await {
-        error!("[init] Signal handler task encountered an error: {}", e);
-    }
+    let shutdown_source = power::wait_for_shutdown_source(&mut shutdown_source_rx).await;
+    shutdown_flag.store(true, Ordering::SeqCst);
+    let _ = shutdown_tx.send(true);
 
     info!("[init] Stopping services...");
-    if let Err(e) = dns_forwarder.stop().await {
-        error!("[init] Failed to stop DNS forwarder: {}", e);
+    match tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, dns_forwarder.stop()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!("[init] Failed to stop DNS forwarder: {}", e),
+        Err(_) => warn!("[init] Timed out waiting for DNS forwarder to stop"),
     }
+
+    if let Some(handle) = watchdog_handle {
+        match tokio::time::timeout(WATCHDOG_DISARM_TIMEOUT, handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("[init] Watchdog monitor task failed during shutdown: {}", e),
+            Err(_) => warn!("[init] Timed out waiting for watchdog disarm on shutdown"),
+        }
+    }
+
+    power::execute_clean_poweroff(sys.as_ref(), shutdown_source);
 }
 
 fn early_boot(sys: Arc<RealSystem>) -> RouterConfig {
@@ -199,45 +219,47 @@ fn load_and_apply_config(sys: &RealSystem) -> RouterConfig {
 fn start_system_services(
     sys: Arc<RealSystem>,
     shutdown_flag: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_source_tx: power::ShutdownSourceSender,
     watchdog_enabled: bool,
     heartbeat_rx: HeartbeatReceiver,
     watchdog_active_tx: WatchdogActiveSender,
-) -> JoinHandle<()> {
+) -> Option<JoinHandle<()>> {
     // Spawn orphan process reaper
-    let reaper_sys = sys.clone();
+    let reaper_sys = sys;
     let reaper_shutdown = shutdown_flag.clone();
     tokio::spawn(async move {
         reaper::start_orphan_reaper(reaper_sys, reaper_shutdown).await;
     });
 
     // Spawn ACPI Power Button Monitor
-    let power_sys = sys.clone();
     let power_shutdown = shutdown_flag.clone();
+    let power_source_tx = shutdown_source_tx.clone();
     tokio::spawn(async move {
-        power::start_power_button_monitor(power_sys, power_shutdown).await;
+        power::start_power_button_monitor(power_shutdown, power_source_tx).await;
     });
 
-    // Spawn hardware watchdog supervisor
-    let expected_services = MonitoredService::ALL.to_vec();
-    init_and_spawn_watchdog(
+    // Spawn hardware watchdog supervisor (core services always required; NIC-bound
+    // services are dynamically activated/deactivated by `interface::monitor_interfaces`)
+    let expected_services = MonitoredService::CORE.to_vec();
+    let watchdog_handle = init_and_spawn_watchdog(
         watchdog_enabled,
         heartbeat_rx,
         expected_services,
-        shutdown_flag.clone(),
+        shutdown_rx,
         watchdog_active_tx,
     );
 
     // Spawn system signal monitor
-    let sig_sys = sys.clone();
     let sig_shutdown = shutdown_flag.clone();
-    let sig_handle = tokio::spawn(async move {
-        power::start_signal_monitor(sig_sys, sig_shutdown).await;
+    tokio::spawn(async move {
+        power::start_signal_monitor(sig_shutdown, shutdown_source_tx).await;
     });
 
     // Spawn kernel message stream reader
     kmsg::start_kmsg_logger(shutdown_flag);
 
-    sig_handle
+    watchdog_handle
 }
 
 async fn configure_networking_and_services(
