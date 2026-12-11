@@ -1,5 +1,5 @@
 use crate::error::RouterError;
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use nix::mount::MsFlags;
 use nix::sys::reboot::RebootMode;
 use nix::sys::signal::Signal;
@@ -192,20 +192,25 @@ pub const PANIC_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const PANIC_REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 fn log_panic_info(info: &std::panic::PanicHookInfo<'_>) {
-    error!("====================================================");
-    error!("CRITICAL: TRIMROUTER PANICKED!");
+    crate::logging::try_log_panic("====================================================");
+    crate::logging::try_log_panic("CRITICAL: TRIMROUTER PANICKED!");
     if let Some(s) = info.payload().downcast_ref::<&str>() {
-        error!("Panic Cause: {}", s);
+        crate::logging::try_log_panic(&format!("Panic Cause: {}", s));
     } else if let Some(s) = info.payload().downcast_ref::<String>() {
-        error!("Panic Cause: {}", s);
+        crate::logging::try_log_panic(&format!("Panic Cause: {}", s));
     } else {
-        error!("Panic Cause: Unknown");
+        crate::logging::try_log_panic("Panic Cause: Unknown");
     }
     if let Some(loc) = info.location() {
-        error!("Location: {}:{}:{}", loc.file(), loc.line(), loc.column());
+        crate::logging::try_log_panic(&format!(
+            "Location: {}:{}:{}",
+            loc.file(),
+            loc.line(),
+            loc.column()
+        ));
     }
-    error!("====================================================");
-    crate::logging::flush();
+    crate::logging::try_log_panic("====================================================");
+    crate::logging::try_flush();
 }
 
 enum ReapOutcome {
@@ -217,16 +222,16 @@ fn reap_and_check_all_exited<S: ProcessOps>(sys: &S) -> ReapOutcome {
     loop {
         match sys.waitpid(Some(Pid::from_raw(-1)), Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::Exited(pid, code)) => {
-                info!(
+                crate::logging::try_log_panic(&format!(
                     "[init] Reaped child process PID {} (exit status {})",
                     pid, code
-                );
+                ));
             }
             Ok(WaitStatus::Signaled(pid, sig, _)) => {
-                info!(
+                crate::logging::try_log_panic(&format!(
                     "[init] Reaped child process PID {} (terminated with signal {})",
                     pid, sig
-                );
+                ));
             }
             Ok(WaitStatus::StillAlive) => return ReapOutcome::ChildrenStillRunning,
             Err(nix::Error::ECHILD) => return ReapOutcome::NoChildrenRemaining,
@@ -236,22 +241,22 @@ fn reap_and_check_all_exited<S: ProcessOps>(sys: &S) -> ReapOutcome {
 }
 
 fn terminate_children_with_grace<S: ProcessOps>(sys: &S) {
-    info!("[init] Sending SIGTERM to all child processes...");
+    crate::logging::try_log_panic("[init] Sending SIGTERM to all child processes...");
     let _ = sys.kill(Pid::from_raw(-1), Signal::SIGTERM);
 
     let start_time = std::time::Instant::now();
     while start_time.elapsed() < PANIC_GRACE_PERIOD {
         if let ReapOutcome::NoChildrenRemaining = reap_and_check_all_exited(sys) {
-            info!("[init] All child processes exited cleanly.");
+            crate::logging::try_log_panic("[init] All child processes exited cleanly.");
             return;
         }
         thread::sleep(PANIC_REAP_POLL_INTERVAL);
     }
 
-    warn!(
+    crate::logging::try_log_panic(&format!(
         "[init] Grace period expired ({}s). Sending SIGKILL to remaining child processes...",
         PANIC_GRACE_PERIOD.as_secs()
-    );
+    ));
     let _ = sys.kill(Pid::from_raw(-1), Signal::SIGKILL);
     thread::sleep(PANIC_REAP_POLL_INTERVAL);
     let _ = reap_and_check_all_exited(sys);
@@ -262,14 +267,14 @@ fn halt_on_panic<S: PowerOps + ProcessOps>(sys: &S) {
         return;
     }
     let panic_start = std::time::Instant::now();
-    error!(
+    crate::logging::try_log_panic(&format!(
         "[init] Panic recovery initiated. Rebooting in {} seconds...",
         PANIC_REBOOT_DELAY.as_secs()
-    );
+    ));
 
     terminate_children_with_grace(sys);
 
-    crate::logging::flush();
+    crate::logging::try_flush();
     sys.sync();
 
     let elapsed = panic_start.elapsed();
@@ -277,8 +282,8 @@ fn halt_on_panic<S: PowerOps + ProcessOps>(sys: &S) {
         thread::sleep(PANIC_REBOOT_DELAY - elapsed);
     }
 
-    error!("[init] Rebooting system now...");
-    crate::logging::flush();
+    crate::logging::try_log_panic("[init] Rebooting system now...");
+    crate::logging::try_flush();
     sys.sync();
     let _ = sys.reboot(RebootMode::RB_AUTOBOOT);
 }
@@ -544,5 +549,25 @@ mod tests {
         assert_eq!(kills.len(), 2);
         assert_eq!(kills[0].1, Signal::SIGTERM);
         assert_eq!(kills[1].1, Signal::SIGKILL);
+    }
+
+    #[test]
+    fn test_panic_recovery_does_not_deadlock_when_global_logger_locked() {
+        let sys = MockSystem::new();
+        {
+            let mut list = sys.waitpid_results.lock().unwrap();
+            list.push(Err(nix::Error::ECHILD));
+        }
+
+        // Hold GLOBAL_LOGGER on the current thread to simulate a panic inside the logger.
+        let _logger_guard = crate::logging::get_logger().lock().unwrap();
+
+        crate::logging::try_log_panic("simulated panic while logger locked");
+        crate::logging::try_flush();
+        terminate_children_with_grace(&sys);
+
+        let kills = sys.kill_calls.lock().unwrap();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].1, Signal::SIGTERM);
     }
 }

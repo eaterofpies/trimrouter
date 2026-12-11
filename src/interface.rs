@@ -278,12 +278,13 @@ async fn activate_startup_interfaces(
                 "[interface] Interface {} (MAC: {}) detected at startup. Renaming and starting services...",
                 iface.name, iface.mac
             );
-            detected_indices.insert(index);
             if let Err(e) = activate_interface(iface, index, &name, heartbeat_tx).await {
-                panic!(
-                    "CRITICAL: Failed to activate interface {} on startup: {}",
+                error!(
+                    "[interface] Failed to activate interface {} on startup: {}",
                     iface.name, e
                 );
+            } else {
+                detected_indices.insert(index);
             }
         }
     }
@@ -299,10 +300,11 @@ pub async fn monitor_interfaces(
         match rtnetlink::new_multicast_connection(&[MulticastGroup::Link]) {
             Ok(res) => res,
             Err(e) => {
-                panic!(
+                error!(
                     "[interface] Failed to create Netlink multicast socket: {}",
                     e
                 );
+                return;
             }
         };
     tokio::spawn(connection);
@@ -336,8 +338,8 @@ pub async fn monitor_interfaces(
                     )
                     .await;
                     if let Err(e) = res {
-                        panic!(
-                            "CRITICAL: Interface monitoring or configuration failure: {}",
+                        error!(
+                            "[interface] Interface monitoring or configuration error: {}",
                             e
                         );
                     }
@@ -558,6 +560,27 @@ pub async fn find_interface_by_mac(target_mac: MacAddr) -> Option<(u32, String)>
     None
 }
 
+async fn free_colliding_interface_name(
+    target_name: &str,
+    target_index: u32,
+) -> Result<(), RouterError> {
+    let handle = create_rtnetlink_handle()?;
+    let mut links = handle.link().get().execute();
+    while let Ok(Some(link)) = links.try_next().await {
+        let index = link.header.index;
+        let (name, _) = parse_link_attributes(link.attributes);
+        if index != target_index && name.as_deref() == Some(target_name) {
+            let temp_name = format!("{}_old_{}", target_name, index);
+            warn!(
+                "[interface] Interface name collision: renaming existing interface {} (index {}) to {} to free up the name",
+                target_name, index, temp_name
+            );
+            rename_interface_by_index(index, &temp_name).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Renames the interface to its configured target name and brings it up.
 pub async fn rename_and_up_interface(
     target_name: &str,
@@ -568,6 +591,8 @@ pub async fn rename_and_up_interface(
     if current_name == target_name {
         return Ok(());
     }
+
+    free_colliding_interface_name(target_name, index).await?;
 
     info!(
         "[interface] Renaming interface {} (index {}) to {} based on MAC {}",
