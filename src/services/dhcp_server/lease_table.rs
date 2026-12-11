@@ -108,17 +108,23 @@ impl LeaseTable {
 
     /// Inserts or replaces the lease for `mac`, updating the IP index atomically.
     pub fn insert(&mut self, mac: MacAddr, lease: ClientLease) {
-        if let Some(old) = self.by_mac.get(&mac) {
-            self.allocated_ips.remove(&old.ip);
+        let new_ip = lease.ip;
+        let old_ip = self.by_mac.insert(mac, lease).map(|old| old.ip);
+        if let Some(prev_ip) = old_ip
+            && prev_ip != new_ip
+            && !self.by_mac.values().any(|l| l.ip == prev_ip)
+        {
+            self.allocated_ips.remove(&prev_ip);
         }
-        self.allocated_ips.insert(lease.ip);
-        self.by_mac.insert(mac, lease);
+        self.allocated_ips.insert(new_ip);
     }
 
     /// Removes the lease for `mac` and updates the IP index atomically.
     pub fn remove(&mut self, mac: &MacAddr) -> Option<ClientLease> {
         let lease = self.by_mac.remove(mac)?;
-        self.allocated_ips.remove(&lease.ip);
+        if !self.by_mac.values().any(|l| l.ip == lease.ip) {
+            self.allocated_ips.remove(&lease.ip);
+        }
         Some(lease)
     }
 
@@ -229,6 +235,37 @@ impl LeaseTable {
         Some(ip)
     }
 
+    /// Validates a requested IP (or existing lease) without committing a lease.
+    pub fn validate_request_ip(
+        &self,
+        client_mac: MacAddr,
+        requested_ip: Option<Ipv4Addr>,
+        server_ip: Ipv4Addr,
+        net: ipnet::Ipv4Net,
+    ) -> Option<Ipv4Addr> {
+        let target_ip = requested_ip.or_else(|| self.get(&client_mac).map(|l| l.ip))?;
+        if target_ip == server_ip
+            || target_ip == net.network()
+            || target_ip == net.broadcast()
+            || !net.contains(&target_ip)
+            || self.is_ip_taken_by_other(target_ip, client_mac)
+            || self.is_conflict_active(target_ip)
+        {
+            return None;
+        }
+
+        // Static reservation validation
+        if let Some(static_lease) = self.static_leases.get(&client_mac) {
+            if target_ip != static_lease.ip {
+                return None;
+            }
+        } else if self.reserved_ips.contains(&target_ip) {
+            return None;
+        }
+
+        Some(target_ip)
+    }
+
     /// Validates a requested IP (or existing lease) and confirms the lease duration.
     /// Returns `(assigned_ip, assigned_hostname, old_hostname_to_deregister)`.
     pub fn validate_and_confirm(
@@ -240,25 +277,8 @@ impl LeaseTable {
         duration: Duration,
         requested_hostname: Option<String>,
     ) -> Option<LeaseConfirmation> {
-        let target_ip = requested_ip.or_else(|| self.get(&client_mac).map(|l| l.ip))?;
-        if target_ip == server_ip
-            || target_ip == net.network()
-            || target_ip == net.broadcast()
-            || !net.contains(&target_ip)
-            || self.is_ip_taken_by_other(target_ip, client_mac)
-        {
-            return None;
-        }
-
-        // Static reservation validation
+        let target_ip = self.validate_request_ip(client_mac, requested_ip, server_ip, net)?;
         let static_lease_opt = self.static_leases.get(&client_mac);
-        if let Some(static_lease) = static_lease_opt {
-            if target_ip != static_lease.ip {
-                return None;
-            }
-        } else if self.reserved_ips.contains(&target_ip) {
-            return None;
-        }
 
         let old_hostname = self.get(&client_mac).and_then(|l| l.hostname.clone());
         let target_hostname = static_lease_opt
@@ -386,6 +406,13 @@ pub enum LeaseCommand {
         duration: Duration,
         hostname: Option<String>,
     },
+    ValidateRequestIp {
+        client_mac: MacAddr,
+        requested_ip: Option<Ipv4Addr>,
+        server_ip: Ipv4Addr,
+        net: ipnet::Ipv4Net,
+        reply_tx: oneshot::Sender<Option<Ipv4Addr>>,
+    },
     ValidateAndConfirmRequest {
         client_mac: MacAddr,
         requested_ip: Option<Ipv4Addr>,
@@ -489,6 +516,27 @@ impl LeaseHandle {
                 hostname,
             })
             .await;
+    }
+
+    pub async fn validate_request_ip(
+        &self,
+        client_mac: MacAddr,
+        requested_ip: Option<Ipv4Addr>,
+        server_ip: Ipv4Addr,
+        net: ipnet::Ipv4Net,
+    ) -> Option<Ipv4Addr> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.sender
+            .send(LeaseCommand::ValidateRequestIp {
+                client_mac,
+                requested_ip,
+                server_ip,
+                net,
+                reply_tx,
+            })
+            .await
+            .ok()?;
+        reply_rx.await.ok()?
     }
 
     pub async fn validate_and_confirm_request(
@@ -654,6 +702,16 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
                 },
             );
         }
+        LeaseCommand::ValidateRequestIp {
+            client_mac,
+            requested_ip,
+            server_ip,
+            net,
+            reply_tx,
+        } => {
+            let result = leases.validate_request_ip(client_mac, requested_ip, server_ip, net);
+            let _ = reply_tx.send(result);
+        }
         LeaseCommand::ValidateAndConfirmRequest {
             client_mac,
             requested_ip,
@@ -678,9 +736,7 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
             client_mac,
             reply_tx,
         } => {
-            let is_conflict = leases
-                .get_mac_by_ip(target_ip)
-                .is_some_and(|mac| mac != client_mac);
+            let is_conflict = leases.is_ip_taken_by_other(target_ip, client_mac);
             let _ = reply_tx.send(is_conflict);
         }
         LeaseCommand::RecordConflict { ip, duration } => {
@@ -968,5 +1024,80 @@ mod tests {
 
         // 3. Static client itself can still claim its own reserved hostname
         assert!(!table.is_hostname_taken_by_other("nas", static_mac));
+    }
+
+    #[tokio::test]
+    async fn test_check_conflict_deterministic_and_allocated_ips_preserved_on_remove() {
+        let leases = spawn_lease_actor();
+        let net: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+
+        // Run across many MAC pairs to rule out HashMap iteration order luck
+        for i in 1..=32u8 {
+            let client_mac = MacAddr::new(0x02, 0x00, 0x00, 0x00, 0x01, i);
+            let conflict_mac = MacAddr::new(0x02, 0x00, 0x00, 0x00, 0x02, i);
+            let ip = Ipv4Addr::new(192, 168, 1, 100 + i);
+
+            leases
+                .confirm_lease(client_mac, ip, Duration::from_secs(60), None)
+                .await;
+            leases.add_neighbor(conflict_mac, ip).await;
+
+            assert!(
+                leases.check_conflict(ip, client_mac).await,
+                "Conflict must always be detected regardless of HashMap order (iter {})",
+                i
+            );
+        }
+
+        // Direct LeaseTable test: removing client_mac must keep IP in allocated_ips while conflict_mac holds it
+        let mut table = LeaseTable::new();
+        let client_mac = MacAddr::new(0x02, 0xaa, 0x00, 0x00, 0x00, 0x01);
+        let conflict_mac = MacAddr::new(0x02, 0xbb, 0x00, 0x00, 0x00, 0x02);
+        let shared_ip = Ipv4Addr::new(192, 168, 1, 2);
+
+        table.insert(
+            client_mac,
+            ClientLease {
+                ip: shared_ip,
+                expiry: Instant::now() + Duration::from_secs(60),
+                hostname: None,
+            },
+        );
+        table.update_from_neighbor(conflict_mac, shared_ip);
+        table.remove(&client_mac);
+
+        assert!(
+            !table.is_ip_available(shared_ip),
+            "IP still held by conflict_mac must remain marked allocated after removing client_mac"
+        );
+        let next_ip = table.next_available_ip(net, server_ip).unwrap();
+        assert_ne!(next_ip, shared_ip);
+    }
+
+    #[test]
+    fn test_validate_request_ip_rejects_active_conflict_hold() {
+        let mut table = LeaseTable::new();
+        let net: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+        let mac = MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55);
+        let conflicted_ip = Ipv4Addr::new(192, 168, 1, 42);
+
+        table.record_conflict(conflicted_ip, Duration::from_secs(60));
+        assert_eq!(
+            table.validate_request_ip(mac, Some(conflicted_ip), server_ip, net),
+            None
+        );
+        assert_eq!(
+            table.validate_and_confirm(
+                mac,
+                Some(conflicted_ip),
+                server_ip,
+                net,
+                Duration::from_secs(3600),
+                None,
+            ),
+            None
+        );
     }
 }
