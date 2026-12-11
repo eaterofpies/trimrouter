@@ -135,7 +135,7 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
    * Incoming traffic on the WAN interface targeting port `80` is rejected by the Netfilter default-drop rule.
    * The HTTP server binds to the LAN interface using `SO_BINDTODEVICE` and the active LAN gateway IP address, supervised directly by the `LanManager` to migrate seamlessly across subnet shifts.
 2. **Host Header Validation (DNS Rebinding Mitigation)**:
-   * Every incoming HTTP request must include a valid `Host` header matching allowed router hostnames (`router.lan`, `router`, `router.local`), local loopback addresses (`localhost`, `127.0.0.1`, `::1`), or the current LAN gateway IP address.
+   * Every incoming HTTP request must include a valid RFC 9110 `Host` header (parsed via `http::uri::Authority`, forbidding userinfo and invalid/empty ports) matching allowed router hostnames (`router.lan`, `router`, `router.local`), local loopback addresses (`localhost`, `127.0.0.1`, `[::1]`), or the current LAN gateway IP address.
    * Requests with unauthorized or foreign `Host` headers are rejected with `HTTP 400 Bad Request`.
 3. **HTTP Security Headers**:
    * All HTTP responses include standard defensive headers:
