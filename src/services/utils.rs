@@ -642,7 +642,19 @@ pub async fn handle_supervisor_restart_delay(
 }
 
 pub async fn terminate_worker(pid: u32) {
-    let pid = nix::unistd::Pid::from_raw(pid as i32);
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        warn!(
+            "[utils] Refusing to terminate out-of-range worker PID {}",
+            pid
+        );
+        return;
+    };
+    if raw_pid <= 1 {
+        warn!("[utils] Refusing to terminate invalid worker PID {}", pid);
+        return;
+    }
+
+    let pid = nix::unistd::Pid::from_raw(raw_pid);
     if let Err(e) = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM) {
         if e != nix::errno::Errno::ESRCH {
             warn!(
@@ -1042,6 +1054,13 @@ mod tests {
             map_transient_raw_error(perm_denied).kind(),
             ErrorKind::PermissionDenied
         );
+    }
+
+    #[tokio::test]
+    async fn test_terminate_worker_rejects_invalid_pids() {
+        terminate_worker(0).await;
+        terminate_worker(1).await;
+        terminate_worker(u32::MAX).await;
     }
 
     #[tokio::test]
