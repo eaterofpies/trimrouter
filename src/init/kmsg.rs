@@ -49,8 +49,34 @@ pub fn start_kmsg_logger(shutdown_flag: Arc<AtomicBool>) -> task::JoinHandle<()>
     })
 }
 
+fn read_kmsg_stream<R: Read>(mut reader: R, shutdown_flag: Arc<AtomicBool>) {
+    let mut buf = [0u8; KMSG_READ_BUFFER_SIZE];
+    while !shutdown_flag.load(Ordering::Relaxed) {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some((level, msg)) = parse_kmsg_record(&buf[..n]) {
+                    let formatted = format!("[{}] {}", KERNEL_LOG_TAG, msg);
+                    crate::logging::log_raw_with_level(level, &formatted);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                // Linux /dev/kmsg returns EPIPE when ring-buffer entries were overwritten;
+                // subsequent reads resume from the next available record.
+                debug!("[kmsg] Kernel log ring-buffer overrun (EPIPE); continuing.");
+                continue;
+            }
+            Err(e) => {
+                debug!("[kmsg] Kernel log streaming stopped: {}", e);
+                break;
+            }
+        }
+    }
+}
+
 fn run_kmsg_reader(kmsg_path: &Path, shutdown_flag: Arc<AtomicBool>) {
-    let mut file = match File::open(kmsg_path) {
+    let file = match File::open(kmsg_path) {
         Ok(f) => f,
         Err(e) => {
             debug!(
@@ -61,24 +87,7 @@ fn run_kmsg_reader(kmsg_path: &Path, shutdown_flag: Arc<AtomicBool>) {
             return;
         }
     };
-
-    let mut buf = [0u8; KMSG_READ_BUFFER_SIZE];
-    while !shutdown_flag.load(Ordering::Relaxed) {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some((level, msg)) = parse_kmsg_record(&buf[..n]) {
-                    let formatted = format!("[{}] {}", KERNEL_LOG_TAG, msg);
-                    crate::logging::log_raw_with_level(level, &formatted);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                debug!("[kmsg] Kernel log streaming stopped: {}", e);
-                break;
-            }
-        }
-    }
+    read_kmsg_stream(file, shutdown_flag);
 }
 
 #[cfg(test)]
@@ -159,5 +168,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    struct EpipeThenRecordReader {
+        step: usize,
+        record: Vec<u8>,
+    }
+
+    impl Read for EpipeThenRecordReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.step {
+                0 => {
+                    self.step += 1;
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "kmsg ring buffer overrun",
+                    ))
+                }
+                1 => {
+                    self.step += 1;
+                    let n = self.record.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.record[..n]);
+                    Ok(n)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn test_kmsg_reader_recovers_from_epipe_overrun() {
+        let unique_id = rand::random::<u64>();
+        let record = format!("4,101,54321,-;after-epipe-event {}\n", unique_id);
+        let reader = EpipeThenRecordReader {
+            step: 0,
+            record: record.into_bytes(),
+        };
+
+        crate::logging::init_early_logging();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        read_kmsg_stream(reader, shutdown_flag);
+
+        let logs = crate::logging::get_recent_logs(50, None);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("[WARN]") && l.contains(&unique_id.to_string())),
+            "kmsg reader must continue reading and logging records after EPIPE"
+        );
     }
 }
