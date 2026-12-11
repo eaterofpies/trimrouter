@@ -105,10 +105,10 @@ At early startup, PID 1 mounts the required pseudo-filesystems before initializi
 
 #### 2.2.3 Netfilter / nftables NAT Configuration (`NETLINK_NETFILTER`)
 
-Creates an IPv4 table named `trimrouter` containing three chains:
+Atomically creates/replaces an IPv4 table named `trimrouter` in a single netlink batch transaction containing four chains:
 
 **`nat_prerouting`** — type `nat`, hook `prerouting`, priority `-100`, policy `accept`:
-- DNAT rules: matches inbound traffic on the WAN interface (`iif == wan`), protocol (`tcp`, `udp`), and destination port (`dport == external_port`), rewriting the destination IP to the target LAN host (`internal_ip`) and destination port (`internal_port`). When `LanManager` shifts to `backup_lan_ip`, DNAT target IPs are automatically remapped to the fallback subnet using host-offset translation and re-applied to the Netfilter table.
+- DNAT rules: matches inbound traffic on the WAN interface (`iif == wan`), protocol (`tcp`, `udp`), and destination port (`dport == external_port`), rewriting the destination IP to the target LAN host (`internal_ip`) and destination port (`internal_port`). When `LanManager` shifts to `backup_lan_ip`, DNAT target IPs are automatically remapped to the fallback subnet using host-offset translation and re-applied atomically to the Netfilter table.
 
 **`nat_postrouting`** — type `nat`, hook `postrouting`, priority `100`, policy `accept`:
 - Masquerade rule: matches outbound traffic on the WAN interface (`oif`) and applies `masquerade`.
@@ -116,11 +116,18 @@ Creates an IPv4 table named `trimrouter` containing three chains:
 **`filter_input`** — type `filter`, hook `input`, priority `0`, policy `drop`:
 - Drop `ct state invalid`
 - Accept `iif == lo`
+- Accept `ct state { established, related }`
 - Accept `iif == lan`
 - Accept UDP `dport 68` on WAN (DHCP client replies)
 - Accept ICMP on all interfaces
-- Accept `ct state { established, related }`
 - Drop all other inbound traffic
+
+**`filter_forward`** — type `filter`, hook `forward`, priority `0`, policy `drop`:
+- Drop `ct state invalid`
+- Accept `ct state { established, related }`
+- Accept `iif == lan` and `oif == wan` (outbound LAN-to-WAN traffic)
+- Accept `iif == wan` and `oif == lan` only for explicitly configured DNAT destinations (`daddr == internal_ip`, matching protocol and `dport == internal_port`)
+- Drop all other forwarded traffic (blocking unsolicited WAN-to-LAN routing)
 
 ### 2.3 Network Services
 
