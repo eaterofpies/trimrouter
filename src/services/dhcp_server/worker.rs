@@ -35,7 +35,7 @@ struct ServerConfig {
     net: ipnet::Ipv4Net,
 }
 
-pub async fn run_dhcp_server_worker(
+pub fn run_dhcp_server_worker(
     ipc_fd: OwnedFd,
     lan_interface: String,
     lan_ip: String,
@@ -64,7 +64,6 @@ pub async fn run_dhcp_server_worker(
             Ok(())
         },
     )
-    .await
 }
 
 async fn sync_initial_static_leases(

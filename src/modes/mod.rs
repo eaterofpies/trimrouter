@@ -4,13 +4,35 @@ use clap::Parser;
 use log::error;
 use std::process::exit;
 use std::sync::Arc;
+use tokio::runtime::Builder;
 
 pub mod modprobe;
 pub mod worker;
 
-pub async fn run(args: Vec<String>) {
+fn run_init_runtime() {
+    let rt = match Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            error!("[init] Failed to create Tokio runtime: {}", e);
+            exit(1);
+        }
+    };
+    let sys = Arc::new(RealSystem);
+    rt.block_on(crate::init::run_as_init(sys));
+}
+
+fn run_modprobe_and_exit(module_name: String) -> ! {
+    if let Err(e) = modprobe::run_as_modprobe(module_name) {
+        error!("[modprobe] ERROR: {}", e);
+        exit(1);
+    }
+    exit(0);
+}
+
+pub fn run(args: Vec<String>) {
     crate::logging::init_early_logging();
-    // Parse using the multicall-enabled Cli
+    // Parse using the multicall-enabled Cli before creating any Tokio runtime so
+    // sandboxed workers drop privileges and install seccomp while single-threaded.
     let cli = match Cli::try_parse_from(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -20,38 +42,20 @@ pub async fn run(args: Vec<String>) {
     };
 
     match cli.command {
-        Some(Commands::Init { .. }) => {
-            let sys = Arc::new(RealSystem);
-            crate::init::run_as_init(sys).await;
+        Some(Commands::Init { .. }) | Some(Commands::Trimrouter { sub: None }) | None => {
+            run_init_runtime();
         }
-        Some(Commands::Worker { service }) => {
-            worker::run_worker(service).await;
-        }
-        Some(Commands::Modprobe { module_name, .. }) => {
-            if let Err(e) = modprobe::run_as_modprobe(module_name) {
-                error!("[modprobe] ERROR: {}", e);
-                exit(1);
-            }
-            exit(0);
-        }
-        Some(Commands::Trimrouter {
+        Some(Commands::Worker { service })
+        | Some(Commands::Trimrouter {
             sub: Some(TrimrouterSubcommands::Worker { service }),
         }) => {
-            worker::run_worker(service).await;
+            worker::run_worker(service);
         }
-        Some(Commands::Trimrouter {
+        Some(Commands::Modprobe { module_name, .. })
+        | Some(Commands::Trimrouter {
             sub: Some(TrimrouterSubcommands::Modprobe { module_name, .. }),
         }) => {
-            if let Err(e) = modprobe::run_as_modprobe(module_name) {
-                error!("[modprobe] ERROR: {}", e);
-                exit(1);
-            }
-            exit(0);
-        }
-        Some(Commands::Trimrouter { sub: None }) | None => {
-            // Default: run as init
-            let sys = Arc::new(RealSystem);
-            crate::init::run_as_init(sys).await;
+            run_modprobe_and_exit(module_name);
         }
     }
 }

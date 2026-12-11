@@ -34,27 +34,24 @@ fn close_unexpected_fds(service: &WorkerService) {
     }
 }
 
-async fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, std::io::Error)> {
+fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, std::io::Error)> {
     close_unexpected_fds(&service);
     match service {
         WorkerService::SntpClient {
             ipc_fd,
             ntp_socket_fd,
         } => sntp_client::run_sntp_client_worker(ipc_fd.into(), ntp_socket_fd.into())
-            .await
             .map_err(|e| (SNTP_CLIENT_SERVICE_NAME, e)),
         WorkerService::DhcpClient {
             ipc_fd,
             wan_interface,
         } => dhcp_client::run_dhcp_client_worker(ipc_fd.into(), wan_interface)
-            .await
             .map_err(|e| (DHCP_CLIENT_SERVICE_NAME, e)),
         WorkerService::DhcpServer {
             ipc_fd,
             wan_interface,
             lan_ip,
         } => dhcp_server::run_dhcp_server_worker(ipc_fd.into(), wan_interface, lan_ip)
-            .await
             .map_err(|e| (DHCP_SERVER_SERVICE_NAME, e)),
         WorkerService::DnsForwarder {
             ipc_fd,
@@ -67,14 +64,13 @@ async fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, st
             upstream_socket_fd.into(),
             dns_tcp_listener_fd.into(),
         )
-        .await
         .map_err(|e| (DNS_FORWARDER_SERVICE_NAME, e)),
     }
 }
 
-pub async fn run_worker(service: WorkerService) {
+pub fn run_worker(service: WorkerService) {
     crate::logging::init_early_logging();
-    if let Err((name, e)) = dispatch_worker(service).await {
+    if let Err((name, e)) = dispatch_worker(service) {
         error!("[{}-worker] ERROR: {}", name, e);
         crate::logging::flush();
         exit(1);

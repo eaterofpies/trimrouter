@@ -122,27 +122,25 @@ struct PendingQuery {
     deadline: Instant,
 }
 
-pub async fn run_dns_forwarder_worker(
+pub fn run_dns_forwarder_worker(
     ipc_fd: OwnedFd,
     dns_socket_fd: OwnedFd,
     upstream_socket_fd: OwnedFd,
     dns_tcp_listener_fd: OwnedFd,
 ) -> Result<(), IoError> {
-    let dns_socket = async_udp_socket(dns_socket_fd)?;
-    let upstream_socket = async_udp_socket(upstream_socket_fd)?;
-    let dns_tcp_listener = async_tcp_listener(dns_tcp_listener_fd)?;
-
     run_sandboxed_worker(
         DNS_FORWARDER_SERVICE_NAME,
         DNS_FORWARDER_UID,
         DNS_FORWARDER_GID,
         ipc_fd,
         |ipc: IpcEndpoint<DnsParentToWorkerMsg>| async move {
+            let dns_socket = async_udp_socket(dns_socket_fd)?;
+            let upstream_socket = async_udp_socket(upstream_socket_fd)?;
+            let dns_tcp_listener = async_tcp_listener(dns_tcp_listener_fd)?;
             run_forwarder_loop(dns_socket, upstream_socket, dns_tcp_listener, ipc).await;
             Ok(())
         },
     )
-    .await
 }
 
 async fn run_forwarder_loop(

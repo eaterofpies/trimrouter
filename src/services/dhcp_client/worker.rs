@@ -1,8 +1,8 @@
 use crate::services::DHCP_CLIENT_SERVICE_NAME;
 use crate::services::ipc::{DhcpClientParentToWorkerMsg, DhcpClientToParentMsg, IpcEndpoint};
 use crate::services::utils::{
-    CleanOption, DHCP_CLIENT_GID, DHCP_CLIENT_UID, get_interface_mac,
-    mask_to_prefix_len as utils_mask_to_prefix_len, parse_dhcp_payload, run_sandboxed_worker,
+    CleanOption, DHCP_CLIENT_GID, DHCP_CLIENT_UID, mask_to_prefix_len as utils_mask_to_prefix_len,
+    parse_dhcp_payload, read_interface_mac_sync, run_sandboxed_worker,
 };
 use dhcproto::v4::{DhcpOption, Flags, Message, MessageType, Opcode, OptionCode};
 use log::{debug, error, info, warn};
@@ -508,16 +508,11 @@ pub(crate) fn build_request_message(
     request
 }
 
-pub async fn run_dhcp_client_worker(
+pub fn run_dhcp_client_worker(
     ipc_fd: OwnedFd,
     wan_interface: String,
 ) -> Result<(), std::io::Error> {
-    let mac = match get_interface_mac(&wan_interface).await {
-        Ok(m) => m,
-        Err(e) => {
-            return Err(std::io::Error::other(e));
-        }
-    };
+    let mac = read_interface_mac_sync(&wan_interface)?;
 
     run_sandboxed_worker(
         DHCP_CLIENT_SERVICE_NAME,
@@ -530,7 +525,6 @@ pub async fn run_dhcp_client_worker(
             Ok(())
         },
     )
-    .await
 }
 
 fn calculate_next_delay(current_delay: u32) -> u32 {
