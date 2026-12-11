@@ -19,6 +19,7 @@ pub const DNS_FORWARDER_SERVICE_NAME: &str = "dns-forwarder";
 pub const SNTP_CLIENT_SERVICE_NAME: &str = "sntp-client";
 pub const LAN_MANAGER_SERVICE_NAME: &str = "lan-manager";
 pub const INTERFACE_MONITOR_SERVICE_NAME: &str = "interface-monitor";
+const MAX_WORKER_LOG_LINE_BYTES: usize = 4096;
 
 #[derive(Debug)]
 pub enum ServiceError {
@@ -160,7 +161,7 @@ impl ExternalWorker {
 
         let child = match Self::spawn_and_track_process(
             service_name,
-            child_pid_atomic,
+            &child_pid_atomic,
             &arg_strs,
             &child_fds,
         ) {
@@ -180,6 +181,7 @@ impl ExternalWorker {
                     "[{}-parent] Failed to start monitor task: {:?}",
                     service_name, e
                 );
+                clear_tracked_pid(&child_pid_atomic, child_pid);
                 utils::terminate_worker(child_pid).await;
                 return;
             }
@@ -187,6 +189,7 @@ impl ExternalWorker {
 
         let spawn_time = Instant::now();
         let _ = monitor_handle.await;
+        clear_tracked_pid(&child_pid_atomic, child_pid);
         if spawn_time.elapsed() >= Duration::from_secs(60) {
             *attempt = 0;
         }
@@ -248,7 +251,7 @@ impl ExternalWorker {
 
     fn spawn_and_track_process(
         service_name: &'static str,
-        child_pid: Arc<AtomicU32>,
+        child_pid: &AtomicU32,
         args: &[&str],
         child_fds: &[BorrowedFd<'_>],
     ) -> io::Result<Child> {
@@ -307,12 +310,57 @@ impl ExternalWorker {
     }
 }
 
+fn clear_tracked_pid(child_pid_atomic: &AtomicU32, child_pid: u32) {
+    let _ = child_pid_atomic.compare_exchange(child_pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    while out.len() < max_bytes {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let remaining = max_bytes - out.len();
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n')
+            && nl_pos < remaining
+        {
+            out.extend_from_slice(&available[..=nl_pos]);
+            reader.consume(nl_pos + 1);
+            return Ok(out.len());
+        }
+        let take = available.len().min(remaining);
+        out.extend_from_slice(&available[..take]);
+        reader.consume(take);
+    }
+    Ok(out.len())
+}
+
+fn drain_pipe_lines<R: Read, F: FnMut(&str)>(pipe: R, mut on_line: F) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let bytes_read = match read_bounded_line(&mut reader, &mut buf, MAX_WORKER_LOG_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        let line = String::from_utf8_lossy(&buf[..bytes_read]);
+        on_line(line.trim_end_matches(['\r', '\n']));
+    }
+}
+
 fn stream_to_logger<R: Read + Send + 'static>(pipe: R) {
     task::spawn_blocking(move || {
-        let reader = BufReader::new(pipe);
-        for line in reader.lines().map_while(Result::ok) {
-            crate::logging::log_raw(&line);
-        }
+        drain_pipe_lines(pipe, crate::logging::log_raw);
     });
 }
 
@@ -391,5 +439,36 @@ mod tests {
 
         let stop_res = worker.stop().await;
         assert!(stop_res.is_ok());
+    }
+
+    #[test]
+    fn test_clear_tracked_pid_only_clears_matching_pid() {
+        let tracked = AtomicU32::new(4242);
+        clear_tracked_pid(&tracked, 9999);
+        assert_eq!(tracked.load(Ordering::SeqCst), 4242);
+
+        clear_tracked_pid(&tracked, 4242);
+        assert_eq!(tracked.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_drain_pipe_lines_handles_invalid_utf8_and_bounds_long_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"first line\r\n");
+        input.extend_from_slice(b"bad utf8 \xff\xfe here\n");
+        input.extend_from_slice(&vec![b'A'; MAX_WORKER_LOG_LINE_BYTES + 128]);
+        input.extend_from_slice(b"\ntrailing without newline");
+
+        let mut lines = Vec::new();
+        drain_pipe_lines(&input[..], |line| lines.push(line.to_string()));
+
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "first line");
+        assert_eq!(lines[1], "bad utf8 \u{FFFD}\u{FFFD} here");
+        assert_eq!(lines[2].len(), MAX_WORKER_LOG_LINE_BYTES);
+        assert!(lines[2].bytes().all(|b| b == b'A'));
+        assert_eq!(lines[3].len(), 128);
+        assert!(lines[3].bytes().all(|b| b == b'A'));
+        assert_eq!(lines[4], "trailing without newline");
     }
 }
