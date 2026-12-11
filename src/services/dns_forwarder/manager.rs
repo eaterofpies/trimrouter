@@ -1,8 +1,8 @@
 use crate::init::watchdog::{HeartbeatSender, MonitoredService, send_service_heartbeat};
 use crate::services::DNS_FORWARDER_SERVICE_NAME;
 use crate::services::dns_forwarder::{
-    DNS_HEADER_SIZE, UPSTREAM_TCP_TIMEOUT, get_upstream_resolvers, read_tcp_dns_message,
-    write_tcp_dns_message,
+    DNS_HEADER_SIZE, TCP_MAX_MESSAGE_SIZE, UPSTREAM_TCP_TIMEOUT, get_upstream_resolvers,
+    read_tcp_dns_message, write_tcp_dns_message,
 };
 use crate::services::ipc::{
     DnsParentToWorkerMsg, DnsWorkerToParentMsg, IpcEndpoint, LocalHostEvent, LocalHostReceiver,
@@ -284,7 +284,7 @@ async fn relay_upstream_tcp_query(
         .map_err(|e| format!("Upstream TCP write failed: {}", e))?;
 
     let (mut reader, _) = stream.into_split();
-    read_tcp_dns_message(&mut reader, timeout)
+    read_tcp_dns_message(&mut reader, timeout, TCP_MAX_MESSAGE_SIZE)
         .await
         .ok_or_else(|| "Failed to read upstream TCP DNS reply".to_string())
 }
@@ -353,6 +353,9 @@ fn start_parent_dns_monitor(
 fn setup_dns_forwarder_attempt()
 -> Result<(crate::cli::WorkerService, IpcEndpoint<DnsWorkerToParentMsg>), ServiceError> {
     let (parent_ipc, child_ipc) = create_ipc_channel()?;
+    // Bind wildcard port 53 so both `lo` (`127.0.0.1` in `/etc/resolv.conf`) and `lan`
+    // (including across dynamic LAN subnet conflict shifts) are served; the default-drop
+    // nftables `input` chain is installed prior to DNS startup and blocks WAN ingress.
     let dns_socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DNS_PORT))?;
     let dns_tcp_listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, DNS_PORT))?;
     let upstream_socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
@@ -471,9 +474,10 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let req = read_tcp_dns_message(&mut stream, Duration::from_secs(2))
-                .await
-                .unwrap();
+            let req =
+                read_tcp_dns_message(&mut stream, Duration::from_secs(2), TCP_MAX_MESSAGE_SIZE)
+                    .await
+                    .unwrap();
             assert_eq!(req, vec![0x12u8; 32]);
             write_tcp_dns_message(&mut stream, &reply_for_server)
                 .await

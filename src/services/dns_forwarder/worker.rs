@@ -1,8 +1,8 @@
 use crate::services::DNS_FORWARDER_SERVICE_NAME;
 use crate::services::dns_forwarder::rate_limiter::DnsRateLimiter;
 use crate::services::dns_forwarder::{
-    DNS_HEADER_SIZE, UPSTREAM_TCP_TIMEOUT, get_upstream_resolvers, read_tcp_dns_message,
-    write_tcp_dns_message,
+    DNS_HEADER_SIZE, TCP_MAX_CLIENT_QUERY_SIZE, UPSTREAM_TCP_TIMEOUT, get_upstream_resolvers,
+    read_tcp_dns_message, write_tcp_dns_message,
 };
 use crate::services::ipc::{DnsParentToWorkerMsg, DnsStatsInfo, DnsWorkerToParentMsg, IpcEndpoint};
 use crate::services::utils::{
@@ -18,11 +18,13 @@ use std::collections::HashMap;
 use std::io::Error as IoError;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::io::OwnedFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc::{Sender as MpscSender, channel as mpsc_channel};
 use tokio::sync::oneshot::{Sender as OneshotSender, channel as oneshot_channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // =========================================================================
 // DNS Constants & Config for DNS Forwarder Service (benchmarked)
@@ -40,6 +42,9 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PENDING_QUERIES: usize = 4096;
 const MAX_CACHE_ENTRIES: usize = 4096;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_CONCURRENT_TCP_CLIENTS: usize = 64;
 const TCP_QUERY_CHANNEL_CAPACITY: usize = 128;
 const MAX_PENDING_TCP_FALLBACKS: usize = 64;
 const TCP_FALLBACK_DEADLINE_GRACE: Duration = Duration::from_secs(1);
@@ -176,11 +181,29 @@ async fn run_forwarder_loop(
     let (tcp_req_tx, mut tcp_req_rx) =
         mpsc_channel::<DnsWorkerToParentMsg>(MAX_PENDING_TCP_FALLBACKS);
     let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+    let tcp_client_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
+    let mut tcp_accept_backoff_until: Option<Instant> = None;
 
     let mut dns_stats = DnsStatsInfo::default();
 
     loop {
+        let tcp_accept_enabled =
+            tcp_accept_backoff_until.is_none_or(|until| Instant::now() >= until);
+        if tcp_accept_enabled {
+            tcp_accept_backoff_until = None;
+        }
+        let accept_backoff_sleep = async {
+            if let Some(until) = tcp_accept_backoff_until {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
         tokio::select! {
+            _ = accept_backoff_sleep, if tcp_accept_backoff_until.is_some() => {
+                tcp_accept_backoff_until = None;
+            }
             _ = cleanup_timer.tick() => {
                 dns_stats.cached_entries_count = cache.len();
                 if let Err(e) = ipc.send(
@@ -258,10 +281,26 @@ async fn run_forwarder_loop(
                     ).await;
                 }
             }
-            tcp_accept = dns_tcp_listener.accept() => {
-                if let Ok((stream, peer_addr)) = tcp_accept {
-                    let tx = tcp_query_tx.clone();
-                    tokio::spawn(handle_tcp_client_connection(stream, peer_addr, tx));
+            tcp_accept = dns_tcp_listener.accept(), if tcp_accept_enabled => {
+                match tcp_accept {
+                    Ok((stream, peer_addr)) => {
+                        if let Ok(permit) = tcp_client_semaphore.clone().try_acquire_owned() {
+                            let tx = tcp_query_tx.clone();
+                            tokio::spawn(handle_tcp_client_connection(stream, peer_addr, tx, permit));
+                        } else {
+                            debug!(
+                                "[dns-forwarder-worker] Max concurrent TCP clients ({}) reached; dropping connection from {}",
+                                MAX_CONCURRENT_TCP_CLIENTS, peer_addr
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[dns-forwarder-worker] TCP accept failed ({}); backing off for {:?}",
+                            e, TCP_ACCEPT_ERROR_BACKOFF
+                        );
+                        tcp_accept_backoff_until = Some(Instant::now() + TCP_ACCEPT_ERROR_BACKOFF);
+                    }
                 }
             }
             Some(tcp_req) = tcp_query_rx.recv() => {
@@ -326,6 +365,7 @@ async fn handle_tcp_client_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     tcp_query_tx: MpscSender<TcpQueryRequest>,
+    _permit: OwnedSemaphorePermit,
 ) {
     let (mut reader, mut writer) = stream.into_split();
     loop {
@@ -347,14 +387,16 @@ async fn handle_tcp_client_connection(
         let Ok(reply) = reply_rx.await else {
             break;
         };
-        if write_tcp_dns_reply(&mut writer, &reply).await.is_err() {
+        let write_res =
+            tokio::time::timeout(TCP_WRITE_TIMEOUT, write_tcp_dns_reply(&mut writer, &reply)).await;
+        if !matches!(write_res, Ok(Ok(()))) {
             break;
         }
     }
 }
 
 async fn read_tcp_dns_query<R: AsyncReadExt + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
-    read_tcp_dns_message(reader, TCP_IDLE_TIMEOUT).await
+    read_tcp_dns_message(reader, TCP_IDLE_TIMEOUT, TCP_MAX_CLIENT_QUERY_SIZE).await
 }
 
 async fn write_tcp_dns_reply<W: AsyncWriteExt + Unpin>(
@@ -379,6 +421,19 @@ async fn handle_incoming_query(
 
     stats.queries_total = stats.queries_total.saturating_add(1);
 
+    let client_ip = match origin.peer_addr().ip() {
+        IpAddr::V4(ip) => ip,
+        IpAddr::V6(_) => return,
+    };
+    if !rate_limiter.check(&client_ip) {
+        stats.rate_limited_drops_total = stats.rate_limited_drops_total.saturating_add(1);
+        debug!(
+            "[dns-forwarder-worker] Rate limit exceeded for client {}. Dropping query.",
+            client_ip
+        );
+        return;
+    }
+
     if let Some(local_resp) =
         try_resolve_local_query(query, ctx.local_table.hosts, ctx.local_table.ips)
     {
@@ -398,19 +453,6 @@ async fn handle_incoming_query(
         origin
             .send_reply(response, ctx.sockets.dns, Some(max_payload))
             .await;
-        return;
-    }
-
-    let client_ip = match origin.peer_addr().ip() {
-        IpAddr::V4(ip) => ip,
-        IpAddr::V6(_) => return,
-    };
-    if !rate_limiter.check(&client_ip) {
-        stats.rate_limited_drops_total = stats.rate_limited_drops_total.saturating_add(1);
-        debug!(
-            "[dns-forwarder-worker] Upstream rate limit exceeded for client {}. Dropping query.",
-            client_ip
-        );
         return;
     }
 
@@ -2317,10 +2359,12 @@ mod tests {
         local_ips.insert(router_ip, "router".to_string());
 
         let tx_accept = tcp_query_tx.clone();
+        let tcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
         tokio::spawn(async move {
             while let Ok((stream, peer_addr)) = listener.accept().await {
                 let tx = tx_accept.clone();
-                tokio::spawn(handle_tcp_client_connection(stream, peer_addr, tx));
+                let permit = tcp_sem.clone().acquire_owned().await.unwrap();
+                tokio::spawn(handle_tcp_client_connection(stream, peer_addr, tx, permit));
             }
         });
 
