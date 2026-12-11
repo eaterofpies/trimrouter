@@ -55,8 +55,8 @@ For every query forwarded upstream:
 ### 2.2 Cache Poisoning & Spoofing Protection
 *   The unified event loop selects over client and upstream sockets.
 *   Upon receiving an upstream response, it extracts the transaction ID and retrieves the pending record.
-*   **Verification**: Validates that the packet's sender IP and port match the expected upstream DNS server socket (`IP:53`).
-*   **Discarding**: If the sender address does not match or the transaction ID is unrequested, the packet is logged as a DNS spoofing attempt and discarded, protecting the local resolver cache from poisoning.
+*   **Verification**: Validates that the packet's sender IP and port match the expected upstream DNS server socket (`IP:53`), and verifies that the parsed DNS message has `QR=1` (`MessageType::Response`), `OpCode::Query`, matching transaction ID, and an identical normalized question (`QNAME`/`QTYPE`/`QCLASS`) before removing pending state, triggering TCP fallback, caching, or fanning out replies.
+*   **Discarding**: If the sender address, message flags, or question do not match, or the transaction ID is unrequested, the packet is logged as a DNS spoofing/mismatch attempt and discarded, protecting the local resolver cache from poisoning.
 *   If valid, the response is cached, the original transaction ID is restored, and the reply is returned to the client.
 
 ### 2.3 Upstream Target Selection & Fallback
@@ -86,7 +86,7 @@ To prevent redundant upstream WAN queries and eliminate latency during cache-mis
 
 ### 2.7 Upstream TCP Fallback & Secondary Resolver Failover
 To guarantee high availability and resolution of large records over the WAN:
-*   **Upstream TCP Fallback (`TC=1`)**: When an upstream resolver responds to a UDP query with the Truncation flag set (`TC=1`), the forwarder automatically establishes an outbound TCP connection to `upstream_resolver:53` with a 2.5-second timeout (`UPSTREAM_TCP_TIMEOUT`), retrieves the full untruncated answer, caches the result, and fans it out to waiting clients (applying truncation only to small-buffer UDP clients). If upstream TCP connection fails, the forwarder delivers the truncated response to clients so client-side fallback can take over.
+*   **Upstream TCP Fallback (`TC=1`) via Parent Supervisor IPC**: Because the sandboxed `dns-forwarder` worker blocks `SYS_socket` and `SYS_connect` via seccomp, when an upstream resolver responds to a UDP query with the Truncation flag set (`TC=1`), the worker forwards an `UpstreamTcpQuery` request over the parent IPC channel. The parent supervisor (`dns-forwarder-parent`) validates that the requested server is in the active upstream resolver list and passes `is_valid_upstream_resolver`, enforces a bounded concurrency limit (16 in-flight TCP relays), establishes a short-lived TCP connection to `upstream_resolver:53` with a 3-second timeout (`UPSTREAM_TCP_TIMEOUT`), relays the 2-byte length-prefixed DNS query/reply, and returns `UpstreamTcpReply` to the worker. The worker validates the reply's TXID, flags, and question before caching and fanning it out to waiting clients (applying truncation only to small-buffer UDP clients). If upstream TCP fallback fails, times out, or returns an invalid reply, the worker delivers the truncated UDP response to clients so client-side fallback can take over.
 *   **Secondary Resolver Failover on Server Errors**: If an upstream resolver returns `SERVFAIL` (RCODE 2) or `REFUSED` (RCODE 5), the forwarder immediately fails over to the next configured resolver in `upstream_servers` before returning an error to clients.
 *   **Timeout-Based Failover**: If an upstream resolver fails to respond within 3 seconds (`UPSTREAM_TIMEOUT`), the forwarder advances to the next resolver in `upstream_servers` and resends the query.
 

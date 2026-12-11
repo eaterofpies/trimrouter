@@ -1,5 +1,9 @@
 use crate::services::DNS_FORWARDER_SERVICE_NAME;
 use crate::services::dns_forwarder::rate_limiter::DnsRateLimiter;
+use crate::services::dns_forwarder::{
+    DNS_HEADER_SIZE, UPSTREAM_TCP_TIMEOUT, get_upstream_resolvers, read_tcp_dns_message,
+    write_tcp_dns_message,
+};
 use crate::services::ipc::{DnsParentToWorkerMsg, DnsStatsInfo, DnsWorkerToParentMsg, IpcEndpoint};
 use crate::services::utils::{
     DNS_FORWARDER_GID, DNS_FORWARDER_UID, DNS_PORT, async_tcp_listener, async_udp_socket,
@@ -23,7 +27,6 @@ use tokio::sync::oneshot::{Sender as OneshotSender, channel as oneshot_channel};
 // =========================================================================
 // DNS Constants & Config for DNS Forwarder Service (benchmarked)
 // =========================================================================
-const DNS_HEADER_SIZE: usize = 12;
 const RFC1035_MAX_UDP_PAYLOAD: usize = 512;
 const MAX_EDNS_PAYLOAD_SIZE: usize = 4096;
 const DEFAULT_TTL_SECS: u32 = 30;
@@ -33,15 +36,13 @@ const MIN_NEGATIVE_TTL_SECS: u32 = 5;
 const MAX_NEGATIVE_TTL_SECS: u32 = 300; // 5 minutes max negative cache per RFC 2308
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const RECV_BUF_SIZE: usize = 4096;
-const FALLBACK_DNS_SERVER: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PENDING_QUERIES: usize = 4096;
 const MAX_CACHE_ENTRIES: usize = 4096;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const TCP_MAX_MESSAGE_SIZE: usize = 65535;
 const TCP_QUERY_CHANNEL_CAPACITY: usize = 128;
-const TCP_EVENT_CHANNEL_CAPACITY: usize = 128;
-const UPSTREAM_TCP_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_PENDING_TCP_FALLBACKS: usize = 64;
+const TCP_FALLBACK_DEADLINE_GRACE: Duration = Duration::from_secs(1);
 const MAX_JOINED_CLIENTS_PER_QUERY: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -50,18 +51,28 @@ struct CacheEntry {
     expiry: Instant,
 }
 
-enum UpstreamTcpEvent {
-    Resolved {
-        upstream_xid: u16,
-        cache_key: Vec<u8>,
-        reply: Vec<u8>,
-        fallback_reply: Vec<u8>,
-        clients: Vec<PendingClient>,
-    },
-    Failed {
-        fallback_reply: Vec<u8>,
-        clients: Vec<PendingClient>,
-    },
+struct PendingTcpFallback {
+    upstream_xid: u16,
+    cache_key: Vec<u8>,
+    fallback_reply: Vec<u8>,
+    clients: Vec<PendingClient>,
+    deadline: Instant,
+}
+
+struct TcpFallbackState {
+    pending: HashMap<u64, PendingTcpFallback>,
+    next_request_id: u64,
+    tx: MpscSender<DnsWorkerToParentMsg>,
+}
+
+impl TcpFallbackState {
+    fn new(tx: MpscSender<DnsWorkerToParentMsg>) -> Self {
+        Self {
+            pending: HashMap::new(),
+            next_request_id: 1,
+            tx,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -162,8 +173,9 @@ async fn run_forwarder_loop(
     let mut rate_limiter = DnsRateLimiter::default();
     let (tcp_query_tx, mut tcp_query_rx) =
         mpsc_channel::<TcpQueryRequest>(TCP_QUERY_CHANNEL_CAPACITY);
-    let (tcp_event_tx, mut tcp_event_rx) =
-        mpsc_channel::<UpstreamTcpEvent>(TCP_EVENT_CHANNEL_CAPACITY);
+    let (tcp_req_tx, mut tcp_req_rx) =
+        mpsc_channel::<DnsWorkerToParentMsg>(MAX_PENDING_TCP_FALLBACKS);
+    let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
 
     let mut dns_stats = DnsStatsInfo::default();
 
@@ -183,6 +195,7 @@ async fn run_forwarder_loop(
                 evict_expired_cache(&mut cache);
                 rate_limiter.retain_recent();
                 check_pending_timeouts(&mut pending_queries, &upstream_socket).await;
+                expire_pending_tcp_fallbacks(&mut tcp_fallback.pending, &dns_socket).await;
             }
             ipc_msg = ipc.recv() => {
                 match ipc_msg {
@@ -200,10 +213,25 @@ async fn run_forwarder_loop(
                             local_ips.remove(&ip);
                         }
                     }
+                    Ok(Some(DnsParentToWorkerMsg::UpstreamTcpReply { request_id, reply })) => {
+                        handle_upstream_tcp_reply(
+                            request_id,
+                            reply,
+                            &mut tcp_fallback.pending,
+                            &dns_socket,
+                            &mut cache,
+                        )
+                        .await;
+                    }
                     Ok(None) | Err(_) => {
                         info!("[dns-forwarder-worker] Parent IPC closed. Shutting down.");
                         break;
                     }
+                }
+            }
+            Some(tcp_query_msg) = tcp_req_rx.recv() => {
+                if let Err(e) = ipc.send(&tcp_query_msg).await {
+                    debug!("[dns-forwarder-worker] Failed to send UpstreamTcpQuery to parent: {}", e);
                 }
             }
             client_recv = dns_socket.recv_from(&mut client_buf) => {
@@ -270,12 +298,9 @@ async fn run_forwarder_loop(
                         &upstream_socket,
                         &mut cache,
                         &mut pending_queries,
-                        &tcp_event_tx,
+                        &mut tcp_fallback,
                     ).await;
                 }
-            }
-            Some(tcp_event) = tcp_event_rx.recv() => {
-                handle_upstream_tcp_event(tcp_event, &dns_socket, &mut cache).await;
             }
         }
     }
@@ -329,41 +354,14 @@ async fn handle_tcp_client_connection(
 }
 
 async fn read_tcp_dns_query<R: AsyncReadExt + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
-    let mut len_buf = [0u8; 2];
-    let read_len = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut len_buf)).await;
-    let Ok(Ok(_)) = read_len else {
-        return None;
-    };
-
-    let query_len = u16::from_be_bytes(len_buf) as usize;
-    if !(DNS_HEADER_SIZE..=TCP_MAX_MESSAGE_SIZE).contains(&query_len) {
-        return None;
-    }
-
-    let mut query_buf = vec![0u8; query_len];
-    let read_payload =
-        tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut query_buf)).await;
-    if let Ok(Ok(_)) = read_payload {
-        Some(query_buf)
-    } else {
-        None
-    }
+    read_tcp_dns_message(reader, TCP_IDLE_TIMEOUT).await
 }
 
 async fn write_tcp_dns_reply<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     reply: &[u8],
 ) -> Result<(), std::io::Error> {
-    if reply.len() > TCP_MAX_MESSAGE_SIZE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "DNS reply exceeds TCP max message size",
-        ));
-    }
-    let reply_len_bytes = (reply.len() as u16).to_be_bytes();
-    writer.write_all(&reply_len_bytes).await?;
-    writer.write_all(reply).await?;
-    Ok(())
+    write_tcp_dns_message(writer, reply).await
 }
 
 async fn handle_incoming_query(
@@ -510,7 +508,7 @@ async fn handle_upstream_reply(
     upstream_socket: &UdpSocket,
     cache: &mut HashMap<Vec<u8>, CacheEntry>,
     pending: &mut HashMap<u16, PendingQuery>,
-    tcp_event_tx: &MpscSender<UpstreamTcpEvent>,
+    tcp_fallback: &mut TcpFallbackState,
 ) {
     if reply.len() < DNS_HEADER_SIZE {
         return;
@@ -542,12 +540,14 @@ async fn handle_upstream_reply(
         let query_meta = pending
             .remove(&upstream_xid)
             .expect("query exists in pending");
-        spawn_upstream_tcp_fallback(
+        request_upstream_tcp_fallback(
             query_meta,
             upstream_xid,
             reply.to_vec(),
-            tcp_event_tx.clone(),
-        );
+            tcp_fallback,
+            dns_socket,
+        )
+        .await;
         return;
     }
 
@@ -608,104 +608,101 @@ async fn fanout_client_replies(clients: Vec<PendingClient>, reply: &[u8], dns_so
     }
 }
 
-fn spawn_upstream_tcp_fallback(
+async fn request_upstream_tcp_fallback(
     query_meta: PendingQuery,
     upstream_xid: u16,
     fallback_reply: Vec<u8>,
-    tcp_event_tx: MpscSender<UpstreamTcpEvent>,
-) {
-    let target = query_meta.upstream_servers[query_meta.current_server_idx];
-    let query_payload = query_meta.query_payload.clone();
-    let cache_key = query_meta.cache_key.clone();
-    let clients = query_meta.clients;
-
-    tokio::spawn(async move {
-        match fetch_upstream_tcp(target, &query_payload, upstream_xid).await {
-            Ok(reply) => {
-                let _ = tcp_event_tx
-                    .send(UpstreamTcpEvent::Resolved {
-                        upstream_xid,
-                        cache_key,
-                        reply,
-                        fallback_reply,
-                        clients,
-                    })
-                    .await;
-            }
-            Err(e) => {
-                debug!(
-                    "[dns-forwarder] Upstream TCP fallback to {} failed: {}. Returning truncated reply.",
-                    target, e
-                );
-                let _ = tcp_event_tx
-                    .send(UpstreamTcpEvent::Failed {
-                        fallback_reply,
-                        clients,
-                    })
-                    .await;
-            }
-        }
-    });
-}
-
-async fn handle_upstream_tcp_event(
-    event: UpstreamTcpEvent,
+    tcp_fallback: &mut TcpFallbackState,
     dns_socket: &UdpSocket,
-    cache: &mut HashMap<Vec<u8>, CacheEntry>,
 ) {
-    match event {
-        UpstreamTcpEvent::Resolved {
-            upstream_xid,
-            cache_key,
-            reply,
-            fallback_reply,
-            clients,
-        } => {
-            if validate_upstream_reply(&reply, upstream_xid, &cache_key).is_none() {
-                warn!(
-                    "[dns-forwarder] WARNING: Rejecting invalid or mismatched upstream TCP reply for xid {}",
-                    upstream_xid
-                );
-                fanout_client_replies(clients, &fallback_reply, dns_socket).await;
-                return;
-            }
-            insert_cache(cache_key, reply.clone(), cache);
-            fanout_client_replies(clients, &reply, dns_socket).await;
-        }
-        UpstreamTcpEvent::Failed {
-            fallback_reply,
-            clients,
-        } => {
-            fanout_client_replies(clients, &fallback_reply, dns_socket).await;
-        }
+    if tcp_fallback.pending.len() >= MAX_PENDING_TCP_FALLBACKS {
+        fanout_client_replies(query_meta.clients, &fallback_reply, dns_socket).await;
+        return;
     }
-}
 
-async fn fetch_upstream_tcp(
-    target_server: Ipv4Addr,
-    query_payload: &[u8],
-    upstream_xid: u16,
-) -> Result<Vec<u8>, IoError> {
-    let dest = SocketAddr::new(IpAddr::V4(target_server), DNS_PORT);
-    let mut stream = tokio::time::timeout(UPSTREAM_TCP_TIMEOUT, TcpStream::connect(dest))
-        .await
-        .map_err(|_| IoError::new(std::io::ErrorKind::TimedOut, "TCP connect timeout"))??;
-
-    let mut forwarded = query_payload.to_vec();
+    let target = query_meta.upstream_servers[query_meta.current_server_idx];
+    let mut forwarded = query_meta.query_payload;
     let xid_bytes = upstream_xid.to_be_bytes();
     if forwarded.len() >= 2 {
         forwarded[0] = xid_bytes[0];
         forwarded[1] = xid_bytes[1];
     }
 
-    write_tcp_dns_reply(&mut stream, &forwarded).await?;
-    let (mut reader, _) = stream.into_split();
-    read_tcp_dns_query(&mut reader).await.ok_or_else(|| {
-        IoError::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Failed to read TCP DNS reply",
-        )
-    })
+    let request_id = tcp_fallback.next_request_id;
+    tcp_fallback.next_request_id = tcp_fallback.next_request_id.wrapping_add(1);
+
+    let msg = DnsWorkerToParentMsg::UpstreamTcpQuery {
+        request_id,
+        server: target,
+        query: forwarded,
+    };
+    if tcp_fallback.tx.try_send(msg).is_err() {
+        fanout_client_replies(query_meta.clients, &fallback_reply, dns_socket).await;
+        return;
+    }
+
+    tcp_fallback.pending.insert(
+        request_id,
+        PendingTcpFallback {
+            upstream_xid,
+            cache_key: query_meta.cache_key,
+            fallback_reply,
+            clients: query_meta.clients,
+            deadline: Instant::now() + UPSTREAM_TCP_TIMEOUT + TCP_FALLBACK_DEADLINE_GRACE,
+        },
+    );
+}
+
+async fn handle_upstream_tcp_reply(
+    request_id: u64,
+    reply: Result<Vec<u8>, String>,
+    pending_tcp_fallbacks: &mut HashMap<u64, PendingTcpFallback>,
+    dns_socket: &UdpSocket,
+    cache: &mut HashMap<Vec<u8>, CacheEntry>,
+) {
+    let Some(pending) = pending_tcp_fallbacks.remove(&request_id) else {
+        return;
+    };
+
+    match reply {
+        Ok(bytes) => {
+            if validate_upstream_reply(&bytes, pending.upstream_xid, &pending.cache_key).is_none() {
+                warn!(
+                    "[dns-forwarder] WARNING: Rejecting invalid or mismatched upstream TCP reply for xid {}",
+                    pending.upstream_xid
+                );
+                fanout_client_replies(pending.clients, &pending.fallback_reply, dns_socket).await;
+                return;
+            }
+            insert_cache(pending.cache_key, bytes.clone(), cache);
+            fanout_client_replies(pending.clients, &bytes, dns_socket).await;
+        }
+        Err(e) => {
+            debug!(
+                "[dns-forwarder] Upstream TCP fallback (req {}) failed: {}. Returning truncated reply.",
+                request_id, e
+            );
+            fanout_client_replies(pending.clients, &pending.fallback_reply, dns_socket).await;
+        }
+    }
+}
+
+async fn expire_pending_tcp_fallbacks(
+    pending_tcp_fallbacks: &mut HashMap<u64, PendingTcpFallback>,
+    dns_socket: &UdpSocket,
+) {
+    let now = Instant::now();
+    let expired_ids: Vec<u64> = pending_tcp_fallbacks
+        .iter()
+        .filter(|(_, entry)| entry.deadline <= now)
+        .map(|(&id, _)| id)
+        .collect();
+
+    for id in expired_ids {
+        if let Some(entry) = pending_tcp_fallbacks.remove(&id) {
+            fanout_client_replies(entry.clients, &entry.fallback_reply, dns_socket).await;
+        }
+    }
 }
 
 async fn check_pending_timeouts(
@@ -883,19 +880,6 @@ fn insert_cache(cache_key: Vec<u8>, response: Vec<u8>, cache: &mut HashMap<Vec<u
     cache.insert(cache_key, CacheEntry { response, expiry });
 }
 
-fn get_upstream_resolvers(configured: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
-    let valid: Vec<Ipv4Addr> = configured
-        .iter()
-        .copied()
-        .filter(|&ip| crate::services::utils::is_valid_upstream_resolver(ip))
-        .collect();
-    if !valid.is_empty() {
-        valid
-    } else {
-        vec![FALLBACK_DNS_SERVER]
-    }
-}
-
 fn allocate_unique_xid(pending: &HashMap<u16, PendingQuery>) -> Option<u16> {
     if pending.len() >= MAX_PENDING_QUERIES {
         return None;
@@ -1041,6 +1025,7 @@ fn build_authoritative_nxdomain_response(query_msg: &Message) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::dns_forwarder::FALLBACK_DNS_SERVER;
     use crate::services::utils::is_valid_upstream_resolver;
     use hickory_proto::rr::rdata::SOA;
 
@@ -2126,7 +2111,8 @@ mod tests {
 
         let mut cache = HashMap::new();
         let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let (tcp_event_tx, _tcp_event_rx) = mpsc_channel(32);
+        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         handle_upstream_reply(
             &resp_bytes,
             from_addr,
@@ -2134,7 +2120,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
 
@@ -2230,7 +2216,8 @@ mod tests {
         // Send upstream reply
         let resp_bytes = build_test_response(upstream_xid, qname, Ipv4Addr::new(4, 3, 2, 1));
         let from_addr = SocketAddr::new(IpAddr::V4(upstream_servers[0]), DNS_PORT);
-        let (tcp_event_tx, _tcp_event_rx) = mpsc_channel(32);
+        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         handle_upstream_reply(
             &resp_bytes,
             from_addr,
@@ -2238,7 +2225,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
 
@@ -2499,7 +2486,8 @@ mod tests {
         assert!(large_resp_bytes.len() > 512);
 
         let from_addr = SocketAddr::new(IpAddr::V4(upstream_servers[0]), DNS_PORT);
-        let (tcp_event_tx, _tcp_event_rx) = mpsc_channel(32);
+        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         handle_upstream_reply(
             &large_resp_bytes,
             from_addr,
@@ -2507,7 +2495,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
 
@@ -2527,7 +2515,8 @@ mod tests {
         let legitimate_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_event_tx, _tcp_event_rx) = mpsc_channel(32);
+        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0xbeef;
         let client_xid = 0x1234;
@@ -2569,7 +2558,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
         assert!(cache.is_empty(), "Spoofed IP packet must not be cached");
@@ -2592,7 +2581,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
         assert!(cache.is_empty(), "Spoofed port packet must not be cached");
@@ -2610,7 +2599,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
         assert_eq!(cache.len(), 1, "Legitimate packet is cached");
@@ -2798,7 +2787,8 @@ mod tests {
         let upstream_servers = vec![server1, server2];
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_event_tx, _tcp_event_rx) = mpsc_channel(32);
+        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0x5555;
         let client_xid = 0x1111;
@@ -2852,7 +2842,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
 
@@ -2873,7 +2863,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
 
@@ -2896,7 +2886,8 @@ mod tests {
         let upstream_servers = vec![server1, server2];
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_event_tx, _tcp_event_rx) = mpsc_channel(32);
+        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0x6666;
         let client_xid = 0x2222;
@@ -2948,7 +2939,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
 
@@ -2963,53 +2954,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upstream_tcp_fallback_event_handling() {
+    async fn test_upstream_tcp_fallback_reply_handling() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut cache = HashMap::new();
         let (reply_tx, reply_rx) = oneshot_channel();
         let client_xid = 0x7777;
+        let upstream_xid = 0x9999;
         let qname = Name::from_ascii("tcpfallback.test.").unwrap();
         let cache_key = b"tcpfallback.test.:A:IN".to_vec();
 
-        let full_resp = build_test_response(0x9999, qname, Ipv4Addr::new(1, 2, 3, 4));
-        let clients = vec![PendingClient {
-            origin: ClientOrigin::Tcp {
-                peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 50000),
-                reply_tx,
+        let full_resp = build_test_response(upstream_xid, qname, Ipv4Addr::new(1, 2, 3, 4));
+        let mut pending_fallbacks = HashMap::new();
+        pending_fallbacks.insert(
+            1,
+            PendingTcpFallback {
+                upstream_xid,
+                cache_key: cache_key.clone(),
+                fallback_reply: full_resp.clone(),
+                clients: vec![PendingClient {
+                    origin: ClientOrigin::Tcp {
+                        peer_addr: SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                            50000,
+                        ),
+                        reply_tx,
+                    },
+                    client_xid,
+                    client_max_payload: 4096,
+                }],
+                deadline: Instant::now() + UPSTREAM_TCP_TIMEOUT,
             },
-            client_xid,
-            client_max_payload: 4096,
-        }];
+        );
 
-        let event = UpstreamTcpEvent::Resolved {
-            upstream_xid: 0x9999,
-            cache_key: cache_key.clone(),
-            reply: full_resp.clone(),
-            fallback_reply: full_resp.clone(),
-            clients,
-        };
+        handle_upstream_tcp_reply(
+            1,
+            Ok(full_resp.clone()),
+            &mut pending_fallbacks,
+            &dummy_dns,
+            &mut cache,
+        )
+        .await;
 
-        handle_upstream_tcp_event(event, &dummy_dns, &mut cache).await;
-
+        assert!(pending_fallbacks.is_empty());
         assert!(cache.contains_key(&cache_key[..]));
         let delivered = reply_rx
             .await
-            .expect("Client receives reply via TCP fallback event");
+            .expect("Client receives reply via TCP fallback IPC reply");
         let decoded = Message::from_bytes(&delivered).unwrap();
         assert_eq!(decoded.id, client_xid);
         assert_eq!(decoded.answers.len(), 1);
     }
 
     #[tokio::test]
-    async fn test_upstream_tcp_fallback_failed_event_delivers_truncated() {
+    async fn test_upstream_tcp_fallback_failed_reply_delivers_truncated() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut cache = HashMap::new();
         let (reply_tx, reply_rx) = oneshot_channel();
         let client_xid = 0x8888;
+        let upstream_xid = 0x9999;
         let qname = Name::from_ascii("tcptrunc.test.").unwrap();
 
         let mut trunc_msg = Message::new(
-            0x9999,
+            upstream_xid,
             hickory_proto::op::MessageType::Response,
             OpCode::Query,
         );
@@ -3019,22 +3025,38 @@ mod tests {
         let mut enc = BinEncoder::new(&mut trunc_bytes);
         trunc_msg.emit(&mut enc).unwrap();
 
-        let clients = vec![PendingClient {
-            origin: ClientOrigin::Tcp {
-                peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 50000),
-                reply_tx,
+        let mut pending_fallbacks = HashMap::new();
+        pending_fallbacks.insert(
+            2,
+            PendingTcpFallback {
+                upstream_xid,
+                cache_key: b"tcptrunc.test.:A:IN".to_vec(),
+                fallback_reply: trunc_bytes.clone(),
+                clients: vec![PendingClient {
+                    origin: ClientOrigin::Tcp {
+                        peer_addr: SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                            50000,
+                        ),
+                        reply_tx,
+                    },
+                    client_xid,
+                    client_max_payload: 512,
+                }],
+                deadline: Instant::now() + UPSTREAM_TCP_TIMEOUT,
             },
-            client_xid,
-            client_max_payload: 512,
-        }];
+        );
 
-        let event = UpstreamTcpEvent::Failed {
-            fallback_reply: trunc_bytes.clone(),
-            clients,
-        };
+        handle_upstream_tcp_reply(
+            2,
+            Err("connect failed".to_string()),
+            &mut pending_fallbacks,
+            &dummy_dns,
+            &mut cache,
+        )
+        .await;
 
-        handle_upstream_tcp_event(event, &dummy_dns, &mut cache).await;
-
+        assert!(pending_fallbacks.is_empty());
         assert!(cache.is_empty(), "Failed TCP response not cached");
         let delivered = reply_rx
             .await
@@ -3052,7 +3074,8 @@ mod tests {
         let legitimate_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_event_tx, mut tcp_event_rx) = mpsc_channel(32);
+        let (tcp_req_tx, mut tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0x4242;
         let client_xid = 0x1337;
@@ -3095,7 +3118,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
         assert!(cache.is_empty());
@@ -3111,7 +3134,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
         assert!(cache.is_empty());
@@ -3135,11 +3158,11 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
         assert_eq!(pending.len(), 1);
-        assert!(tcp_event_rx.try_recv().is_err());
+        assert!(tcp_req_rx.try_recv().is_err());
 
         // 4. Legitimate matching response still succeeds
         let valid_resp = build_test_response(upstream_xid, qname, Ipv4Addr::new(1, 2, 3, 4));
@@ -3150,7 +3173,7 @@ mod tests {
             &dummy_upstream,
             &mut cache,
             &mut pending,
-            &tcp_event_tx,
+            &mut tcp_fallback,
         )
         .await;
         assert!(pending.is_empty());
@@ -3160,7 +3183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upstream_tcp_event_rejects_mismatched_reply_and_falls_back() {
+    async fn test_upstream_tcp_reply_rejects_mismatched_reply_and_falls_back() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut cache = HashMap::new();
         let (reply_tx, reply_rx) = oneshot_channel();
@@ -3182,25 +3205,131 @@ mod tests {
             Ipv4Addr::new(6, 6, 6, 6),
         );
 
-        let event = UpstreamTcpEvent::Resolved {
-            upstream_xid,
-            cache_key: cache_key.clone(),
-            reply: poisoned_tcp_reply,
-            fallback_reply: trunc_bytes,
-            clients: vec![PendingClient {
-                origin: ClientOrigin::Tcp {
-                    peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 50000),
-                    reply_tx,
-                },
-                client_xid,
-                client_max_payload: 4096,
-            }],
-        };
+        let mut pending_fallbacks = HashMap::new();
+        pending_fallbacks.insert(
+            3,
+            PendingTcpFallback {
+                upstream_xid,
+                cache_key,
+                fallback_reply: trunc_bytes,
+                clients: vec![PendingClient {
+                    origin: ClientOrigin::Tcp {
+                        peer_addr: SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                            50000,
+                        ),
+                        reply_tx,
+                    },
+                    client_xid,
+                    client_max_payload: 4096,
+                }],
+                deadline: Instant::now() + UPSTREAM_TCP_TIMEOUT,
+            },
+        );
 
-        handle_upstream_tcp_event(event, &dummy_dns, &mut cache).await;
+        handle_upstream_tcp_reply(
+            3,
+            Ok(poisoned_tcp_reply),
+            &mut pending_fallbacks,
+            &dummy_dns,
+            &mut cache,
+        )
+        .await;
 
         assert!(cache.is_empty(), "Mismatched TCP reply must not be cached");
         let delivered = reply_rx.await.expect("Client receives fallback reply");
+        let decoded = Message::from_bytes(&delivered).unwrap();
+        assert!(decoded.truncation);
+        assert_eq!(decoded.id, client_xid);
+    }
+
+    #[tokio::test]
+    async fn test_truncated_udp_reply_dispatches_parent_ipc_tcp_query_and_expires() {
+        let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let upstream_server = Ipv4Addr::new(1, 1, 1, 1);
+        let upstream_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
+
+        let (reply_tx, reply_rx) = oneshot_channel();
+        let (tcp_req_tx, mut tcp_req_rx) = mpsc_channel(32);
+        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+        let mut pending = HashMap::new();
+        let mut cache = HashMap::new();
+
+        let upstream_xid = 0xabcd;
+        let client_xid = 0x2222;
+        let qname = Name::from_ascii("large-dnssec.example.").unwrap();
+        let query_payload = build_test_query(client_xid, qname.clone());
+
+        pending.insert(
+            upstream_xid,
+            PendingQuery {
+                clients: vec![PendingClient {
+                    origin: ClientOrigin::Tcp {
+                        peer_addr: SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                            50000,
+                        ),
+                        reply_tx,
+                    },
+                    client_xid,
+                    client_max_payload: 4096,
+                }],
+                cache_key: b"large-dnssec.example.:A:IN".to_vec(),
+                query_payload,
+                upstream_servers: vec![upstream_server],
+                current_server_idx: 0,
+                deadline: Instant::now() + UPSTREAM_TIMEOUT,
+            },
+        );
+
+        let mut trunc_msg = Message::new(upstream_xid, MessageType::Response, OpCode::Query);
+        trunc_msg.metadata.truncation = true;
+        trunc_msg.add_query(hickory_proto::op::Query::query(qname, RecordType::A));
+        let mut trunc_bytes = Vec::new();
+        let mut enc = BinEncoder::new(&mut trunc_bytes);
+        trunc_msg.emit(&mut enc).unwrap();
+
+        handle_upstream_reply(
+            &trunc_bytes,
+            upstream_addr,
+            &dummy_dns,
+            &dummy_upstream,
+            &mut cache,
+            &mut pending,
+            &mut tcp_fallback,
+        )
+        .await;
+
+        assert!(
+            pending.is_empty(),
+            "UDP pending entry moved to TCP fallback"
+        );
+        assert_eq!(tcp_fallback.pending.len(), 1);
+
+        let ipc_req = tcp_req_rx.try_recv().expect("Dispatched IPC TCP query");
+        match ipc_req {
+            DnsWorkerToParentMsg::UpstreamTcpQuery {
+                request_id,
+                server,
+                query,
+            } => {
+                assert_eq!(request_id, 1);
+                assert_eq!(server, upstream_server);
+                assert_eq!(u16::from_be_bytes([query[0], query[1]]), upstream_xid);
+            }
+            other => panic!("Unexpected IPC message: {:?}", other),
+        }
+
+        // Simulate deadline expiry without parent reply: client must receive truncated fallback
+        tcp_fallback.pending.get_mut(&1).unwrap().deadline =
+            Instant::now() - Duration::from_secs(1);
+        expire_pending_tcp_fallbacks(&mut tcp_fallback.pending, &dummy_dns).await;
+
+        assert!(tcp_fallback.pending.is_empty());
+        let delivered = reply_rx
+            .await
+            .expect("Expired fallback delivers truncated reply");
         let decoded = Message::from_bytes(&delivered).unwrap();
         assert!(decoded.truncation);
         assert_eq!(decoded.id, client_xid);
