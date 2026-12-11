@@ -449,16 +449,6 @@ async fn startup_stage() -> TestEnv {
                 "cortex-a53".to_string(),
             ],
         )
-    } else if test_arch == "armhf" {
-        (
-            "qemu-system-arm",
-            vec![
-                "-M".to_string(),
-                "virt".to_string(),
-                "-cpu".to_string(),
-                "cortex-a7".to_string(),
-            ],
-        )
     } else {
         ("qemu-system-x86_64", vec![])
     };

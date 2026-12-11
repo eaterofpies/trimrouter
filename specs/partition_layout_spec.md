@@ -65,7 +65,7 @@ The FAT32 boot partition stores all files required for kernel boot and system st
 | `/config/trimrouter.toml` | `config/trimrouter.toml` (or `TRIMROUTER_CONFIG` override) | Router TOML configuration file |
 | `/modules.erofs` | `target/x86_64/modules.erofs` | Read-only EROFS compressed image containing the full kernel module tree |
 
-### 3.2 arm64 / armhf (Raspberry Pi)
+### 3.2 arm64 (Raspberry Pi)
 
 | Path in Partition | Source | Description |
 | :--- | :--- | :--- |

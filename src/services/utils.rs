@@ -401,10 +401,7 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_clone,
     #[cfg(target_arch = "x86_64")]
     libc::SYS_clone3,
-    #[cfg(not(target_arch = "arm"))]
     libc::SYS_mmap,
-    #[cfg(target_arch = "arm")]
-    libc::SYS_mmap2,
     libc::SYS_mprotect,
     libc::SYS_munmap,
     libc::SYS_brk,

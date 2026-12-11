@@ -112,10 +112,10 @@ make qemu
 
 ## Raspberry Pi Image Pipeline
 
-`trimrouter` includes a fully unprivileged pipeline to build bootable raw FAT32 SD card images for Raspberry Pi hardware (Pi Zero through Pi 4, including Compute Modules):
+`trimrouter` includes a fully unprivileged pipeline to build bootable raw FAT32 SD card images for 64-bit Raspberry Pi hardware (Pi 3, Pi 4, Zero 2 W, including Compute Modules):
 
 ```bash
-make image-<arch>   # e.g. make image-arm64, make image-armhf
+make image-arm64
 ```
 
 This outputs a bootable flash image at `target/<arch>/trimrouter.img`.

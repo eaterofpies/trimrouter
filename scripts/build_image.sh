@@ -1,6 +1,6 @@
 #!/bin/bash
 # =========================================================================
-# trimrouter SD Card / Disk Image Builder (x86_64, arm64, armhf)
+# trimrouter SD Card / Disk Image Builder (x86_64, arm64)
 # =========================================================================
 set -e
 
@@ -99,7 +99,7 @@ case "$ARCH" in
         mcopy -i "${IMAGE}@@1M" "target/x86_64/modules.erofs" ::/modules.erofs
         ;;
 
-    arm64|armhf)
+    arm64)
         FIRMWARE_DIR="/usr/lib/raspi-firmware"
         if [ ! -d "$FIRMWARE_DIR" ]; then
             echo "[build-rpi] ERROR: Debian Raspberry Pi firmware directory '$FIRMWARE_DIR' not found."
@@ -123,14 +123,7 @@ case "$ARCH" in
             exit 1
         fi
 
-        case "$ARCH" in
-            arm64)
-                CONFIG_TXT="kernel=vmlinuz\narm_64bit=1\n\n[all]\ninitramfs initramfs.cpio.gz followkernel\nenable_uart=1\ndtparam=audio=off\nhdmi_blanking=0"
-                ;;
-            armhf)
-                CONFIG_TXT="kernel=vmlinuz\narm_64bit=0\n\n[all]\ninitramfs initramfs.cpio.gz followkernel\nenable_uart=1\ndtparam=audio=off\nhdmi_blanking=0"
-                ;;
-        esac
+        CONFIG_TXT="kernel=vmlinuz\narm_64bit=1\n\n[all]\ninitramfs initramfs.cpio.gz followkernel\nenable_uart=1\ndtparam=audio=off\nhdmi_blanking=0"
 
         RPI_BOOT_DIR="target/${ARCH}/pi_boot"
         echo "[build-rpi] Staging boot partition directory for ${ARCH} from installed Debian raspi-firmware..."

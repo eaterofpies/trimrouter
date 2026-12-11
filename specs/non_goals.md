@@ -32,7 +32,7 @@ This document explicitly tracks architectural features, designs, and capabilitie
     *   All four sandboxed worker services (`dhcp-client`, `dhcp-server`, `dns-forwarder`, and `sntp-client`) execute on the **Tokio asynchronous runtime** and communicate exclusively via Unix domain sockets.
     *   Over 95% of required system calls (`epoll_*`, `futex`, `eventfd2`, `clock_gettime`, `nanosleep`, `read`, `write`, memory management) are mandatory across all services.
     *   Dangerous syscalls (`socket`, `bind`, `connect`, `open`, `openat`, `execve`, `fork`, `clone`, `mount`, `reboot`, etc.) are already universally blocked by the single shared Seccomp-BPF allowlist in `src/services/utils.rs`.
-    *   Maintaining separate per-service syscall allowlists across three CPU architectures (`x86_64`, `aarch64`, `armhf`) increases maintenance overhead and introduces crash fragility without measurable security gains.
+    *   Maintaining separate per-service syscall allowlists across supported CPU architectures (`x86_64`, `aarch64`) increases maintenance overhead and introduces crash fragility without measurable security gains.
 
 ---
 

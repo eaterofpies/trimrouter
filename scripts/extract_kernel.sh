@@ -19,10 +19,6 @@ case "$ARCH" in
         HOST_ARCH="aarch64"
         KERNEL_PKG="linux-image-arm64"
         ;;
-    armhf)
-        HOST_ARCH="armv7l"
-        KERNEL_PKG="linux-image-armmp"
-        ;;
     *)
         echo "[kernel-extract] ERROR: Unsupported architecture: $ARCH"
         exit 1
