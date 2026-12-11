@@ -18,22 +18,218 @@ use log::{debug, warn};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use tokio::net::TcpListener;
-use tokio::sync::watch::Receiver as WatchReceiver;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch::{self, Receiver as WatchReceiver};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
 use tokio_stream::wrappers::BroadcastStream;
 use tower::limit::ConcurrencyLimitLayer;
 
 pub const HTTP_PORT: u16 = 80;
 pub const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 16;
+pub const MAX_CONCURRENT_TCP_CONNECTIONS: usize = 32;
 pub const MAX_CONCURRENT_SSE_STREAMS: usize = 4;
 pub const MAX_SSE_STREAMS_PER_IP: usize = 2;
 pub const DEFAULT_LOG_LINES_COUNT: usize = 100;
 pub const MAX_LOG_LINES_COUNT: usize = 500;
+pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug)]
+struct HttpTimeouts {
+    header_read: Duration,
+    idle: Duration,
+    write: Duration,
+}
+
+impl Default for HttpTimeouts {
+    fn default() -> Self {
+        Self {
+            header_read: HTTP_HEADER_READ_TIMEOUT,
+            idle: HTTP_IDLE_TIMEOUT,
+            write: HTTP_WRITE_TIMEOUT,
+        }
+    }
+}
+
+struct TimeoutTcpStream {
+    inner: TcpStream,
+    _permit: OwnedSemaphorePermit,
+    header_deadline: Pin<Box<Sleep>>,
+    idle_deadline: Pin<Box<Sleep>>,
+    write_deadline: Option<Pin<Box<Sleep>>>,
+    awaiting_response_write: bool,
+    timeouts: HttpTimeouts,
+}
+
+impl TimeoutTcpStream {
+    fn new(inner: TcpStream, permit: OwnedSemaphorePermit, timeouts: HttpTimeouts) -> Self {
+        let now = Instant::now();
+        Self {
+            inner,
+            _permit: permit,
+            header_deadline: Box::pin(tokio::time::sleep_until(now + timeouts.header_read)),
+            idle_deadline: Box::pin(tokio::time::sleep_until(now + timeouts.idle)),
+            write_deadline: None,
+            awaiting_response_write: true,
+            timeouts,
+        }
+    }
+}
+
+impl AsyncRead for TimeoutTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let pre_len = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let now = Instant::now();
+                let idle_deadline = now + self.timeouts.idle;
+                self.idle_deadline.as_mut().reset(idle_deadline);
+                if buf.filled().len() > pre_len && !self.awaiting_response_write {
+                    self.awaiting_response_write = true;
+                    let header_deadline = now + self.timeouts.header_read;
+                    self.header_deadline.as_mut().reset(header_deadline);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if self.awaiting_response_write && self.header_deadline.as_mut().poll(cx).is_ready()
+                {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP header read timeout",
+                    )));
+                }
+                if self.idle_deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP connection idle timeout",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl AsyncWrite for TimeoutTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                self.write_deadline = None;
+                self.awaiting_response_write = false;
+                let idle_deadline = Instant::now() + self.timeouts.idle;
+                self.idle_deadline.as_mut().reset(idle_deadline);
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_deadline = None;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => {
+                let write_timeout = self.timeouts.write;
+                let deadline = self
+                    .write_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(write_timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP response write timeout",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct LimitedTimeoutListener {
+    listener: TcpListener,
+    conn_semaphore: Arc<Semaphore>,
+    timeouts: HttpTimeouts,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeerAddr(SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, LimitedTimeoutListener>>
+    for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, LimitedTimeoutListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+impl LimitedTimeoutListener {
+    fn new(listener: TcpListener, max_connections: usize, timeouts: HttpTimeouts) -> Self {
+        Self {
+            listener,
+            conn_semaphore: Arc::new(Semaphore::new(max_connections)),
+            timeouts,
+        }
+    }
+}
+
+impl axum::serve::Listener for LimitedTimeoutListener {
+    type Io = TimeoutTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let permit = self
+                .conn_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("HTTP connection semaphore must not close");
+            match self.listener.accept().await {
+                Ok((stream, addr)) => {
+                    return (TimeoutTcpStream::new(stream, permit, self.timeouts), addr);
+                }
+                Err(e) => {
+                    drop(permit);
+                    warn!(
+                        "[observability] TCP accept failed ({}); backing off for {:?}",
+                        e, ACCEPT_ERROR_BACKOFF
+                    );
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,6 +238,7 @@ pub struct AppState {
     pub receivers: ObservabilityReceivers,
     pub sse_semaphore: Arc<Semaphore>,
     pub sse_ip_tracker: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    pub shutdown_rx: WatchReceiver<bool>,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +411,7 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
 pub struct HttpServer {
     listener: TcpListener,
     state: AppState,
+    timeouts: HttpTimeouts,
 }
 
 impl HttpServer {
@@ -223,28 +421,60 @@ impl HttpServer {
         lan_ip: String,
         receivers: ObservabilityReceivers,
     ) -> Self {
+        Self::with_timeouts(
+            listener,
+            lan_interface,
+            lan_ip,
+            receivers,
+            HttpTimeouts::default(),
+        )
+    }
+
+    fn with_timeouts(
+        listener: TcpListener,
+        lan_interface: String,
+        lan_ip: String,
+        receivers: ObservabilityReceivers,
+        timeouts: HttpTimeouts,
+    ) -> Self {
+        let (_dummy_tx, dummy_shutdown_rx) = watch::channel(false);
         let state = AppState {
             lan_interface,
             lan_ip,
             receivers,
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
             sse_ip_tracker: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_rx: dummy_shutdown_rx,
         };
-        Self { listener, state }
+        Self {
+            listener,
+            state,
+            timeouts,
+        }
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
-    pub async fn run(self, mut shutdown_rx: WatchReceiver<bool>) {
+    pub async fn run(mut self, mut shutdown_rx: WatchReceiver<bool>) {
+        self.state.shutdown_rx = shutdown_rx.clone();
         let app = create_router(self.state);
-        let serve = axum::serve(
+        let limited_listener = LimitedTimeoutListener::new(
             self.listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+            MAX_CONCURRENT_TCP_CONNECTIONS,
+            self.timeouts,
+        );
+        let serve = axum::serve(
+            limited_listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
         );
         let graceful = serve.with_graceful_shutdown(async move {
-            let _ = shutdown_rx.changed().await;
+            while !*shutdown_rx.borrow_and_update() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
         });
 
         if let Err(e) = graceful.await {
@@ -334,7 +564,7 @@ fn release_ip_sse_slot(ip_tracker: &Arc<Mutex<HashMap<IpAddr, usize>>>, client_i
 }
 
 async fn handle_logs_stream(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(PeerAddr(addr)): ConnectInfo<PeerAddr>,
     State(state): State<AppState>,
 ) -> Response {
     let client_ip = addr.ip();
@@ -363,20 +593,31 @@ async fn handle_logs_stream(
 
     debug!("[observability] Client {client_ip} connected to SSE log stream");
     let log_rx = subscribe_logs();
-    let stream: BoxStream<'static, Result<Event, Infallible>> =
-        Box::pin(BroadcastStream::new(log_rx).filter_map(|res| async move {
-            match res {
-                Ok(line) => {
-                    let clean = line.trim_end().to_string();
-                    Some(Ok(Event::default().data(clean)))
-                }
-                Err(_) => None,
+    let mut sse_shutdown_rx = state.shutdown_rx.clone();
+    let shutdown_signal = async move {
+        while !*sse_shutdown_rx.borrow_and_update() {
+            if sse_shutdown_rx.changed().await.is_err() {
+                break;
             }
-        }));
+        }
+    };
+    let stream: BoxStream<'static, Result<Event, Infallible>> = Box::pin(
+        BroadcastStream::new(log_rx)
+            .filter_map(|res| async move {
+                match res {
+                    Ok(line) => {
+                        let clean = line.trim_end().to_string();
+                        Some(Ok(Event::default().data(clean)))
+                    }
+                    Err(_) => None,
+                }
+            })
+            .take_until(shutdown_signal),
+    );
 
     let guarded_stream = StreamPermitGuard::new(stream, ip_permit);
     Sse::new(guarded_stream)
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL))
         .into_response()
 }
 
@@ -650,5 +891,84 @@ mod tests {
         assert!(l4.contains("200 OK"));
 
         let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_sse_stream_terminates_promptly_on_graceful_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = HttpServer::new(
+            listener,
+            "lan".to_string(),
+            "192.168.1.1/24".to_string(),
+            ObservabilityReceivers::default(),
+        );
+        let server_handle = tokio::spawn(async move {
+            server.run(shutdown_rx).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /api/logs/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(&mut client);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await.unwrap();
+        assert!(status_line.contains("200 OK"));
+
+        // Signal shutdown while SSE client is still connected: server must not hang.
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("HTTP server must finish graceful shutdown despite open SSE stream")
+            .expect("server task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_slowloris_header_timeout_closes_stalled_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = HttpServer::with_timeouts(
+            listener,
+            "lan".to_string(),
+            "192.168.1.1/24".to_string(),
+            ObservabilityReceivers::default(),
+            HttpTimeouts {
+                header_read: Duration::from_millis(150),
+                idle: Duration::from_secs(5),
+                write: Duration::from_secs(5),
+            },
+        );
+        let server_handle = tokio::spawn(async move {
+            server.run(shutdown_rx).await;
+        });
+
+        // Connect and send incomplete HTTP headers without `\r\n\r\n`
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: lo")
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 64];
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read(&mut client, &mut buf),
+        )
+        .await
+        .expect("slowloris connection must be closed promptly on header timeout");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "server must close stalled Slowloris connection, got {:?}",
+            read_res
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
     }
 }
