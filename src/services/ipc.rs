@@ -82,14 +82,32 @@ pub struct DnsStatsInfo {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum DnsParentToWorkerMsg {
-    SetUpstreamResolvers { servers: Vec<Ipv4Addr> },
-    RegisterLocalHost { name: String, ip: Ipv4Addr },
-    DeregisterLocalHost { name: String },
+    SetUpstreamResolvers {
+        servers: Vec<Ipv4Addr>,
+    },
+    RegisterLocalHost {
+        name: String,
+        ip: Ipv4Addr,
+    },
+    DeregisterLocalHost {
+        name: String,
+    },
+    UpstreamTcpReply {
+        request_id: u64,
+        reply: Result<Vec<u8>, String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum DnsWorkerToParentMsg {
-    Heartbeat { stats: DnsStatsInfo },
+    Heartbeat {
+        stats: DnsStatsInfo,
+    },
+    UpstreamTcpQuery {
+        request_id: u64,
+        server: Ipv4Addr,
+        query: Vec<u8>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -185,7 +203,8 @@ pub enum SntpParentToClientMsg {
     TimeServerResolved { result: Result<Ipv4Addr, String> },
 }
 
-pub const MAX_IPC_MSG_LEN: usize = 65536; // 64 KB maximum message size
+// Accommodates maximum 65,535-byte TCP DNS messages plus postcard framing overhead
+pub const MAX_IPC_MSG_LEN: usize = 65536 + 1024;
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -252,6 +271,24 @@ mod tests {
         parent_dns_ipc.send(&dns_msg).await.unwrap();
         let received: DnsParentToWorkerMsg = child_dns_ipc.recv().await.unwrap().unwrap();
         assert_eq!(received, dns_msg);
+
+        // 4b. Upstream TCP DNS fallback IPC roundtrip (including max 65,535-byte TCP DNS reply)
+        let tcp_query_msg = DnsWorkerToParentMsg::UpstreamTcpQuery {
+            request_id: 42,
+            server: Ipv4Addr::new(1, 1, 1, 1),
+            query: vec![0xAA; 48],
+        };
+        child_dns_ipc.send(&tcp_query_msg).await.unwrap();
+        let received_query = parent_dns_ipc.recv().await.unwrap().unwrap();
+        assert_eq!(received_query, tcp_query_msg);
+
+        let tcp_reply_msg = DnsParentToWorkerMsg::UpstreamTcpReply {
+            request_id: 42,
+            reply: Ok(vec![0x55; 65535]),
+        };
+        parent_dns_ipc.send(&tcp_reply_msg).await.unwrap();
+        let received_reply = child_dns_ipc.recv().await.unwrap().unwrap();
+        assert_eq!(received_reply, tcp_reply_msg);
 
         // 5. SntpClientToParentMsg::SetSystemTime
         let (parent_sntp_ipc, child_sntp_fd) =
