@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Target architecture: x86_64, arm64, or armhf
+# Target architecture: x86_64 or arm64
 ARG ARCH="x86_64"
 
 # =========================================================================
@@ -33,7 +33,6 @@ RUN sed -i 's/Components: main/Components: main non-free-firmware/' /etc/apt/sou
   && case "${ARCH}" in \
   x86_64) KERNEL_PKG="linux-image-amd64" ;; \
   arm64)  KERNEL_PKG="linux-image-arm64" ;; \
-  armhf)  KERNEL_PKG="linux-image-armmp" ;; \
   *) echo "Unsupported ARCH: ${ARCH}" && exit 1 ;; \
   esac \
   && if [ -n "${KERNEL_PACKAGE_VERSION}" ]; then KERNEL_PKG="${KERNEL_PKG}=${KERNEL_PACKAGE_VERSION}"; fi \
@@ -68,7 +67,6 @@ RUN sed -i 's/Components: main/Components: main non-free-firmware/' /etc/apt/sou
 RUN case "${ARCH}" in \
   x86_64) rustup target add x86_64-unknown-linux-musl ;; \
   arm64)  rustup target add aarch64-unknown-linux-musl ;; \
-  armhf)  rustup target add arm-unknown-linux-musleabihf ;; \
   esac
 
 WORKDIR /build

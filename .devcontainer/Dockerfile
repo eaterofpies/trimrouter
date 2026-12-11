@@ -13,7 +13,6 @@ RUN (sed -i 's/Components: main/Components: main non-free-firmware/' /etc/apt/so
     && case "$(dpkg --print-architecture)" in \
     amd64) KERNEL_PKG="linux-image-amd64" ;; \
     arm64) KERNEL_PKG="linux-image-arm64" ;; \
-    armhf) KERNEL_PKG="linux-image-armmp" ;; \
     *) KERNEL_PKG="" ;; \
     esac \
     && apt-get install -y --no-install-recommends \
