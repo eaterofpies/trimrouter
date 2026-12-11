@@ -26,12 +26,15 @@ jobs:
 
       - name: Build and extract x86_64 image
         if: ${{ steps.release.outputs.release_created }}
+        env:
+          GIT_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
         run: |
           docker buildx build \
             --platform linux/amd64 \
             --build-arg ARCH=x86_64 \
-            --build-arg VERGEN_GIT_SHA="${{ github.sha }}" \
-            --build-arg VERGEN_GIT_DESCRIBE="${{ steps.release.outputs.tag_name }}" \
+            --build-arg VERGEN_GIT_SHA="$GIT_SHA" \
+            --build-arg VERGEN_GIT_DESCRIBE="$RELEASE_TAG" \
             --output type=local,dest=./dist \
             .
 
@@ -39,5 +42,6 @@ jobs:
         if: ${{ steps.release.outputs.release_created }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
         run: |
-          gh release upload "${{ steps.release.outputs.tag_name }}" ./dist/trimrouter-x86_64.img.xz --clobber
+          gh release upload "$RELEASE_TAG" ./dist/trimrouter-x86_64.img.xz --clobber
