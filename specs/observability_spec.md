@@ -41,7 +41,8 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
 
 | Path | Method | Content-Type | Description |
 | :--- | :--- | :--- | :--- |
-| `/` | `GET` | `text/html` | Embedded, single-file HTML/CSS/JS status dashboard |
+| `/` | `GET` | `text/html` | Embedded HTML/CSS status dashboard |
+| `/dashboard.js` | `GET` | `application/javascript` | Embedded dashboard client script (loaded via `script-src 'self'`) |
 | `/api/status` | `GET` | `application/json` | Snapshot of system health, network interfaces, and services |
 | `/api/logs` | `GET` | `application/json` | Returns the recent lines from the in-memory log ring buffer |
 | `/api/logs/stream` | `GET` | `text/event-stream` | Live real-time log stream via Server-Sent Events (SSE) |
@@ -140,10 +141,10 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
    * All HTTP responses include standard defensive headers:
      * `X-Frame-Options: DENY` (clickjacking defense).
      * `X-Content-Type-Options: nosniff` (MIME sniffing mitigation).
-     * `Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';`
+     * `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';`
      * `Referrer-Policy: no-referrer`
-4. **HTML Sanitization (XSS Prevention)**:
-   * Dynamic fields rendered into the dashboard DOM (such as DHCP hostnames, IP addresses, MAC addresses, and log message payloads) are strictly HTML-escaped before insertion into innerHTML or table rows.
+4. **DOM Construction & XSS Prevention**:
+   * Dynamic fields rendered into the dashboard DOM (such as DHCP hostnames, IP addresses, MAC addresses, and log message payloads) are constructed exclusively via `document.createElement` and `.textContent` (no `innerHTML` sinks or inline `onclick` handlers), with log-level CSS classes restricted to a strict allowlist (`INFO`, `WARN`, `ERROR`, `DEBUG`, `TRACE`).
 5. **Connection & Concurrency Limits**:
    * **Maximum Concurrent HTTP Connections**: 16.
    * **Maximum Global Concurrent Live Log Streams (SSE)**: 4.
