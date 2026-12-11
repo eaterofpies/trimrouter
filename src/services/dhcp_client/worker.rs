@@ -10,7 +10,7 @@ use pnet::util::MacAddr;
 use std::net::Ipv4Addr;
 use std::os::unix::io::OwnedFd;
 use std::time::{Duration, Instant};
-use tokio::time::sleep;
+use tokio::time::{Instant as TokioInstant, Interval, interval_at, sleep};
 
 const DEFAULT_LEASE_SECS: u32 = 3600;
 const MAX_RETRY_DELAY_SECS: u32 = 64;
@@ -18,6 +18,11 @@ const INITIAL_RETRY_DELAY_SECS: u32 = 4;
 const DEFAULT_SUBNET_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 const SOCKET_RESTART_DELAY_SECS: u64 = 5;
 const BOUND_HEARTBEAT_INTERVAL_SECS: u64 = 3;
+const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(BOUND_HEARTBEAT_INTERVAL_SECS);
+
+fn create_heartbeat_interval(period: Duration) -> Interval {
+    interval_at(TokioInstant::now() + period, period)
+}
 
 #[derive(Debug)]
 pub enum DhcpError {
@@ -116,6 +121,7 @@ impl DhcpClientInternal {
             "[dhcp-client] Phase failed: {}. Retrying in {}s...",
             e, SOCKET_RESTART_DELAY_SECS
         );
+        self.send_heartbeat().await;
         self.deconfigure().await;
         tokio::select! {
             msg = self.ipc.recv() => {
@@ -303,7 +309,9 @@ impl DhcpClientInternal {
                 renew_sent = Some(Instant::now());
             }
 
-            let listen_timeout = Duration::from_secs(retry_interval as u64);
+            let remaining_lease_secs = lease_secs.saturating_sub(current_elapsed);
+            let listen_timeout =
+                Duration::from_secs(std::cmp::min(retry_interval, remaining_lease_secs) as u64);
             if let Some(ack_res) = self.wait_for_ack(renew_xid, listen_timeout).await? {
                 match ack_res {
                     ParseAckResult::Ack(new_ack) => {
@@ -320,7 +328,11 @@ impl DhcpClientInternal {
         }
     }
 
-    async fn recv_dhcp_packet(&self, timeout: Duration) -> Result<Option<Message>, DhcpError> {
+    async fn recv_dhcp_packet(
+        &self,
+        timeout: Duration,
+        heartbeat_tick: &mut Interval,
+    ) -> Result<Option<Message>, DhcpError> {
         let start = Instant::now();
 
         while start.elapsed() < timeout {
@@ -329,19 +341,24 @@ impl DhcpClientInternal {
                 break;
             }
 
-            match tokio::time::timeout(remaining, self.ipc.recv()).await {
-                Ok(Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { frame }))) => {
-                    if let Some(dhcp) = parse_dhcp_payload(&frame, dhcproto::v4::CLIENT_PORT)
-                        .filter(|d| d.chaddr().starts_with(&self.mac.octets()))
-                    {
-                        return Ok(Some(dhcp));
+            tokio::select! {
+                _ = sleep(remaining) => break,
+                _ = heartbeat_tick.tick() => self.send_heartbeat().await,
+                ipc_res = self.ipc.recv() => {
+                    match ipc_res {
+                        Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { frame })) => {
+                            if let Some(dhcp) = parse_dhcp_payload(&frame, dhcproto::v4::CLIENT_PORT)
+                                .filter(|d| d.chaddr().starts_with(&self.mac.octets()))
+                            {
+                                return Ok(Some(dhcp));
+                            }
+                        }
+                        Ok(None) => {
+                            return Err(DhcpError::Protocol("IPC closed by parent".to_string()));
+                        }
+                        Err(e) => return Err(DhcpError::Io(e)),
                     }
                 }
-                Ok(Ok(None)) => {
-                    return Err(DhcpError::Protocol("IPC closed by parent".to_string()));
-                }
-                Ok(Err(e)) => return Err(DhcpError::Io(e)),
-                Err(_) => break,
             }
         }
         Ok(None)
@@ -353,6 +370,7 @@ impl DhcpClientInternal {
         timeout: std::time::Duration,
     ) -> Result<Option<DhcpOffer>, DhcpError> {
         let start = Instant::now();
+        let mut heartbeat_tick = create_heartbeat_interval(WORKER_HEARTBEAT_INTERVAL);
 
         while start.elapsed() < timeout {
             let remaining = timeout.saturating_sub(start.elapsed());
@@ -360,7 +378,10 @@ impl DhcpClientInternal {
                 break;
             }
 
-            let Some(dhcp) = self.recv_dhcp_packet(remaining).await? else {
+            let Some(dhcp) = self
+                .recv_dhcp_packet(remaining, &mut heartbeat_tick)
+                .await?
+            else {
                 break;
             };
 
@@ -377,6 +398,7 @@ impl DhcpClientInternal {
         timeout: std::time::Duration,
     ) -> Result<Option<ParseAckResult>, DhcpError> {
         let start = Instant::now();
+        let mut heartbeat_tick = create_heartbeat_interval(WORKER_HEARTBEAT_INTERVAL);
 
         while start.elapsed() < timeout {
             let remaining = timeout.saturating_sub(start.elapsed());
@@ -384,7 +406,10 @@ impl DhcpClientInternal {
                 break;
             }
 
-            let Some(dhcp) = self.recv_dhcp_packet(remaining).await? else {
+            let Some(dhcp) = self
+                .recv_dhcp_packet(remaining, &mut heartbeat_tick)
+                .await?
+            else {
                 break;
             };
 
@@ -1163,5 +1188,38 @@ mod tests {
         msg.opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Nak));
         assert!(matches!(parse_ack_nak(&msg, 0x5555), ParseAckResult::Nak));
+    }
+
+    #[tokio::test]
+    async fn test_recv_dhcp_packet_emits_periodic_heartbeats_during_long_wait() {
+        let (parent_ipc, child_fd) =
+            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+
+        let client = DhcpClientInternal {
+            mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
+            ipc: child_ipc,
+        };
+
+        let mut heartbeat_tick = create_heartbeat_interval(Duration::from_millis(25));
+        let res = client
+            .recv_dhcp_packet(Duration::from_millis(110), &mut heartbeat_tick)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+
+        let mut heartbeats = 0usize;
+        while let Ok(Ok(Some(msg))) =
+            tokio::time::timeout(Duration::from_millis(20), parent_ipc.recv()).await
+        {
+            assert_eq!(msg, DhcpClientToParentMsg::Heartbeat);
+            heartbeats += 1;
+        }
+        assert!(
+            heartbeats >= 3,
+            "Expected at least 3 periodic heartbeats during wait, got {}",
+            heartbeats
+        );
     }
 }
