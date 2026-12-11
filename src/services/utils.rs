@@ -296,20 +296,43 @@ pub fn open_raw_socket(ifname: &str, target_port: u16) -> Result<RawPacketSocket
         .map_err(|e| format!("AsyncFd::register(AF_PACKET) failed: {}", e))
 }
 
+const IPV4_VERSION: u8 = 4;
+const IPV4_MIN_IHL_WORDS: u8 = 5;
+const IPV4_FLAG_MORE_FRAGMENTS: u8 = 0x01;
+const UDP_HEADER_LEN: usize = 8;
+
 pub fn parse_dhcp_payload(buf: &[u8], expected_port: u16) -> Option<Message> {
     let eth_pkt = EthernetPacket::new(buf)?;
     if eth_pkt.get_ethertype() != pnet::packet::ethernet::EtherTypes::Ipv4 {
         return None;
     }
-    let ip_pkt = Ipv4Packet::new(eth_pkt.payload())?;
+    let ip_bytes = eth_pkt.payload();
+    let ip_pkt = Ipv4Packet::new(ip_bytes)?;
+    if ip_pkt.get_version() != IPV4_VERSION || ip_pkt.get_header_length() < IPV4_MIN_IHL_WORDS {
+        return None;
+    }
+    if (ip_pkt.get_flags() & IPV4_FLAG_MORE_FRAGMENTS) != 0 || ip_pkt.get_fragment_offset() != 0 {
+        return None;
+    }
     if ip_pkt.get_next_level_protocol() != pnet::packet::ip::IpNextHeaderProtocols::Udp {
         return None;
     }
-    let udp_pkt = UdpPacket::new(ip_pkt.payload())?;
+    let ip_header_len = usize::from(ip_pkt.get_header_length()) * 4;
+    let ip_total_len = usize::from(ip_pkt.get_total_length());
+    if ip_total_len < ip_header_len || ip_total_len > ip_bytes.len() {
+        return None;
+    }
+    let udp_bytes = &ip_bytes[ip_header_len..ip_total_len];
+    let udp_pkt = UdpPacket::new(udp_bytes)?;
     if udp_pkt.get_destination() != expected_port {
         return None;
     }
-    Message::decode(&mut Decoder::new(udp_pkt.payload())).ok()
+    let udp_len = usize::from(udp_pkt.get_length());
+    if udp_len < UDP_HEADER_LEN || udp_len > udp_bytes.len() {
+        return None;
+    }
+    let dhcp_bytes = &udp_bytes[UDP_HEADER_LEN..udp_len];
+    Message::decode(&mut Decoder::new(dhcp_bytes)).ok()
 }
 
 const MAX_RAW_SEND_ENOBUFS_RETRIES: u32 = 3;
@@ -1100,5 +1123,62 @@ mod tests {
         let mut buf = [0u8; 32];
         let n = raw2.recv(&mut buf).await.expect("recv succeeds");
         assert_eq!(&buf[..n], &payload);
+    }
+
+    #[test]
+    fn test_parse_dhcp_payload_rejects_malformed_ipv4_and_udp_headers() {
+        use dhcproto::{Encodable, Encoder};
+
+        let mut msg = Message::default();
+        msg.set_xid(0x11223344);
+        let mut dhcp_payload = Vec::new();
+        msg.encode(&mut Encoder::new(&mut dhcp_payload)).unwrap();
+
+        let valid = crate::packet::build_raw_packet(
+            MacAddr::new(0x02, 0, 0, 0, 0, 1),
+            MacAddr::broadcast(),
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            dhcproto::v4::CLIENT_PORT,
+            dhcproto::v4::SERVER_PORT,
+            &dhcp_payload,
+        )
+        .unwrap();
+        assert!(parse_dhcp_payload(&valid, dhcproto::v4::SERVER_PORT).is_some());
+
+        // Bad IPv4 version (6 in upper nibble)
+        let mut bad_ver = valid.clone();
+        bad_ver[14] = (6 << 4) | 5;
+        assert!(parse_dhcp_payload(&bad_ver, dhcproto::v4::SERVER_PORT).is_none());
+
+        // IHL < 5
+        let mut bad_ihl = valid.clone();
+        bad_ihl[14] = (4 << 4) | 4;
+        assert!(parse_dhcp_payload(&bad_ihl, dhcproto::v4::SERVER_PORT).is_none());
+
+        // Fragmented IPv4 (MF flag set)
+        let mut mf_frag = valid.clone();
+        mf_frag[20] = 0x20;
+        assert!(parse_dhcp_payload(&mf_frag, dhcproto::v4::SERVER_PORT).is_none());
+
+        // Fragmented IPv4 (non-zero offset)
+        let mut off_frag = valid.clone();
+        off_frag[21] = 0x01;
+        assert!(parse_dhcp_payload(&off_frag, dhcproto::v4::SERVER_PORT).is_none());
+
+        // IPv4 total_length exceeds Ethernet payload
+        let mut bad_ip_len = valid.clone();
+        bad_ip_len[16..18].copy_from_slice(&9999u16.to_be_bytes());
+        assert!(parse_dhcp_payload(&bad_ip_len, dhcproto::v4::SERVER_PORT).is_none());
+
+        // UDP length < 8
+        let mut bad_udp_small = valid.clone();
+        bad_udp_small[38..40].copy_from_slice(&4u16.to_be_bytes());
+        assert!(parse_dhcp_payload(&bad_udp_small, dhcproto::v4::SERVER_PORT).is_none());
+
+        // UDP length exceeds IPv4 payload
+        let mut bad_udp_large = valid.clone();
+        bad_udp_large[38..40].copy_from_slice(&9999u16.to_be_bytes());
+        assert!(parse_dhcp_payload(&bad_udp_large, dhcproto::v4::SERVER_PORT).is_none());
     }
 }
