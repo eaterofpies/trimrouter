@@ -5,7 +5,7 @@ use crate::services::utils::{
     DNS_FORWARDER_GID, DNS_FORWARDER_UID, DNS_PORT, async_tcp_listener, async_udp_socket,
     run_sandboxed_worker,
 };
-use hickory_proto::op::{Message, OpCode};
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A, rdata::PTR};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 
@@ -52,8 +52,10 @@ struct CacheEntry {
 
 enum UpstreamTcpEvent {
     Resolved {
+        upstream_xid: u16,
         cache_key: Vec<u8>,
         reply: Vec<u8>,
+        fallback_reply: Vec<u8>,
         clients: Vec<PendingClient>,
     },
     Failed {
@@ -528,8 +530,15 @@ async fn handle_upstream_reply(
         return;
     }
 
-    let is_truncated = reply[2] & 0x02 != 0;
-    if is_truncated {
+    let Some(msg) = validate_upstream_reply(reply, upstream_xid, &query_meta.cache_key) else {
+        warn!(
+            "[dns-forwarder] WARNING: Rejecting invalid or mismatched DNS reply from {} for xid {}",
+            from_addr, upstream_xid
+        );
+        return;
+    };
+
+    if msg.truncation {
         let query_meta = pending
             .remove(&upstream_xid)
             .expect("query exists in pending");
@@ -542,12 +551,7 @@ async fn handle_upstream_reply(
         return;
     }
 
-    let Ok(msg) = Message::from_bytes(reply) else {
-        return;
-    };
-
-    if (msg.response_code == hickory_proto::op::ResponseCode::ServFail
-        || msg.response_code == hickory_proto::op::ResponseCode::Refused)
+    if (msg.response_code == ResponseCode::ServFail || msg.response_code == ResponseCode::Refused)
         && let Some(query) = pending.get_mut(&upstream_xid)
         && try_failover_upstream_query(query, upstream_xid, upstream_socket).await
     {
@@ -620,8 +624,10 @@ fn spawn_upstream_tcp_fallback(
             Ok(reply) => {
                 let _ = tcp_event_tx
                     .send(UpstreamTcpEvent::Resolved {
+                        upstream_xid,
                         cache_key,
                         reply,
+                        fallback_reply,
                         clients,
                     })
                     .await;
@@ -649,10 +655,20 @@ async fn handle_upstream_tcp_event(
 ) {
     match event {
         UpstreamTcpEvent::Resolved {
+            upstream_xid,
             cache_key,
             reply,
+            fallback_reply,
             clients,
         } => {
+            if validate_upstream_reply(&reply, upstream_xid, &cache_key).is_none() {
+                warn!(
+                    "[dns-forwarder] WARNING: Rejecting invalid or mismatched upstream TCP reply for xid {}",
+                    upstream_xid
+                );
+                fanout_client_replies(clients, &fallback_reply, dns_socket).await;
+                return;
+            }
             insert_cache(cache_key, reply.clone(), cache);
             fanout_client_replies(clients, &reply, dns_socket).await;
         }
@@ -750,10 +766,9 @@ fn evict_expired_cache(cache: &mut HashMap<Vec<u8>, CacheEntry>) {
     cache.retain(|_, entry| entry.expiry > now);
 }
 
-fn get_cache_key(query_bytes: &[u8]) -> Option<Vec<u8>> {
-    let packet = Message::from_bytes(query_bytes).ok()?;
+fn message_cache_key(packet: &Message) -> Option<Vec<u8>> {
     let queries = &packet.queries;
-    if queries.is_empty() || packet.op_code != OpCode::Query {
+    if queries.len() != 1 || packet.op_code != OpCode::Query {
         return None;
     }
     let q = &queries[0];
@@ -764,6 +779,30 @@ fn get_cache_key(query_bytes: &[u8]) -> Option<Vec<u8>> {
         q.query_class()
     );
     Some(key.into_bytes())
+}
+
+fn validate_upstream_reply(
+    reply: &[u8],
+    expected_xid: u16,
+    expected_cache_key: &[u8],
+) -> Option<Message> {
+    let msg = Message::from_bytes(reply).ok()?;
+    if msg.id != expected_xid
+        || msg.message_type != MessageType::Response
+        || msg.op_code != OpCode::Query
+    {
+        return None;
+    }
+    let reply_key = message_cache_key(&msg)?;
+    if reply_key != expected_cache_key {
+        return None;
+    }
+    Some(msg)
+}
+
+fn get_cache_key(query_bytes: &[u8]) -> Option<Vec<u8>> {
+    let packet = Message::from_bytes(query_bytes).ok()?;
+    message_cache_key(&packet)
 }
 
 fn lookup_cache(cache_key: &[u8], cache: &mut HashMap<Vec<u8>, CacheEntry>) -> Option<Vec<u8>> {
@@ -2943,8 +2982,10 @@ mod tests {
         }];
 
         let event = UpstreamTcpEvent::Resolved {
+            upstream_xid: 0x9999,
             cache_key: cache_key.clone(),
             reply: full_resp.clone(),
+            fallback_reply: full_resp.clone(),
             clients,
         };
 
@@ -2998,6 +3039,168 @@ mod tests {
         let delivered = reply_rx
             .await
             .expect("Client receives fallback truncated reply");
+        let decoded = Message::from_bytes(&delivered).unwrap();
+        assert!(decoded.truncation);
+        assert_eq!(decoded.id, client_xid);
+    }
+
+    #[tokio::test]
+    async fn test_handle_upstream_reply_rejects_mismatched_question_and_query_type() {
+        let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let upstream_server = Ipv4Addr::new(8, 8, 8, 8);
+        let legitimate_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
+
+        let (reply_tx, mut reply_rx) = oneshot_channel();
+        let (tcp_event_tx, mut tcp_event_rx) = mpsc_channel(32);
+        let mut pending = HashMap::new();
+        let upstream_xid = 0x4242;
+        let client_xid = 0x1337;
+        let qname = Name::from_ascii("expected.example.").unwrap();
+        let cache_key = b"expected.example.:A:IN".to_vec();
+
+        pending.insert(
+            upstream_xid,
+            PendingQuery {
+                clients: vec![PendingClient {
+                    origin: ClientOrigin::Tcp {
+                        peer_addr: SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                            50000,
+                        ),
+                        reply_tx,
+                    },
+                    client_xid,
+                    client_max_payload: 512,
+                }],
+                cache_key: cache_key.clone(),
+                query_payload: build_test_query(client_xid, qname.clone()),
+                upstream_servers: vec![upstream_server],
+                current_server_idx: 0,
+                deadline: Instant::now() + UPSTREAM_TIMEOUT,
+            },
+        );
+        let mut cache = HashMap::new();
+
+        // 1. Wrong QNAME (cache poisoning attempt) must be rejected
+        let wrong_qname = build_test_response(
+            upstream_xid,
+            Name::from_ascii("evil.example.").unwrap(),
+            Ipv4Addr::new(6, 6, 6, 6),
+        );
+        handle_upstream_reply(
+            &wrong_qname,
+            legitimate_addr,
+            &dummy_dns,
+            &dummy_upstream,
+            &mut cache,
+            &mut pending,
+            &tcp_event_tx,
+        )
+        .await;
+        assert!(cache.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert!(reply_rx.try_recv().is_err());
+
+        // 2. MessageType::Query (QR=0) with matching XID & question must be rejected
+        let qr_zero = build_test_query(upstream_xid, qname.clone());
+        handle_upstream_reply(
+            &qr_zero,
+            legitimate_addr,
+            &dummy_dns,
+            &dummy_upstream,
+            &mut cache,
+            &mut pending,
+            &tcp_event_tx,
+        )
+        .await;
+        assert!(cache.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert!(reply_rx.try_recv().is_err());
+
+        // 3. Truncated (TC=1) reply with wrong QNAME must NOT trigger TCP fallback or clear pending
+        let mut bad_tc = Message::new(upstream_xid, MessageType::Response, OpCode::Query);
+        bad_tc.metadata.truncation = true;
+        bad_tc.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("other.example.").unwrap(),
+            RecordType::A,
+        ));
+        let mut bad_tc_bytes = Vec::new();
+        let mut enc = BinEncoder::new(&mut bad_tc_bytes);
+        bad_tc.emit(&mut enc).unwrap();
+        handle_upstream_reply(
+            &bad_tc_bytes,
+            legitimate_addr,
+            &dummy_dns,
+            &dummy_upstream,
+            &mut cache,
+            &mut pending,
+            &tcp_event_tx,
+        )
+        .await;
+        assert_eq!(pending.len(), 1);
+        assert!(tcp_event_rx.try_recv().is_err());
+
+        // 4. Legitimate matching response still succeeds
+        let valid_resp = build_test_response(upstream_xid, qname, Ipv4Addr::new(1, 2, 3, 4));
+        handle_upstream_reply(
+            &valid_resp,
+            legitimate_addr,
+            &dummy_dns,
+            &dummy_upstream,
+            &mut cache,
+            &mut pending,
+            &tcp_event_tx,
+        )
+        .await;
+        assert!(pending.is_empty());
+        assert_eq!(cache.len(), 1);
+        let delivered = reply_rx.try_recv().expect("Client receives valid reply");
+        assert_eq!(Message::from_bytes(&delivered).unwrap().id, client_xid);
+    }
+
+    #[tokio::test]
+    async fn test_upstream_tcp_event_rejects_mismatched_reply_and_falls_back() {
+        let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cache = HashMap::new();
+        let (reply_tx, reply_rx) = oneshot_channel();
+        let client_xid = 0x5555;
+        let upstream_xid = 0x9999;
+        let qname = Name::from_ascii("expected-tcp.test.").unwrap();
+        let cache_key = b"expected-tcp.test.:A:IN".to_vec();
+
+        let mut trunc_msg = Message::new(upstream_xid, MessageType::Response, OpCode::Query);
+        trunc_msg.metadata.truncation = true;
+        trunc_msg.add_query(hickory_proto::op::Query::query(qname, RecordType::A));
+        let mut trunc_bytes = Vec::new();
+        let mut enc = BinEncoder::new(&mut trunc_bytes);
+        trunc_msg.emit(&mut enc).unwrap();
+
+        let poisoned_tcp_reply = build_test_response(
+            upstream_xid,
+            Name::from_ascii("spoofed-tcp.test.").unwrap(),
+            Ipv4Addr::new(6, 6, 6, 6),
+        );
+
+        let event = UpstreamTcpEvent::Resolved {
+            upstream_xid,
+            cache_key: cache_key.clone(),
+            reply: poisoned_tcp_reply,
+            fallback_reply: trunc_bytes,
+            clients: vec![PendingClient {
+                origin: ClientOrigin::Tcp {
+                    peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 50000),
+                    reply_tx,
+                },
+                client_xid,
+                client_max_payload: 4096,
+            }],
+        };
+
+        handle_upstream_tcp_event(event, &dummy_dns, &mut cache).await;
+
+        assert!(cache.is_empty(), "Mismatched TCP reply must not be cached");
+        let delivered = reply_rx.await.expect("Client receives fallback reply");
         let decoded = Message::from_bytes(&delivered).unwrap();
         assert!(decoded.truncation);
         assert_eq!(decoded.id, client_xid);
