@@ -275,14 +275,19 @@ impl ExternalWorker {
         for arg in args {
             cmd.arg(arg);
         }
+        cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
         let raw_fds: Vec<RawFd> = child_fds.iter().map(|fd| fd.as_raw_fd()).collect();
+        // SAFETY: `pre_exec` closure is async-signal-safe (only iterates `raw_fds` and
+        // calls `libc::fcntl`), and `child_fds` remain open for the duration of `spawn`.
         unsafe {
             cmd.pre_exec(move || {
                 for &fd in &raw_fds {
-                    libc::fcntl(fd, libc::F_SETFD, 0);
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });

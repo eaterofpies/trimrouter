@@ -21,7 +21,7 @@ use log::{error, info, warn};
 use nix::unistd::Pid;
 use std::fs::{self, OpenOptions, metadata, set_permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, IntoRawFd};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use storage::{
@@ -93,10 +93,16 @@ fn setup_console_io(sys: &RealSystem) {
             .open("/dev/console")
     {
         let fd = console.as_raw_fd();
-        unsafe {
-            libc::dup2(fd, 0);
-            libc::dup2(fd, 1);
-            libc::dup2(fd, 2);
+        for target_fd in [0, 1, 2] {
+            if fd != target_fd {
+                // SAFETY: `fd` is a valid open file descriptor for `/dev/console`.
+                let _ = unsafe { libc::dup2(fd, target_fd) };
+            }
+        }
+        // If `/dev/console` itself landed on stdin/stdout/stderr, leak ownership so
+        // dropping `console` does not close the stdio descriptor we just configured.
+        if fd <= 2 {
+            let _ = console.into_raw_fd();
         }
     }
 }
