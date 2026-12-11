@@ -17,11 +17,15 @@ use futures_util::StreamExt;
 use ipnet::Ipv4Net;
 use log::{error, info, warn};
 use pnet::util::MacAddr;
-use rtnetlink::MulticastGroup;
 use rtnetlink::packet_core::NetlinkPayload;
-use rtnetlink::packet_route::RouteNetlinkMessage;
-use rtnetlink::packet_route::neighbour::{NeighbourAddress, NeighbourAttribute};
-use std::net::Ipv4Addr;
+use rtnetlink::packet_route::neighbour::{
+    NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
+};
+use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
+use rtnetlink::{Handle, MulticastGroup};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::watch::Receiver;
 use tokio::task::JoinHandle;
 
@@ -274,9 +278,28 @@ async fn handle_send_nak(
     }
 }
 
+fn create_arp_probe_socket(
+    lan_interface: &str,
+    server_ip: Ipv4Addr,
+) -> Result<TokioUdpSocket, std::io::Error> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+    if !lan_interface.is_empty()
+        && let Err(e) = sock.bind_device(Some(lan_interface.as_bytes()))
+    {
+        warn!(
+            "[dhcp-server-parent] SO_BINDTODEVICE on '{}' failed for ARP probe socket: {}",
+            lan_interface, e
+        );
+    }
+    let bind_addr = SocketAddr::new(IpAddr::V4(server_ip), 0);
+    sock.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    TokioUdpSocket::from_std(std_sock)
+}
+
 async fn handle_probe_arp(
-    raw_sock: &RawPacketSocket,
-    server_mac: MacAddr,
+    probe_sock: Option<&TokioUdpSocket>,
     server_ip: Ipv4Addr,
     lan_net: &Ipv4Net,
     target_ip: Ipv4Addr,
@@ -288,20 +311,53 @@ async fn handle_probe_arp(
         );
         return;
     }
-    match build_raw_packet(
-        server_mac,
-        MacAddr::broadcast(),
-        server_ip,
-        target_ip,
-        super::worker::DISCARD_PORT,
-        super::worker::DISCARD_PORT,
-        &[0u8],
-    ) {
-        Ok(frame) => raw_sock.send(&frame).await,
-        Err(e) => error!(
-            "[dhcp-server-parent] Failed to build raw arp probe packet: {}",
-            e
-        ),
+    let Some(sock) = probe_sock else {
+        warn!(
+            "[dhcp-server-parent] ARP probe socket unavailable; skipping probe for {}",
+            target_ip
+        );
+        return;
+    };
+    let dest = SocketAddr::new(IpAddr::V4(target_ip), super::worker::DISCARD_PORT);
+    if let Err(e) = sock.send_to(&[0u8], dest).await {
+        warn!(
+            "[dhcp-server-parent] Failed to send kernel ARP probe UDP datagram to {}: {}",
+            target_ip, e
+        );
+    }
+}
+
+async fn sync_initial_lan_neighbors(
+    handle: &Handle,
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    lan_ifindex: Option<u32>,
+    lan_net: &Ipv4Net,
+    lan_gateway_ip: Ipv4Addr,
+) {
+    let mut neighbours = handle
+        .neighbours()
+        .get()
+        .set_address_family(AddressFamily::Inet)
+        .execute();
+    while let Some(res) = neighbours.next().await {
+        let Ok(msg) = res else {
+            continue;
+        };
+        if let Some((ip, mac)) =
+            parse_neighbour_message(&msg, lan_ifindex, Some(lan_net), Some(lan_gateway_ip))
+        {
+            let ipc_msg = DhcpServerParentToWorkerMsg::AddNeighbor {
+                ip_address: ip,
+                mac_address: mac,
+            };
+            if let Err(e) = ipc.send(&ipc_msg).await {
+                error!(
+                    "[dhcp-server-parent] Failed to send initial neighbor update over IPC: {}",
+                    e
+                );
+                break;
+            }
+        }
     }
 }
 
@@ -309,6 +365,7 @@ async fn handle_worker_ipc_msg(
     msg: DhcpServerWorkerToParentMsg,
     params: &DhcpMonitorParams,
     raw_sock: &RawPacketSocket,
+    probe_sock: Option<&TokioUdpSocket>,
     server_mac: MacAddr,
     lan_net: &Ipv4Net,
 ) {
@@ -379,7 +436,7 @@ async fn handle_worker_ipc_msg(
             handle_send_nak(raw_sock, server_mac, server_ip, client_mac, xid).await;
         }
         DhcpServerWorkerToParentMsg::ProbeArpConflict { target_ip } => {
-            handle_probe_arp(raw_sock, server_mac, server_ip, lan_net, target_ip).await;
+            handle_probe_arp(probe_sock, server_ip, lan_net, target_ip).await;
         }
     }
 }
@@ -421,7 +478,7 @@ async fn run_parent_dhcp_server_monitor(
         }
     };
 
-    let (connection, _handle, mut messages) =
+    let (connection, handle, mut messages) =
         match rtnetlink::new_multicast_connection(&[MulticastGroup::Neigh]) {
             Ok(res) => res,
             Err(e) => {
@@ -436,6 +493,18 @@ async fn run_parent_dhcp_server_monitor(
     tokio::spawn(connection);
 
     let lan_ifindex = read_lan_ifindex(&params.lan_interface);
+    sync_initial_lan_neighbors(&handle, &ipc, lan_ifindex, &lan_net, lan_gateway_ip).await;
+
+    let probe_sock = match create_arp_probe_socket(&params.lan_interface, lan_gateway_ip) {
+        Ok(sock) => Some(sock),
+        Err(e) => {
+            warn!(
+                "[dhcp-server-parent] Failed to bind kernel ARP probe socket on {} ({}): {}",
+                params.lan_interface, lan_gateway_ip, e
+            );
+            None
+        }
+    };
 
     info!(
         "[dhcp-server-parent] Supervising DHCP server worker (PID {})",
@@ -468,6 +537,7 @@ async fn run_parent_dhcp_server_monitor(
                             msg,
                             &params,
                             &raw_sock,
+                            probe_sock.as_ref(),
                             server_mac,
                             &lan_net,
                         )
@@ -509,15 +579,18 @@ async fn run_parent_dhcp_server_monitor(
     terminate_worker(params.child_pid).await;
 }
 
-pub fn parse_neighbor_update(
-    payload: &NetlinkPayload<RouteNetlinkMessage>,
+fn parse_neighbour_message(
+    msg: &NeighbourMessage,
     lan_ifindex: Option<u32>,
     lan_net: Option<&Ipv4Net>,
     lan_gateway_ip: Option<Ipv4Addr>,
 ) -> Option<(Ipv4Addr, MacAddr)> {
-    let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(msg)) = payload else {
+    if matches!(
+        msg.header.state,
+        NeighbourState::Failed | NeighbourState::Incomplete
+    ) {
         return None;
-    };
+    }
     if let Some(target_idx) = lan_ifindex
         && msg.header.ifindex != target_idx
     {
@@ -546,6 +619,18 @@ pub fn parse_neighbor_update(
         return None;
     }
     Some((ip, mac))
+}
+
+pub fn parse_neighbor_update(
+    payload: &NetlinkPayload<RouteNetlinkMessage>,
+    lan_ifindex: Option<u32>,
+    lan_net: Option<&Ipv4Net>,
+    lan_gateway_ip: Option<Ipv4Addr>,
+) -> Option<(Ipv4Addr, MacAddr)> {
+    let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(msg)) = payload else {
+        return None;
+    };
+    parse_neighbour_message(msg, lan_ifindex, lan_net, lan_gateway_ip)
 }
 
 fn setup_dhcp_server_attempt(
@@ -863,5 +948,48 @@ mod tests {
             Some(("nas".to_string(), Ipv4Addr::new(192, 168, 1, 50)))
         );
         assert_eq!(validate_deregister_local_host("nas", &static_leases), None);
+    }
+
+    #[test]
+    fn test_parse_neighbour_message_ignores_failed_and_incomplete() {
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let lan_gw = Ipv4Addr::new(192, 168, 1, 1);
+
+        for state in [NeighbourState::Failed, NeighbourState::Incomplete] {
+            let mut msg = NeighbourMessage::default();
+            msg.header.ifindex = 2;
+            msg.header.state = state;
+            msg.attributes
+                .push(NeighbourAttribute::Destination(NeighbourAddress::Inet(
+                    Ipv4Addr::new(192, 168, 1, 50),
+                )));
+            msg.attributes
+                .push(NeighbourAttribute::LinkLayerAddress(vec![
+                    0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+                ]));
+            assert_eq!(
+                parse_neighbour_message(&msg, Some(2), Some(&lan_net), Some(lan_gw)),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_arp_probe_socket_and_reject_invalid_target() {
+        let probe_sock = create_arp_probe_socket("", Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(
+            probe_sock.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // Invalid probe IP (gateway/broadcast) returns cleanly without error
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        handle_probe_arp(
+            Some(&probe_sock),
+            Ipv4Addr::new(192, 168, 1, 1),
+            &lan_net,
+            Ipv4Addr::new(192, 168, 1, 255),
+        )
+        .await;
     }
 }
