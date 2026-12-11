@@ -66,10 +66,12 @@ stage_boot_payloads() {
                 echo "[build-image] ERROR: EROFS module image '$MODULES' not found. Run 'make target/x86_64/modules.erofs'."
                 exit 1
             fi
-            if ! command -v objcopy >/dev/null 2>&1; then
-                echo "[build-image] ERROR: Required tool 'objcopy' is not installed."
-                exit 1
-            fi
+            for tool in objcopy objdump stat; do
+                if ! command -v "$tool" >/dev/null 2>&1; then
+                    echo "[build-image] ERROR: Required tool '$tool' is not installed."
+                    exit 1
+                fi
+            done
 
             STUB="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
             if [ ! -f "$STUB" ]; then
@@ -90,10 +92,36 @@ stage_boot_payloads() {
             UKI_OUT="$BOOT_DIR/EFI/BOOT/BOOTX64.EFI"
             printf "%s" "$CMDLINE" > "$CMDLINE_FILE"
 
+            # Build Unified Kernel Image (UKI) with dynamic page-aligned VMAs
+            STUB_END_DEC=0
+            while read -r _idx _name size vma _rest; do
+                end=$(( 16#${vma} + 16#${size} ))
+                if [ "$end" -gt "$STUB_END_DEC" ]; then
+                    STUB_END_DEC=$end
+                fi
+            done < <(objdump -h "$STUB" | awk '/^[[:space:]]*[0-9]+[[:space:]]+\./ { print $1, $2, $3, $4 }')
+
+            if [ "$STUB_END_DEC" -eq 0 ]; then
+                echo "[build-image] ERROR: Failed to parse section VMAs from EFI stub '$STUB'."
+                exit 1
+            fi
+
+            align_up() {
+                echo $(( ($1 + $2 - 1) / $2 * $2 ))
+            }
+
+            PAGE_ALIGN=4096
+            CMDLINE_SIZE=$(stat -c%s "$CMDLINE_FILE")
+            KERNEL_SIZE=$(stat -c%s "$KERNEL")
+
+            CMDLINE_VMA=$(align_up "$STUB_END_DEC" "$PAGE_ALIGN")
+            LINUX_VMA=$(align_up $(( CMDLINE_VMA + CMDLINE_SIZE )) "$PAGE_ALIGN")
+            INITRD_VMA=$(align_up $(( LINUX_VMA + KERNEL_SIZE )) "$PAGE_ALIGN")
+
             objcopy \
-                --add-section .cmdline="$CMDLINE_FILE" --change-section-vma .cmdline=0x14dfb0000 \
-                --add-section .linux="$KERNEL" --change-section-vma .linux=0x14dfc0000 \
-                --add-section .initrd="$INITRAMFS" --change-section-vma .initrd=0x14ebd0000 \
+                --add-section .cmdline="$CMDLINE_FILE" --change-section-vma .cmdline="$(printf '0x%x' "$CMDLINE_VMA")" \
+                --add-section .linux="$KERNEL" --change-section-vma .linux="$(printf '0x%x' "$LINUX_VMA")" \
+                --add-section .initrd="$INITRAMFS" --change-section-vma .initrd="$(printf '0x%x' "$INITRD_VMA")" \
                 "$STUB" "$UKI_OUT"
 
             cp "$MODULES" "$BOOT_DIR/modules.erofs"
