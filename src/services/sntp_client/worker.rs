@@ -46,23 +46,18 @@ impl NtpUdpSocket for TokioUdpSocketRef<'_> {
     }
 }
 
-pub async fn run_sntp_client_worker(
-    ipc_fd: OwnedFd,
-    ntp_socket_fd: OwnedFd,
-) -> Result<(), IoError> {
-    let ntp_socket = crate::services::utils::async_udp_socket(ntp_socket_fd)?;
-
+pub fn run_sntp_client_worker(ipc_fd: OwnedFd, ntp_socket_fd: OwnedFd) -> Result<(), IoError> {
     run_sandboxed_worker(
         SNTP_CLIENT_SERVICE_NAME,
         SNTP_UID,
         SNTP_GID,
         ipc_fd,
         |ipc: IpcEndpoint<SntpParentToClientMsg>| async move {
+            let ntp_socket = crate::services::utils::async_udp_socket(ntp_socket_fd)?;
             run_sntp_worker_loop(ipc, &ntp_socket).await;
             Ok(())
         },
     )
-    .await
 }
 
 async fn run_sntp_worker_loop(ipc: IpcEndpoint<SntpParentToClientMsg>, ntp_socket: &UdpSocket) {
