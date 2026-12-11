@@ -227,7 +227,23 @@ impl LanRunner {
     async fn shift_lan_subnet(&mut self, new_ip: String) {
         self.stop_services().await;
 
-        self.reconfigure_lan_interface_ip(&new_ip).await;
+        if let Err(e) = self.reconfigure_lan_interface_ip(&new_ip).await {
+            error!(
+                "[lan-manager] Aborting LAN subnet shift to {}: {}. Restoring services on {}.",
+                new_ip, e, self.current_ip
+            );
+            let current = self.current_ip.clone();
+            if let Err(restore_err) = self.reconfigure_lan_interface_ip(&current).await {
+                error!(
+                    "[lan-manager] Failed to restore previous LAN IP {}: {}",
+                    current, restore_err
+                );
+            }
+            let (current_leases, _) = self.compute_remapped_rules(&current);
+            self.restart_dhcp_server_on_subnet(current_leases).await;
+            self.restart_observability_on_subnet().await;
+            return;
+        }
         self.current_ip = new_ip.clone();
         self.notify_router_dns_host(&new_ip);
 
@@ -240,7 +256,10 @@ impl LanRunner {
         info!("[lan-manager] LAN subnet shifted successfully.");
     }
 
-    async fn reconfigure_lan_interface_ip(&self, new_ip: &str) {
+    async fn reconfigure_lan_interface_ip(
+        &self,
+        new_ip: &str,
+    ) -> Result<(), crate::error::RouterError> {
         if let Some(index) = network::get_interface_index(&self.lan_interface).await {
             debug!(
                 "[lan-manager] Cleaning up IP addresses on interface {}...",
@@ -260,9 +279,9 @@ impl LanRunner {
             "[lan-manager] Reconfiguring interface {} with new subnet {}...",
             self.lan_interface, new_ip
         );
-        if let Err(e) = network::configure_interface_ip(&self.lan_interface, new_ip).await {
-            error!("[lan-manager] Failed to reconfigure LAN IP: {}", e);
-        }
+        network::configure_interface_ip(&self.lan_interface, new_ip)
+            .await
+            .map(|_| ())
     }
 
     fn notify_router_dns_host(&self, new_ip: &str) {
@@ -277,14 +296,27 @@ impl LanRunner {
     }
 
     fn notify_static_lease_dns_hosts(&self, remapped_leases: &[StaticLease]) {
-        if let Some(ref tx) = self.local_hosts_tx {
-            for lease in remapped_leases {
-                if let Some(ref name) = lease.hostname {
-                    let _ = tx.try_send(crate::services::LocalHostEvent::Register {
-                        name: name.clone(),
-                        ip: lease.ip,
-                    });
-                }
+        let Some(ref tx) = self.local_hosts_tx else {
+            return;
+        };
+        let mut active_names = std::collections::HashSet::new();
+        for lease in remapped_leases {
+            if let Some(ref name) = lease.hostname {
+                active_names.insert(name.as_str());
+                let _ = tx.try_send(crate::services::LocalHostEvent::Register {
+                    name: name.clone(),
+                    ip: lease.ip,
+                });
+            }
+        }
+        // Deregister static hostnames that could not be mapped onto the fallback subnet
+        // so stale primary-subnet A/PTR records are not left in DNS.
+        for orig in &self.static_leases {
+            if let Some(ref name) = orig.hostname
+                && !active_names.contains(name.as_str())
+            {
+                let _ =
+                    tx.try_send(crate::services::LocalHostEvent::Deregister { name: name.clone() });
             }
         }
     }
@@ -429,7 +461,7 @@ fn is_address_or_link_event(payload: &NetlinkPayload<RouteNetlinkMessage>) -> bo
 }
 
 fn is_valid_subnet_prefix(prefix: u8) -> bool {
-    (8..=30).contains(&prefix)
+    (1..=32).contains(&prefix)
 }
 
 fn is_subnet_overlap(net1: &Ipv4Net, net2: &Ipv4Net) -> bool {
@@ -438,8 +470,8 @@ fn is_subnet_overlap(net1: &Ipv4Net, net2: &Ipv4Net) -> bool {
 
 /// Translates an IPv4 address from `from_net` to `to_net` by preserving the host offset from the network base address.
 ///
-/// Returns `Some(mapped_ip)` if `mapped_ip` is within `to_net`, is not the gateway (`to_net.addr()`),
-/// and is not the broadcast address (`to_net.broadcast()`).
+/// Returns `Some(mapped_ip)` if `mapped_ip` is within `to_net`, is not the network address (`to_net.network()`),
+/// is not the gateway (`to_net.addr()`), and is not the broadcast address (`to_net.broadcast()`).
 /// Returns `None` otherwise.
 pub fn translate_ip_to_subnet(
     ip: Ipv4Addr,
@@ -452,11 +484,17 @@ pub fn translate_ip_to_subnet(
     let from_base = u32::from(from_net.network());
     let ip_u32 = u32::from(ip);
     let offset = ip_u32.checked_sub(from_base)?;
+    if offset == 0 {
+        return None;
+    }
     let to_base = u32::from(to_net.network());
     let mapped_u32 = to_base.checked_add(offset)?;
     let mapped_ip = Ipv4Addr::from(mapped_u32);
 
-    if to_net.contains(&mapped_ip) && mapped_ip != to_net.addr() && mapped_ip != to_net.broadcast()
+    if to_net.contains(&mapped_ip)
+        && mapped_ip != to_net.network()
+        && mapped_ip != to_net.addr()
+        && mapped_ip != to_net.broadcast()
     {
         Some(mapped_ip)
     } else {
@@ -626,15 +664,22 @@ mod tests {
 
     #[test]
     fn test_is_valid_subnet_prefix() {
+        assert!(is_valid_subnet_prefix(1));
         assert!(is_valid_subnet_prefix(8));
         assert!(is_valid_subnet_prefix(24));
         assert!(is_valid_subnet_prefix(30));
+        assert!(is_valid_subnet_prefix(31));
+        assert!(is_valid_subnet_prefix(32));
 
-        // Degenerate prefixes (default route /0, point-to-point /31, host /32)
         assert!(!is_valid_subnet_prefix(0));
-        assert!(!is_valid_subnet_prefix(7));
-        assert!(!is_valid_subnet_prefix(31));
-        assert!(!is_valid_subnet_prefix(32));
+        assert!(!is_valid_subnet_prefix(33));
+
+        // Verify /31 and /32 WAN leases overlapping LAN are detected
+        let lan: Ipv4Net = "192.168.1.1/24".parse().unwrap();
+        let wan_31: Ipv4Net = "192.168.1.50/31".parse().unwrap();
+        let wan_32: Ipv4Net = "192.168.1.50/32".parse().unwrap();
+        assert!(is_subnet_overlap(&wan_31, &lan));
+        assert!(is_subnet_overlap(&wan_32, &lan));
     }
 
     #[tokio::test]
@@ -907,5 +952,60 @@ mod tests {
         assert_eq!(remapped_forwards.len(), 1);
         assert_eq!(remapped_forwards[0].external_port, 8080);
         assert_eq!(remapped_forwards[0].internal_ip, Ipv4Addr::new(10, 0, 0, 5));
+    }
+
+    #[test]
+    fn test_translate_ip_to_subnet_rejects_network_address_offset_zero() {
+        let from_net: Ipv4Net = "192.168.1.1/24".parse().unwrap();
+        let to_net: Ipv4Net = "10.0.0.1/24".parse().unwrap();
+        assert_eq!(
+            translate_ip_to_subnet(Ipv4Addr::new(192, 168, 1, 0), &from_net, &to_net),
+            None
+        );
+    }
+
+    #[test]
+    fn test_notify_static_lease_dns_hosts_deregisters_unmappable_entries() {
+        let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(16);
+        let static_leases = vec![
+            StaticLease {
+                mac: MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55),
+                ip: Ipv4Addr::new(192, 168, 1, 5),
+                hostname: Some("kept".to_string()),
+            },
+            StaticLease {
+                mac: MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x66),
+                ip: Ipv4Addr::new(192, 168, 1, 50),
+                hostname: Some("dropped".to_string()),
+            },
+        ];
+        let state = LanRunner::new(
+            "wan".to_string(),
+            "lan".to_string(),
+            "192.168.1.1/24".to_string(),
+            "10.0.0.1/28".to_string(),
+            ObservabilityReceivers::default(),
+            None,
+            Some(local_tx),
+            crate::services::observability::null_dhcp_leases_sender(),
+            static_leases,
+            Vec::new(),
+        );
+        let (remapped, _) = state.compute_remapped_rules("10.0.0.1/28");
+        state.notify_static_lease_dns_hosts(&remapped);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = local_rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&crate::services::LocalHostEvent::Register {
+            name: "kept".to_string(),
+            ip: Ipv4Addr::new(10, 0, 0, 5),
+        }));
+        assert!(
+            events.contains(&crate::services::LocalHostEvent::Deregister {
+                name: "dropped".to_string(),
+            })
+        );
     }
 }
