@@ -259,7 +259,7 @@ pub fn format_raw_line_with_explicit_level(
 
     if trimmed.starts_with('[')
         && trimmed.len() > 20
-        && trimmed[1..5].chars().all(|c| c.is_ascii_digit())
+        && trimmed.as_bytes()[1..5].iter().all(u8::is_ascii_digit)
     {
         // Already fully formatted: "[2026-..."
         return format!("{}\n", trimmed);
@@ -779,6 +779,18 @@ mod tests {
         assert_eq!(
             format_raw_line_with_explicit_level(ts, Some(Level::Info), plain),
             "[2026-08-14T14:30:00Z] [INFO] [system] Boot completed\n"
+        );
+    }
+
+    #[test]
+    fn test_format_raw_line_multibyte_utf8_no_panic() {
+        let ts = Utc.with_ymd_and_hms(2026, 8, 14, 14, 30, 0).unwrap();
+        // '[' (0), 'a' (1), 'b' (2), '€' (3..6 -> byte 5 is mid-UTF-8 char)
+        let utf8_msg = "[ab€€] multi-byte utf8 service message over twenty bytes";
+        assert!(!utf8_msg.is_char_boundary(5));
+        assert_eq!(
+            format_raw_line_with_explicit_level(ts, Some(Level::Info), utf8_msg),
+            "[2026-08-14T14:30:00Z] [INFO] [ab€€] multi-byte utf8 service message over twenty bytes\n"
         );
     }
 
