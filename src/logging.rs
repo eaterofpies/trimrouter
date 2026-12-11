@@ -222,6 +222,32 @@ pub fn flush() {
     }
 }
 
+/// Non-blocking flush for panic hooks and fatal error paths.
+/// Uses `try_lock()` and avoids initializing the global logger so panicking while
+/// holding `GLOBAL_LOGGER` can never deadlock PID 1.
+pub fn try_flush() {
+    if let Some(logger_mutex) = GLOBAL_LOGGER.get()
+        && let Ok(mut logger) = logger_mutex.try_lock()
+    {
+        logger.flush_active_file();
+    }
+}
+
+/// Non-blocking panic log output that writes directly to `stderr` (console) and,
+/// when `GLOBAL_LOGGER` is uncontended, also appends directly to the active log file.
+pub fn try_log_panic(message: &str) {
+    let line = format_log_line(Utc::now(), Level::Error, "panic", message);
+    if let Some(logger_mutex) = GLOBAL_LOGGER.get()
+        && let Ok(mut logger) = logger_mutex.try_lock()
+        && let Some(ref mut file) = logger.log_file
+    {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
+    let _ = io::stderr().write_all(line.as_bytes());
+    let _ = io::stderr().flush();
+}
+
 pub fn clean_target(target: &str) -> String {
     if target.starts_with("trimrouter::") {
         let last_part = target.split("::").last().unwrap_or(target);
