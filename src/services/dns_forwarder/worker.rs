@@ -53,6 +53,7 @@ const MAX_JOINED_CLIENTS_PER_QUERY: usize = 64;
 #[derive(Debug, Clone)]
 struct CacheEntry {
     response: Vec<u8>,
+    inserted_at: Instant,
     expiry: Instant,
 }
 
@@ -226,15 +227,10 @@ async fn run_forwarder_loop(
                         upstream_servers = servers;
                     }
                     Ok(Some(DnsParentToWorkerMsg::RegisterLocalHost { name, ip })) => {
-                        if let Some(old_ip) = local_hosts.insert(name.clone(), ip) {
-                            local_ips.remove(&old_ip);
-                        }
-                        local_ips.insert(ip, name);
+                        register_local_host(&mut local_hosts, &mut local_ips, name, ip);
                     }
                     Ok(Some(DnsParentToWorkerMsg::DeregisterLocalHost { name })) => {
-                        if let Some(ip) = local_hosts.remove(&name) {
-                            local_ips.remove(&ip);
-                        }
+                        deregister_local_host(&mut local_hosts, &mut local_ips, &name);
                     }
                     Ok(Some(DnsParentToWorkerMsg::UpstreamTcpReply { request_id, reply })) => {
                         handle_upstream_tcp_reply(
@@ -805,19 +801,25 @@ fn evict_expired_cache(cache: &mut HashMap<Vec<u8>, CacheEntry>) {
     cache.retain(|_, entry| entry.expiry > now);
 }
 
-fn message_cache_key(packet: &Message) -> Option<Vec<u8>> {
+fn question_identity(packet: &Message) -> Option<String> {
     let queries = &packet.queries;
     if queries.len() != 1 || packet.op_code != OpCode::Query {
         return None;
     }
     let q = &queries[0];
-    let key = format!(
+    Some(format!(
         "{}:{:?}:{:?}",
         q.name().to_ascii().to_ascii_lowercase(),
         q.query_type(),
         q.query_class()
-    );
-    Some(key.into_bytes())
+    ))
+}
+
+fn message_cache_key(packet: &Message) -> Option<Vec<u8>> {
+    let qid = question_identity(packet)?;
+    let cd = u8::from(packet.checking_disabled);
+    let dnssec_ok = u8::from(packet.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok));
+    Some(format!("{qid}:cd={cd}:do={dnssec_ok}").into_bytes())
 }
 
 fn validate_upstream_reply(
@@ -832,8 +834,12 @@ fn validate_upstream_reply(
     {
         return None;
     }
-    let reply_key = message_cache_key(&msg)?;
-    if reply_key != expected_cache_key {
+    let reply_question = question_identity(&msg)?;
+    let expected_str = std::str::from_utf8(expected_cache_key).ok()?;
+    let expected_question = expected_str
+        .split_once(":cd=")
+        .map_or(expected_str, |(q, _)| q);
+    if reply_question != expected_question {
         return None;
     }
     Some(msg)
@@ -841,12 +847,52 @@ fn validate_upstream_reply(
 
 fn get_cache_key(query_bytes: &[u8]) -> Option<Vec<u8>> {
     let packet = Message::from_bytes(query_bytes).ok()?;
+    if packet.message_type != MessageType::Query {
+        return None;
+    }
     message_cache_key(&packet)
 }
 
+fn decrement_cached_ttls(response: &[u8], elapsed_secs: u32) -> Vec<u8> {
+    if elapsed_secs == 0 {
+        return response.to_vec();
+    }
+    let Ok(mut msg) = Message::from_bytes(response) else {
+        return response.to_vec();
+    };
+    let decrement = |record: &mut Record| {
+        if record.record_type() != RecordType::OPT {
+            record.ttl = record.ttl.saturating_sub(elapsed_secs).max(1);
+        }
+    };
+    for record in &mut msg.answers {
+        decrement(record);
+    }
+    for record in &mut msg.authorities {
+        decrement(record);
+    }
+    for record in &mut msg.additionals {
+        decrement(record);
+    }
+    let mut buf = Vec::with_capacity(response.len());
+    let mut encoder = BinEncoder::new(&mut buf);
+    if msg.emit(&mut encoder).is_ok() {
+        buf
+    } else {
+        response.to_vec()
+    }
+}
+
 fn lookup_cache(cache_key: &[u8], cache: &mut HashMap<Vec<u8>, CacheEntry>) -> Option<Vec<u8>> {
+    let now = Instant::now();
     match cache.get(cache_key) {
-        Some(entry) if entry.expiry > Instant::now() => Some(entry.response.clone()),
+        Some(entry) if entry.expiry > now => {
+            let elapsed = now
+                .saturating_duration_since(entry.inserted_at)
+                .as_secs()
+                .min(u32::MAX as u64) as u32;
+            Some(decrement_cached_ttls(&entry.response, elapsed))
+        }
         Some(_) => {
             cache.remove(cache_key);
             None
@@ -874,25 +920,29 @@ fn calculate_cache_ttl(packet: &Message) -> Option<Duration> {
                 let cache_ttl = std::cmp::min(MAX_TTL_SECS, raw_ttl);
                 Some(Duration::from_secs(cache_ttl as u64))
             } else {
-                Some(calculate_negative_ttl(packet))
+                calculate_negative_ttl(packet)
             }
         }
-        hickory_proto::op::ResponseCode::NXDomain => Some(calculate_negative_ttl(packet)),
+        hickory_proto::op::ResponseCode::NXDomain => calculate_negative_ttl(packet),
         _ => None,
     }
 }
 
-fn calculate_negative_ttl(packet: &Message) -> Duration {
+fn calculate_negative_ttl(packet: &Message) -> Option<Duration> {
     for record in &packet.authorities {
         if let hickory_proto::rr::RData::SOA(soa) = &record.data {
             let soa_ttl = record.ttl;
             let minimum = soa.minimum;
             let effective_ttl = std::cmp::min(soa_ttl, minimum);
+            // RFC 2308 §5: negative responses with effective TTL 0 must not be cached.
+            if effective_ttl == 0 {
+                return None;
+            }
             let clamped = effective_ttl.clamp(MIN_NEGATIVE_TTL_SECS, MAX_NEGATIVE_TTL_SECS);
-            return Duration::from_secs(clamped as u64);
+            return Some(Duration::from_secs(clamped as u64));
         }
     }
-    Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64)
+    Some(Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64))
 }
 
 fn insert_cache(cache_key: Vec<u8>, response: Vec<u8>, cache: &mut HashMap<Vec<u8>, CacheEntry>) {
@@ -906,7 +956,8 @@ fn insert_cache(cache_key: Vec<u8>, response: Vec<u8>, cache: &mut HashMap<Vec<u
     let Some(ttl_duration) = calculate_cache_ttl(&packet) else {
         return;
     };
-    let expiry = Instant::now() + ttl_duration;
+    let now = Instant::now();
+    let expiry = now + ttl_duration;
 
     if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&cache_key) {
         evict_expired_cache(cache);
@@ -919,7 +970,14 @@ fn insert_cache(cache_key: Vec<u8>, response: Vec<u8>, cache: &mut HashMap<Vec<u
             cache.remove(&oldest_key);
         }
     }
-    cache.insert(cache_key, CacheEntry { response, expiry });
+    cache.insert(
+        cache_key,
+        CacheEntry {
+            response,
+            inserted_at: now,
+            expiry,
+        },
+    );
 }
 
 fn allocate_unique_xid(pending: &HashMap<u16, PendingQuery>) -> Option<u16> {
@@ -931,6 +989,50 @@ fn allocate_unique_xid(pending: &HashMap<u16, PendingQuery>) -> Option<u16> {
         rng_xid = rand::random::<u16>();
     }
     Some(rng_xid)
+}
+
+fn register_local_host(
+    local_hosts: &mut HashMap<String, Ipv4Addr>,
+    local_ips: &mut HashMap<Ipv4Addr, String>,
+    name: String,
+    ip: Ipv4Addr,
+) {
+    let normalized = name.to_ascii_lowercase();
+    if let Some(old_ip) = local_hosts.insert(normalized.clone(), ip)
+        && old_ip != ip
+        && local_ips.get(&old_ip).is_some_and(|n| n == &normalized)
+    {
+        local_ips.remove(&old_ip);
+    }
+    if let Some(old_name) = local_ips.insert(ip, normalized.clone())
+        && old_name != normalized
+        && local_hosts.get(&old_name) == Some(&ip)
+    {
+        local_hosts.remove(&old_name);
+    }
+}
+
+fn deregister_local_host(
+    local_hosts: &mut HashMap<String, Ipv4Addr>,
+    local_ips: &mut HashMap<Ipv4Addr, String>,
+    name: &str,
+) {
+    let normalized = name.to_ascii_lowercase();
+    if let Some(ip) = local_hosts.remove(&normalized)
+        && local_ips.get(&ip).is_some_and(|n| n == &normalized)
+    {
+        local_ips.remove(&ip);
+    }
+}
+
+fn is_lan_domain(name: &str) -> bool {
+    let lower = name.trim_end_matches('.').to_ascii_lowercase();
+    let dot_suffix = format!(".{}", crate::services::utils::LOCAL_DOMAIN);
+    lower == crate::services::utils::LOCAL_DOMAIN || lower.ends_with(&dot_suffix)
+}
+
+fn is_locally_served_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_loopback() || ip.is_link_local()
 }
 
 fn extract_local_forward_name(name: &str) -> Option<(String, bool)> {
@@ -980,20 +1082,26 @@ fn try_resolve_local_query(
         } else if is_lan_qualified {
             return Some(build_authoritative_nxdomain_response(&query_msg));
         }
+    } else if is_lan_domain(&qname_str) {
+        return Some(build_authoritative_nxdomain_response(&query_msg));
     }
 
     if qtype == RecordType::PTR {
         if let Ok(ipnet::IpNet::V4(v4)) = qname.parse_arpa_name()
             && v4.prefix_len() == 32
-            && let Some(hostname) = local_ips.get(&v4.addr())
         {
-            let ptr_target = format!("{}.{}.", hostname, crate::services::utils::LOCAL_DOMAIN);
-            if let Ok(target_name) = Name::from_ascii(&ptr_target) {
-                return Some(build_authoritative_ptr_response(
-                    &query_msg,
-                    qname,
-                    target_name,
-                ));
+            if let Some(hostname) = local_ips.get(&v4.addr()) {
+                let ptr_target = format!("{}.{}.", hostname, crate::services::utils::LOCAL_DOMAIN);
+                if let Ok(target_name) = Name::from_ascii(&ptr_target) {
+                    return Some(build_authoritative_ptr_response(
+                        &query_msg,
+                        qname,
+                        target_name,
+                    ));
+                }
+            }
+            if is_locally_served_ipv4(v4.addr()) {
+                return Some(build_authoritative_nxdomain_response(&query_msg));
             }
         }
         return None;
@@ -1082,7 +1190,10 @@ mod tests {
         query.extend_from_slice(&[0, 1]); // Class IN
 
         let key = get_cache_key(&query);
-        assert_eq!(key, Some("google.com.:A:IN".to_string().into_bytes()));
+        assert_eq!(
+            key,
+            Some("google.com.:A:IN:cd=0:do=0".to_string().into_bytes())
+        );
     }
 
     #[test]
@@ -1265,6 +1376,7 @@ mod tests {
             key.clone(),
             CacheEntry {
                 response: vec![1, 2, 3],
+                inserted_at: Instant::now() - Duration::from_secs(10),
                 expiry: Instant::now() - Duration::from_secs(1), // Already expired
             },
         );
@@ -1717,21 +1829,39 @@ mod tests {
     }
 
     #[test]
-    fn test_try_resolve_local_query_ptr_unknown_ip_returns_none() {
+    fn test_try_resolve_local_query_ptr_unknown_public_vs_private_ip() {
         let local_hosts = HashMap::new();
         let local_ips = HashMap::new();
 
-        let mut query = Message::new(7777, hickory_proto::op::MessageType::Query, OpCode::Query);
-        let qname = Name::from_ascii("99.1.168.192.in-addr.arpa.").unwrap();
-        let item = hickory_proto::op::Query::query(qname, RecordType::PTR);
-        query.add_query(item);
-
-        let mut bytes = Vec::new();
-        let mut enc = BinEncoder::new(&mut bytes);
-        query.emit(&mut enc).unwrap();
-
+        // Unknown RFC 1918 private PTR must return authoritative NXDOMAIN (no upstream leak)
+        let mut private_query =
+            Message::new(7777, hickory_proto::op::MessageType::Query, OpCode::Query);
+        private_query.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("99.1.168.192.in-addr.arpa.").unwrap(),
+            RecordType::PTR,
+        ));
+        let mut private_bytes = Vec::new();
+        let mut enc = BinEncoder::new(&mut private_bytes);
+        private_query.emit(&mut enc).unwrap();
+        let resp = try_resolve_local_query(&private_bytes, &local_hosts, &local_ips)
+            .expect("private PTR must return NXDOMAIN");
         assert_eq!(
-            try_resolve_local_query(&bytes, &local_hosts, &local_ips),
+            Message::from_bytes(&resp).unwrap().response_code,
+            ResponseCode::NXDomain
+        );
+
+        // Unknown public PTR must return None (forwarded upstream)
+        let mut public_query =
+            Message::new(7778, hickory_proto::op::MessageType::Query, OpCode::Query);
+        public_query.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("8.8.8.8.in-addr.arpa.").unwrap(),
+            RecordType::PTR,
+        ));
+        let mut public_bytes = Vec::new();
+        let mut enc = BinEncoder::new(&mut public_bytes);
+        public_query.emit(&mut enc).unwrap();
+        assert_eq!(
+            try_resolve_local_query(&public_bytes, &local_hosts, &local_ips),
             None
         );
     }
@@ -2059,10 +2189,6 @@ mod tests {
         let mut enc = BinEncoder::new(&mut cached_bytes);
         cached_msg.emit(&mut enc).unwrap();
 
-        let mut cache = HashMap::new();
-        let cache_key = get_cache_key(&cached_bytes).unwrap();
-        insert_cache(cache_key, cached_bytes, &mut cache);
-
         // Client query with a different XID (0x9999)
         let mut client_query =
             Message::new(0x9999, hickory_proto::op::MessageType::Query, OpCode::Query);
@@ -2070,6 +2196,10 @@ mod tests {
         let mut query_bytes = Vec::new();
         let mut enc = BinEncoder::new(&mut query_bytes);
         client_query.emit(&mut enc).unwrap();
+
+        let mut cache = HashMap::new();
+        let cache_key = get_cache_key(&query_bytes).unwrap();
+        insert_cache(cache_key, cached_bytes, &mut cache);
 
         let (reply_tx, reply_rx) = oneshot_channel();
         let req = TcpQueryRequest {
@@ -2798,7 +2928,30 @@ mod tests {
             300,
             RData::SOA(soa_low),
         ));
-        assert_eq!(calculate_cache_ttl(&msg_low), Some(Duration::from_secs(5)));
+        // RFC 2308 §5: effective SOA TTL 0 must not be cached
+        assert_eq!(calculate_cache_ttl(&msg_low), None);
+
+        let mut msg_small =
+            Message::new(3, hickory_proto::op::MessageType::Response, OpCode::Query);
+        msg_small.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain;
+        let soa_small = SOA::new(
+            Name::from_ascii("ns.test.").unwrap(),
+            Name::from_ascii("hostmaster.test.").unwrap(),
+            1,
+            7200,
+            3600,
+            1209600,
+            2,
+        );
+        msg_small.add_authority(Record::from_rdata(
+            Name::from_ascii("test.").unwrap(),
+            300,
+            RData::SOA(soa_small),
+        ));
+        assert_eq!(
+            calculate_cache_ttl(&msg_small),
+            Some(Duration::from_secs(MIN_NEGATIVE_TTL_SECS as u64))
+        );
 
         let mut msg_high = Message::new(2, hickory_proto::op::MessageType::Response, OpCode::Query);
         msg_high.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain;
@@ -3377,5 +3530,218 @@ mod tests {
         let decoded = Message::from_bytes(&delivered).unwrap();
         assert!(decoded.truncation);
         assert_eq!(decoded.id, client_xid);
+    }
+
+    #[test]
+    fn test_cache_key_distinguishes_cd_do_and_rejects_response_packets() {
+        let qname = Name::from_ascii("dnssec.example.").unwrap();
+
+        let mut q_plain = Message::new(1, MessageType::Query, OpCode::Query);
+        q_plain.add_query(hickory_proto::op::Query::query(
+            qname.clone(),
+            RecordType::A,
+        ));
+        let mut bytes_plain = Vec::new();
+        q_plain
+            .emit(&mut BinEncoder::new(&mut bytes_plain))
+            .unwrap();
+
+        let mut q_cd = Message::new(2, MessageType::Query, OpCode::Query);
+        q_cd.metadata.checking_disabled = true;
+        q_cd.add_query(hickory_proto::op::Query::query(
+            qname.clone(),
+            RecordType::A,
+        ));
+        let mut bytes_cd = Vec::new();
+        q_cd.emit(&mut BinEncoder::new(&mut bytes_cd)).unwrap();
+
+        let mut q_do = Message::new(3, MessageType::Query, OpCode::Query);
+        q_do.add_query(hickory_proto::op::Query::query(
+            qname.clone(),
+            RecordType::A,
+        ));
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_dnssec_ok(true);
+        q_do.set_edns(edns);
+        let mut bytes_do = Vec::new();
+        q_do.emit(&mut BinEncoder::new(&mut bytes_do)).unwrap();
+
+        let mut resp = Message::new(4, MessageType::Response, OpCode::Query);
+        resp.add_query(hickory_proto::op::Query::query(qname, RecordType::A));
+        let mut bytes_resp = Vec::new();
+        resp.emit(&mut BinEncoder::new(&mut bytes_resp)).unwrap();
+
+        let key_plain = get_cache_key(&bytes_plain).unwrap();
+        let key_cd = get_cache_key(&bytes_cd).unwrap();
+        let key_do = get_cache_key(&bytes_do).unwrap();
+
+        assert_ne!(key_plain, key_cd);
+        assert_ne!(key_plain, key_do);
+        assert_ne!(key_cd, key_do);
+        assert_eq!(get_cache_key(&bytes_resp), None);
+    }
+
+    #[test]
+    fn test_lookup_cache_decrements_ttl_without_corrupting_edns_opt() {
+        let qname = Name::from_ascii("ttl.example.").unwrap();
+        let mut resp = Message::new(0x1234, MessageType::Response, OpCode::Query);
+        resp.add_query(hickory_proto::op::Query::query(
+            qname.clone(),
+            RecordType::A,
+        ));
+        resp.add_answer(Record::from_rdata(
+            qname,
+            120,
+            RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+        ));
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_max_payload(1232);
+        edns.set_dnssec_ok(true);
+        resp.set_edns(edns);
+
+        let mut raw = Vec::new();
+        resp.emit(&mut BinEncoder::new(&mut raw)).unwrap();
+
+        let mut cache = HashMap::new();
+        let key = b"ttl.example.:A:IN:cd=0:do=1".to_vec();
+        let now = Instant::now();
+        cache.insert(
+            key.clone(),
+            CacheEntry {
+                response: raw,
+                inserted_at: now - Duration::from_secs(45),
+                expiry: now + Duration::from_secs(75),
+            },
+        );
+
+        let hit = lookup_cache(&key, &mut cache).expect("cache hit");
+        let parsed = Message::from_bytes(&hit).expect("valid dns");
+        assert!(parsed.answers[0].ttl <= 75 && parsed.answers[0].ttl >= 73);
+        let parsed_edns = parsed.edns.expect("EDNS preserved");
+        assert!(parsed_edns.flags().dnssec_ok);
+    }
+
+    #[test]
+    fn test_local_lan_multilabel_and_bare_lan_return_nxdomain_and_bimap_stays_consistent() {
+        let mut local_hosts = HashMap::new();
+        let mut local_ips = HashMap::new();
+        let ip = Ipv4Addr::new(192, 168, 1, 50);
+
+        register_local_host(&mut local_hosts, &mut local_ips, "HostA".to_string(), ip);
+        register_local_host(&mut local_hosts, &mut local_ips, "HostB".to_string(), ip);
+        assert!(!local_hosts.contains_key("hosta"));
+        assert_eq!(local_hosts.get("hostb"), Some(&ip));
+        assert_eq!(local_ips.get(&ip).map(String::as_str), Some("hostb"));
+
+        // Deregistering stale HostA must not remove HostB's reverse entry
+        deregister_local_host(&mut local_hosts, &mut local_ips, "hosta");
+        assert_eq!(local_ips.get(&ip).map(String::as_str), Some("hostb"));
+
+        for domain in ["sub.hostb.lan.", "lan."] {
+            let mut q = Message::new(0x3333, MessageType::Query, OpCode::Query);
+            q.add_query(hickory_proto::op::Query::query(
+                Name::from_ascii(domain).unwrap(),
+                RecordType::A,
+            ));
+            let mut bytes = Vec::new();
+            q.emit(&mut BinEncoder::new(&mut bytes)).unwrap();
+            let resp = try_resolve_local_query(&bytes, &local_hosts, &local_ips)
+                .expect("lan domain must be answered authoritatively");
+            assert_eq!(
+                Message::from_bytes(&resp).unwrap().response_code,
+                ResponseCode::NXDomain
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_runs_before_cache_and_local_lookup() {
+        let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dummy_upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut local_hosts = HashMap::new();
+        let mut local_ips = HashMap::new();
+        register_local_host(
+            &mut local_hosts,
+            &mut local_ips,
+            "router".to_string(),
+            Ipv4Addr::new(192, 168, 1, 1),
+        );
+        let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
+        let ctx = ForwarderContext {
+            sockets: ForwarderSockets {
+                dns: &dummy_dns,
+                upstream: &dummy_upstream,
+            },
+            local_table: LocalDnsTable {
+                hosts: &local_hosts,
+                ips: &local_ips,
+            },
+            configured_servers: &upstream_servers,
+        };
+
+        let mut q = Message::new(0x1111, MessageType::Query, OpCode::Query);
+        q.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("router.lan.").unwrap(),
+            RecordType::A,
+        ));
+        let mut query_bytes = Vec::new();
+        q.emit(&mut BinEncoder::new(&mut query_bytes)).unwrap();
+
+        let mut cache = HashMap::new();
+        let mut pending = HashMap::new();
+        let mut rate_limiter = DnsRateLimiter::new(1.0, 1.0);
+        let mut stats = DnsStatsInfo::default();
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)), 50000);
+
+        let (tx1, rx1) = oneshot_channel();
+        handle_incoming_query(
+            &query_bytes,
+            ClientOrigin::Tcp {
+                peer_addr: peer,
+                reply_tx: tx1,
+            },
+            &ctx,
+            &mut cache,
+            &mut pending,
+            &mut rate_limiter,
+            &mut stats,
+        )
+        .await;
+        assert!(rx1.await.is_ok(), "first query within burst succeeds");
+
+        let (tx2, rx2) = oneshot_channel();
+        handle_incoming_query(
+            &query_bytes,
+            ClientOrigin::Tcp {
+                peer_addr: peer,
+                reply_tx: tx2,
+            },
+            &ctx,
+            &mut cache,
+            &mut pending,
+            &mut rate_limiter,
+            &mut stats,
+        )
+        .await;
+        assert!(
+            rx2.await.is_err(),
+            "second immediate query must be rate-limited even for local/cached names"
+        );
+        assert_eq!(stats.rate_limited_drops_total, 1);
+    }
+
+    #[tokio::test]
+    async fn test_read_tcp_dns_query_rejects_oversized_prefix_and_truncated_stream() {
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(&((TCP_MAX_CLIENT_QUERY_SIZE as u16) + 1).to_be_bytes());
+        oversized.extend_from_slice(&[0u8; 64]);
+        let mut cursor = std::io::Cursor::new(oversized);
+        assert!(read_tcp_dns_query(&mut cursor).await.is_none());
+
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&2000u16.to_be_bytes());
+        truncated.extend_from_slice(&[0u8; 16]);
+        let mut cursor2 = std::io::Cursor::new(truncated);
+        assert!(read_tcp_dns_query(&mut cursor2).await.is_none());
     }
 }
