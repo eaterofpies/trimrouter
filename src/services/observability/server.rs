@@ -1,5 +1,5 @@
 use crate::logging::{LevelFilter, get_recent_logs, get_ring_buffer_len, subscribe_logs};
-use crate::services::observability::html::DASHBOARD_HTML;
+use crate::services::observability::html::{DASHBOARD_HTML, DASHBOARD_JS};
 use crate::services::observability::status::{
     LogsResponse, ObservabilityReceivers, StatusResponse, collect_status_response,
 };
@@ -195,7 +195,7 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self';",
         ),
     );
     headers.insert(
@@ -250,6 +250,7 @@ impl HttpServer {
 pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(handle_dashboard))
+        .route("/dashboard.js", get(handle_dashboard_js))
         .route("/api/status", get(handle_status))
         .route("/api/logs", get(handle_logs))
         .route("/api/logs/stream", get(handle_logs_stream))
@@ -264,6 +265,16 @@ pub fn create_router(state: AppState) -> Router {
 
 async fn handle_dashboard() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
+}
+
+async fn handle_dashboard_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        DASHBOARD_JS,
+    )
 }
 
 async fn handle_status(State(state): State<AppState>) -> Json<StatusResponse> {
@@ -493,7 +504,29 @@ mod tests {
         assert!(headers_buf.contains("x-frame-options: DENY"));
         assert!(headers_buf.contains("x-content-type-options: nosniff"));
         assert!(headers_buf.contains("content-security-policy"));
+        assert!(headers_buf.contains("script-src 'self';"));
+        assert!(!headers_buf.contains("script-src 'self' 'unsafe-inline'"));
         assert!(headers_buf.contains("referrer-policy: no-referrer"));
+
+        // 6b. Test /dashboard.js serves external script cleanly
+        let mut client_js = TcpStream::connect(addr).await.unwrap();
+        client_js
+            .write_all(b"GET /dashboard.js HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reader_js = BufReader::new(client_js);
+        let mut js_headers = String::new();
+        loop {
+            let mut line = String::new();
+            if reader_js.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            js_headers.push_str(&line);
+        }
+        assert!(js_headers.contains("200 OK"));
+        assert!(js_headers.contains("content-type: application/javascript; charset=utf-8"));
+        assert!(!DASHBOARD_HTML.contains("onclick="));
+        assert!(!DASHBOARD_JS.contains("innerHTML"));
 
         // 7. Test Invalid Host Header Rejected (DNS Rebinding Mitigation)
         let mut client7 = TcpStream::connect(addr).await.unwrap();

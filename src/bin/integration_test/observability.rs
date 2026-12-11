@@ -51,6 +51,31 @@ pub async fn test_observability_subsystem(lease_rx: WanLeaseReceiver) -> Result<
         return Err(format!("Expected 200 OK for GET /, got: {}", status_line));
     }
 
+    // 1b. Connect and test GET /dashboard.js
+    let mut stream_js = TcpStream::connect(("192.168.1.1", test_port))
+        .await
+        .map_err(|e| format!("Failed to connect to /dashboard.js: {}", e))?;
+
+    stream_js
+        .write_all(b"GET /dashboard.js HTTP/1.1\r\nHost: 192.168.1.1:8088\r\n\r\n")
+        .await
+        .map_err(|e| format!("Failed to write GET /dashboard.js request: {}", e))?;
+
+    let mut reader_js = BufReader::new(stream_js);
+    let mut js_status_line = String::new();
+    reader_js
+        .read_line(&mut js_status_line)
+        .await
+        .map_err(|e| format!("Failed to read /dashboard.js response line: {}", e))?;
+
+    if !js_status_line.contains("200 OK") {
+        let _ = svc.stop().await;
+        return Err(format!(
+            "Expected 200 OK for GET /dashboard.js, got: {}",
+            js_status_line
+        ));
+    }
+
     // 2. Connect and test GET /api/status
     let mut stream_api = TcpStream::connect(("192.168.1.1", test_port))
         .await
