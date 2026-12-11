@@ -1,5 +1,6 @@
 use crate::config::{ForwardProtocol, PortForwardRule};
 use crate::error::RouterError;
+use dhcproto::v4::CLIENT_PORT;
 use log::{debug, info};
 use rustables::expr::{
     Bitwise, Cmp, CmpOp, ConnTrackState, Conntrack, ConntrackKey, Immediate, Nat, NatType, Register,
@@ -17,7 +18,9 @@ const NF_HOOK_PRIORITY_NAT: i32 = 100;
 /// Netfilter input hook priority for local packet filtering (standard NF_IP_PRI_FILTER).
 const NF_HOOK_PRIORITY_FILTER: i32 = 0;
 
-pub const IFNAMSIZ: usize = 16;
+pub const IFNAMSIZ: usize = libc::IFNAMSIZ;
+const LOOPBACK_IFACE: &str = "lo";
+const FIREWALL_TABLE_NAME: &str = "trimrouter";
 
 pub trait RuleExt {
     fn ct_state(self, state: ConnTrackState) -> Result<Self, RouterError>
@@ -38,10 +41,10 @@ impl RuleExt for Rule {
     fn ct_state(mut self, state: ConnTrackState) -> Result<Self, RouterError> {
         self.add_expr(Conntrack::new(ConntrackKey::State));
         self.add_expr(Bitwise::new(
-            state.bits().to_le_bytes(),
-            0u32.to_be_bytes(),
+            state.bits().to_ne_bytes(),
+            0u32.to_ne_bytes(),
         )?);
-        self.add_expr(Cmp::new(CmpOp::Neq, 0u32.to_be_bytes()));
+        self.add_expr(Cmp::new(CmpOp::Neq, 0u32.to_ne_bytes()));
         Ok(self)
     }
 
@@ -83,33 +86,12 @@ fn validate_interface_name(name: &str) -> Result<(), RouterError> {
     Ok(())
 }
 
-fn flush_existing_table(table: &Table) -> Result<(), RouterError> {
-    let mut del_batch = Batch::new();
-    del_batch.add(table, MsgType::Del);
-    if let Err(e) = del_batch.send() {
-        let is_enoent = match e {
-            rustables::error::QueryError::NetlinkError(ref err) => err.error.abs() == libc::ENOENT,
-            _ => false,
-        };
-        if !is_enoent {
-            return Err(e.into());
-        }
+fn rule_protocols(protocol: ForwardProtocol) -> &'static [Protocol] {
+    match protocol {
+        ForwardProtocol::Tcp => &[Protocol::TCP],
+        ForwardProtocol::Udp => &[Protocol::UDP],
+        ForwardProtocol::Both => &[Protocol::TCP, Protocol::UDP],
     }
-    Ok(())
-}
-
-fn build_single_dnat_rule(
-    chain: &Chain,
-    wan_iface: &str,
-    proto: Protocol,
-    ext_port: u16,
-    int_ip: Ipv4Addr,
-    int_port: u16,
-) -> Result<Rule, RouterError> {
-    Ok(Rule::new(chain)?
-        .iiface(wan_iface)?
-        .dport(ext_port, proto)
-        .dnat(int_ip, int_port))
 }
 
 fn build_dnat_rules(
@@ -119,25 +101,13 @@ fn build_dnat_rules(
 ) -> Result<Vec<Rule>, RouterError> {
     let mut nft_rules = Vec::new();
     for rule in rules {
-        if rule.protocol == ForwardProtocol::Tcp || rule.protocol == ForwardProtocol::Both {
-            nft_rules.push(build_single_dnat_rule(
-                prerouting_chain,
-                wan_iface,
-                Protocol::TCP,
-                rule.external_port,
-                rule.internal_ip,
-                rule.internal_port,
-            )?);
-        }
-        if rule.protocol == ForwardProtocol::Udp || rule.protocol == ForwardProtocol::Both {
-            nft_rules.push(build_single_dnat_rule(
-                prerouting_chain,
-                wan_iface,
-                Protocol::UDP,
-                rule.external_port,
-                rule.internal_ip,
-                rule.internal_port,
-            )?);
+        for &proto in rule_protocols(rule.protocol) {
+            nft_rules.push(
+                Rule::new(prerouting_chain)?
+                    .iiface(wan_iface)?
+                    .dport(rule.external_port, proto)
+                    .dnat(rule.internal_ip, rule.internal_port),
+            );
         }
     }
     Ok(nft_rules)
@@ -156,7 +126,7 @@ fn build_filter_rules(
         // 1. Drop invalid connection tracking states immediately
         Rule::new(filter_chain)?.ct_invalid()?.drop(),
         // 2. Accept loopback
-        Rule::new(filter_chain)?.iiface("lo")?.accept(),
+        Rule::new(filter_chain)?.iiface(LOOPBACK_IFACE)?.accept(),
         // 3. Accept established / related connections
         Rule::new(filter_chain)?
             .ct_established_and_related()?
@@ -166,11 +136,33 @@ fn build_filter_rules(
         // 5. Accept DHCP client response traffic on WAN (UDP dport 68)
         Rule::new(filter_chain)?
             .iiface(wan_iface)?
-            .dport(dhcproto::v4::CLIENT_PORT, Protocol::UDP)
+            .dport(CLIENT_PORT, Protocol::UDP)
             .accept(),
         // 6. Accept ICMP (ping / path MTU discovery)
         Rule::new(filter_chain)?.icmp().accept(),
     ])
+}
+
+fn build_firewall_chains(table: &Table) -> (Chain, Chain, Chain) {
+    let nat_prerouting = Chain::new(table)
+        .with_name("nat_prerouting")
+        .with_hook(Hook::new(HookClass::PreRouting, NF_HOOK_PRIORITY_NAT_DST))
+        .with_type(ChainType::Nat)
+        .with_policy(ChainPolicy::Accept);
+
+    let nat_postrouting = Chain::new(table)
+        .with_name("nat_postrouting")
+        .with_hook(Hook::new(HookClass::PostRouting, NF_HOOK_PRIORITY_NAT))
+        .with_type(ChainType::Nat)
+        .with_policy(ChainPolicy::Accept);
+
+    let filter_input = Chain::new(table)
+        .with_name("filter_input")
+        .with_hook(Hook::new(HookClass::In, NF_HOOK_PRIORITY_FILTER))
+        .with_type(ChainType::Filter)
+        .with_policy(ChainPolicy::Drop);
+
+    (nat_prerouting, nat_postrouting, filter_input)
 }
 
 pub fn configure_firewall(
@@ -189,41 +181,27 @@ pub fn configure_firewall(
 
     debug!("[netfilter] Configuring NAT and firewall rules...");
 
-    let table = Table::new(ProtocolFamily::Ipv4).with_name("trimrouter");
-    flush_existing_table(&table)?;
-
-    let nat_prerouting = Chain::new(&table)
-        .with_name("nat_prerouting")
-        .with_hook(Hook::new(HookClass::PreRouting, NF_HOOK_PRIORITY_NAT_DST))
-        .with_type(ChainType::Nat)
-        .with_policy(ChainPolicy::Accept);
-
-    let nat_postrouting = Chain::new(&table)
-        .with_name("nat_postrouting")
-        .with_hook(Hook::new(HookClass::PostRouting, NF_HOOK_PRIORITY_NAT))
-        .with_type(ChainType::Nat)
-        .with_policy(ChainPolicy::Accept);
-
-    let filter_chain = Chain::new(&table)
-        .with_name("filter_input")
-        .with_hook(Hook::new(HookClass::In, NF_HOOK_PRIORITY_FILTER))
-        .with_type(ChainType::Filter)
-        .with_policy(ChainPolicy::Drop);
+    let table = Table::new(ProtocolFamily::Ipv4).with_name(FIREWALL_TABLE_NAME);
+    let (nat_prerouting, nat_postrouting, filter_input) = build_firewall_chains(&table);
 
     let dnat_rules = build_dnat_rules(&nat_prerouting, wan_iface, port_forwards)?;
     let masq_rule = build_nat_rule(&nat_postrouting, wan_iface)?;
-    let filter_rules = build_filter_rules(&filter_chain, wan_iface, lan_iface)?;
+    let input_rules = build_filter_rules(&filter_input, wan_iface, lan_iface)?;
 
+    // Atomically ensure table exists, flush any previous rules, and install the
+    // complete new ruleset in a single netlink batch transaction.
     let mut batch = Batch::new();
+    batch.add(&table, MsgType::Add);
+    batch.add(&table, MsgType::Del);
     batch.add(&table, MsgType::Add);
     batch.add(&nat_prerouting, MsgType::Add);
     batch.add(&nat_postrouting, MsgType::Add);
-    batch.add(&filter_chain, MsgType::Add);
-    for rule in &dnat_rules {
-        batch.add(rule, MsgType::Add);
-    }
-    batch.add(&masq_rule, MsgType::Add);
-    for rule in &filter_rules {
+    batch.add(&filter_input, MsgType::Add);
+    for rule in dnat_rules
+        .iter()
+        .chain(std::iter::once(&masq_rule))
+        .chain(input_rules.iter())
+    {
         batch.add(rule, MsgType::Add);
     }
 
