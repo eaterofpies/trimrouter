@@ -194,7 +194,11 @@ pub enum DhcpClientToParentMsg {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum SntpClientToParentMsg {
-    SetSystemTime { seconds: i64, nanoseconds: i64 },
+    SetSystemTime {
+        seconds: i64,
+        nanoseconds: i64,
+        stratum: u8,
+    },
     ResolveTimeServer,
 }
 
@@ -299,6 +303,7 @@ mod tests {
         let sntp_msg = SntpClientToParentMsg::SetSystemTime {
             seconds: 1724515200,
             nanoseconds: 500_000,
+            stratum: 1,
         };
         child_sntp_ipc.send(&sntp_msg).await.unwrap();
         let received: SntpClientToParentMsg = parent_sntp_ipc.recv().await.unwrap().unwrap();

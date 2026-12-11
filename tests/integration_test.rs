@@ -1005,13 +1005,11 @@ async fn process_wan_ntp_request(
         ntp_resp[24..32].copy_from_slice(&pkt.payload[40..48]);
     }
 
-    // Set system time to year 2031 (seconds since 1900)
+    // Set system time to year 2031 (seconds since 1900) for both Receive (T2) and Transmit (T3)
     let ntp_secs = 4_144_934_400u64; // May 2031
     let secs_bytes = (ntp_secs as u32).to_be_bytes();
-    ntp_resp[40] = secs_bytes[0];
-    ntp_resp[41] = secs_bytes[1];
-    ntp_resp[42] = secs_bytes[2];
-    ntp_resp[43] = secs_bytes[3];
+    ntp_resp[32..36].copy_from_slice(&secs_bytes);
+    ntp_resp[40..44].copy_from_slice(&secs_bytes);
 
     println!(
         "[isp-test] Sending NTP Reply to {}:{} from {}:{} with client MAC: {}",
