@@ -9,7 +9,8 @@ use crate::services::ipc::{
 use crate::services::observability::DhcpLeasesSender;
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{
-    RawPacketSocket, get_interface_mac, setup_worker_sockets, terminate_worker,
+    ROUTER_HOSTNAME, RawPacketSocket, get_interface_mac, sanitize_hostname, setup_worker_sockets,
+    terminate_worker,
 };
 use dhcproto::v4::{MessageType, SERVER_PORT};
 use futures_util::StreamExt;
@@ -97,6 +98,49 @@ struct ServerNetworkConfig {
     lan_net: Ipv4Net,
 }
 
+fn is_valid_lan_client_ip(ip: Ipv4Addr, lan_net: &Ipv4Net, server_ip: Ipv4Addr) -> bool {
+    lan_net.contains(&ip) && ip != server_ip && ip != lan_net.network() && ip != lan_net.broadcast()
+}
+
+fn validate_worker_local_hostname(name: &str) -> Option<String> {
+    let sanitized = sanitize_hostname(name)?;
+    if sanitized != name || sanitized == ROUTER_HOSTNAME {
+        return None;
+    }
+    Some(sanitized)
+}
+
+fn validate_register_local_host(
+    name: &str,
+    ip: Ipv4Addr,
+    lan_net: &Ipv4Net,
+    server_ip: Ipv4Addr,
+    static_leases: &[StaticLease],
+) -> Option<(String, Ipv4Addr)> {
+    let valid_name = validate_worker_local_hostname(name)?;
+    if !is_valid_lan_client_ip(ip, lan_net, server_ip) {
+        return None;
+    }
+    let conflicts_with_static = static_leases
+        .iter()
+        .any(|s| s.hostname.as_deref() == Some(valid_name.as_str()) && s.ip != ip);
+    if conflicts_with_static {
+        return None;
+    }
+    Some((valid_name, ip))
+}
+
+fn validate_deregister_local_host(name: &str, static_leases: &[StaticLease]) -> Option<String> {
+    let valid_name = validate_worker_local_hostname(name)?;
+    let is_static = static_leases
+        .iter()
+        .any(|s| s.hostname.as_deref() == Some(valid_name.as_str()));
+    if is_static {
+        return None;
+    }
+    Some(valid_name)
+}
+
 async fn handle_send_offer(
     raw_sock: &RawPacketSocket,
     config: &ServerNetworkConfig,
@@ -105,9 +149,9 @@ async fn handle_send_offer(
     offered_ip: Ipv4Addr,
     broadcast: bool,
 ) {
-    if !config.lan_net.contains(&offered_ip) || offered_ip == config.server_ip {
+    if !is_valid_lan_client_ip(offered_ip, &config.lan_net, config.server_ip) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid offered IP {} outside LAN subnet",
+            "[dhcp-server-parent] Rejected invalid offered IP {} outside usable LAN host range",
             offered_ip
         );
         return;
@@ -165,9 +209,9 @@ async fn handle_send_ack(
     leased_ip: Ipv4Addr,
     broadcast: bool,
 ) {
-    if !config.lan_net.contains(&leased_ip) || leased_ip == config.server_ip {
+    if !is_valid_lan_client_ip(leased_ip, &config.lan_net, config.server_ip) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid leased IP {} outside LAN subnet",
+            "[dhcp-server-parent] Rejected invalid leased IP {} outside usable LAN host range",
             leased_ip
         );
         return;
@@ -237,9 +281,9 @@ async fn handle_probe_arp(
     lan_net: &Ipv4Net,
     target_ip: Ipv4Addr,
 ) {
-    if !lan_net.contains(&target_ip) || target_ip == server_ip {
+    if !is_valid_lan_client_ip(target_ip, lan_net, server_ip) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid probe IP {} outside LAN subnet",
+            "[dhcp-server-parent] Rejected invalid probe IP {} outside usable LAN host range",
             target_ip
         );
         return;
@@ -282,13 +326,37 @@ async fn handle_worker_ipc_msg(
             let _ = params.leases_tx.send(leases);
         }
         DhcpServerWorkerToParentMsg::RegisterLocalHost { name, ip } => {
+            let Some((valid_name, valid_ip)) =
+                validate_register_local_host(&name, ip, lan_net, server_ip, &params.static_leases)
+            else {
+                warn!(
+                    "[dhcp-server-parent] Rejected invalid RegisterLocalHost ('{}' -> {}) from worker",
+                    name, ip
+                );
+                return;
+            };
             if let Some(ref tx) = params.local_hosts_tx {
-                let _ = tx.send(LocalHostEvent::Register { name, ip }).await;
+                let _ = tx
+                    .send(LocalHostEvent::Register {
+                        name: valid_name,
+                        ip: valid_ip,
+                    })
+                    .await;
             }
         }
         DhcpServerWorkerToParentMsg::DeregisterLocalHost { name } => {
+            let Some(valid_name) = validate_deregister_local_host(&name, &params.static_leases)
+            else {
+                warn!(
+                    "[dhcp-server-parent] Rejected invalid DeregisterLocalHost ('{}') from worker",
+                    name
+                );
+                return;
+            };
             if let Some(ref tx) = params.local_hosts_tx {
-                let _ = tx.send(LocalHostEvent::Deregister { name }).await;
+                let _ = tx
+                    .send(LocalHostEvent::Deregister { name: valid_name })
+                    .await;
             }
         }
         DhcpServerWorkerToParentMsg::SendOffer {
@@ -665,5 +733,135 @@ mod tests {
         let (u_mac, u_ip) = get_dest_mac_ip(false, client_mac, leased_ip);
         assert_eq!(u_mac, client_mac);
         assert_eq!(u_ip, leased_ip);
+    }
+
+    #[test]
+    fn test_is_valid_lan_client_ip_bounds() {
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+
+        assert!(is_valid_lan_client_ip(
+            Ipv4Addr::new(192, 168, 1, 10),
+            &lan_net,
+            server_ip
+        ));
+        // Network, gateway, broadcast, and off-subnet IPs must be rejected
+        assert!(!is_valid_lan_client_ip(
+            Ipv4Addr::new(192, 168, 1, 0),
+            &lan_net,
+            server_ip
+        ));
+        assert!(!is_valid_lan_client_ip(server_ip, &lan_net, server_ip));
+        assert!(!is_valid_lan_client_ip(
+            Ipv4Addr::new(192, 168, 1, 255),
+            &lan_net,
+            server_ip
+        ));
+        assert!(!is_valid_lan_client_ip(
+            Ipv4Addr::new(10, 0, 0, 5),
+            &lan_net,
+            server_ip
+        ));
+    }
+
+    #[test]
+    fn test_validate_worker_local_host_registration_and_deregistration() {
+        let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+        let static_leases = vec![StaticLease {
+            mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
+            ip: Ipv4Addr::new(192, 168, 1, 50),
+            hostname: Some("nas".to_string()),
+        }];
+
+        // Valid dynamic registration & deregistration
+        assert_eq!(
+            validate_register_local_host(
+                "laptop",
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            Some(("laptop".to_string(), Ipv4Addr::new(192, 168, 1, 20)))
+        );
+        assert_eq!(
+            validate_deregister_local_host("laptop", &static_leases),
+            Some("laptop".to_string())
+        );
+
+        // Rejects "router" registration and deregistration
+        assert_eq!(
+            validate_register_local_host(
+                ROUTER_HOSTNAME,
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+        assert_eq!(
+            validate_deregister_local_host(ROUTER_HOSTNAME, &static_leases),
+            None
+        );
+
+        // Rejects unsanitized names (uppercase, dots, invalid chars)
+        assert_eq!(
+            validate_register_local_host(
+                "Laptop",
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+        assert_eq!(
+            validate_register_local_host(
+                "evil.lan",
+                Ipv4Addr::new(192, 168, 1, 20),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+
+        // Rejects invalid IPs (gateway, network, broadcast, off-subnet)
+        for bad_ip in [
+            Ipv4Addr::new(192, 168, 1, 0),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(192, 168, 1, 255),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ] {
+            assert_eq!(
+                validate_register_local_host("laptop", bad_ip, &lan_net, server_ip, &static_leases),
+                None
+            );
+        }
+
+        // Rejects pointing static hostname to wrong IP or deregistering static hostname
+        assert_eq!(
+            validate_register_local_host(
+                "nas",
+                Ipv4Addr::new(192, 168, 1, 99),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            None
+        );
+        assert_eq!(
+            validate_register_local_host(
+                "nas",
+                Ipv4Addr::new(192, 168, 1, 50),
+                &lan_net,
+                server_ip,
+                &static_leases,
+            ),
+            Some(("nas".to_string(), Ipv4Addr::new(192, 168, 1, 50)))
+        );
+        assert_eq!(validate_deregister_local_host("nas", &static_leases), None);
     }
 }
