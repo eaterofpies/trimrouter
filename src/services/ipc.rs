@@ -30,6 +30,12 @@ impl<InMsg: for<'a> Deserialize<'a>> IpcEndpoint<InMsg> {
     pub async fn recv(&self) -> Result<Option<InMsg>, std::io::Error> {
         let mut buf = vec![0u8; MAX_IPC_MSG_LEN];
         let info = self.socket.recv(&mut buf).await?;
+        if info.truncated() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPC SEQPACKET message truncated (exceeded MAX_IPC_MSG_LEN)",
+            ));
+        }
         if info.bytes_read() == 0 {
             return Ok(None);
         }

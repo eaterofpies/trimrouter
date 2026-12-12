@@ -108,6 +108,7 @@ const MIN_LAN_PREFIX_LENGTH: u8 = 8;
 const MAX_LAN_PREFIX_LENGTH: u8 = 30;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigToml {
     network: NetworkSection,
     lan: Option<LanSection>,
@@ -119,6 +120,7 @@ struct ConfigToml {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct LanSection {
     primary_network: Option<String>,
     fallback_network: Option<String>,
@@ -126,6 +128,7 @@ struct LanSection {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PortForwardToml {
     proto: Option<String>,
     external_port: Option<u16>,
@@ -135,6 +138,7 @@ struct PortForwardToml {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NetworkSection {
     wan_mac: String,
     lan_mac: String,
@@ -142,11 +146,13 @@ struct NetworkSection {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DhcpSection {
     reservations: Option<Vec<DhcpReservationToml>>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DhcpReservationToml {
     mac: String,
     ip: Option<String>,
@@ -154,16 +160,19 @@ struct DhcpReservationToml {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DnsSection {
     servers: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SystemSection {
     watchdog: Option<bool>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LoggingSection {
     max_log_size_mb: Option<u64>,
     level: Option<String>,
@@ -228,6 +237,18 @@ fn parse_lan_network(
     let base_ip = Ipv4Addr::from_str(input).map_err(|e| {
         RouterError::Generic(format!("Invalid {} IP in '{}': {}", field_name, input, e))
     })?;
+
+    if base_ip.is_loopback()
+        || base_ip.is_multicast()
+        || base_ip.is_link_local()
+        || base_ip.is_broadcast()
+        || base_ip.octets()[0] == 0
+    {
+        return Err(RouterError::Generic(format!(
+            "{} '{}' uses a reserved non-LAN address range (loopback/multicast/link-local/unspecified)",
+            field_name, input
+        )));
+    }
 
     let net = ipnet::Ipv4Net::new(base_ip, prefix_len).map_err(|e| {
         RouterError::Generic(format!(
@@ -634,7 +655,6 @@ mod tests {
         sys.config_content = r#"
             [network]
             lan_mac = "52:54:00:12:34:57"
-            backup_lan_ip = "10.0.0.1/24"
         "#
         .to_string();
         let res = RouterConfig::parse(&sys);
@@ -1621,5 +1641,39 @@ mod tests {
         .to_string();
         let cfg2 = RouterConfig::parse(&sys).unwrap();
         assert_eq!(cfg2.lan_ip, "192.168.1.1/30");
+    }
+
+    #[test]
+    fn test_config_parsing_rejects_unknown_fields_and_reserved_lan_subnets() {
+        let mut sys = MockSystem::new();
+        sys.config_content = r#"
+            [network]
+            wan_mac = "52:54:00:12:34:56"
+            lan_mac = "52:54:00:12:34:57"
+            unknown_typo = true
+        "#
+        .to_string();
+        assert!(RouterConfig::parse(&sys).is_err());
+
+        for bad_net in ["127.0.0.0", "224.0.0.0", "169.254.0.0", "0.0.0.0"] {
+            sys.config_content = format!(
+                r#"
+                [network]
+                wan_mac = "52:54:00:12:34:56"
+                lan_mac = "52:54:00:12:34:57"
+
+                [lan]
+                primary_network = "{}"
+                fallback_network = "10.0.0.0"
+                prefix_length = 24
+                "#,
+                bad_net
+            );
+            assert!(
+                RouterConfig::parse(&sys).is_err(),
+                "reserved subnet {} must be rejected",
+                bad_net
+            );
+        }
     }
 }
