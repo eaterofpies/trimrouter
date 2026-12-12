@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://github.com/eaterofpies/trimrouter/compare/v0.5.4...v0.6.0) (2026-12-12)
+
+
+### Features
+
+* **build:** add boot-partition upgrade .tar.xz package ([#60](https://github.com/eaterofpies/trimrouter/issues/60)) ([33c4d5e](https://github.com/eaterofpies/trimrouter/commit/33c4d5e60baa62fa015e62becebfa600dcbdc0bb))
+
+
+### Bug Fixes
+
+* **deps:** update all dependencies ([#61](https://github.com/eaterofpies/trimrouter/issues/61)) ([960dd96](https://github.com/eaterofpies/trimrouter/commit/960dd9664bf3fc939f2a928efc75506aa4180732))
+* **deps:** update all dependencies ([#63](https://github.com/eaterofpies/trimrouter/issues/63)) ([01a4703](https://github.com/eaterofpies/trimrouter/commit/01a4703a16749f358f61e2c228dfd97d2b8e1dfb))
+* **deps:** update all dependencies ([#64](https://github.com/eaterofpies/trimrouter/issues/64)) ([9acb34f](https://github.com/eaterofpies/trimrouter/commit/9acb34ff3d6d4a71d8a56499df736afcf5a239d2))
+* **deps:** update all dependencies ([#66](https://github.com/eaterofpies/trimrouter/issues/66)) ([b4a3f85](https://github.com/eaterofpies/trimrouter/commit/b4a3f852c1556a341741f2635154907f52cfe543))
+
 ## [0.5.4](https://github.com/eaterofpies/trimrouter/compare/v0.5.3...v0.5.4) (2026-12-07)
 
 
