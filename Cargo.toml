@@ -9,7 +9,7 @@ name = "integration_test"
 harness = false
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 nix = { version = "0.32.0", features = ["mount", "signal", "process", "reboot", "kmod", "time", "user", "socket"] }
 libc = "0.2.191"
 futures-util = "0.3.34"
