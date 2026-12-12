@@ -40,6 +40,7 @@ use watchdog::{
 
 const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WATCHDOG_DISARM_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCAL_HOSTS_CHANNEL_CAPACITY: usize = 512;
 
 pub async fn run_as_init(sys: Arc<RealSystem>) {
     let config = early_boot(sys.clone());
@@ -283,7 +284,7 @@ async fn configure_networking_and_services(
         watchdog_active_rx,
     );
     let (local_hosts_tx, local_hosts_rx) =
-        tokio::sync::mpsc::channel::<services::LocalHostEvent>(64);
+        tokio::sync::mpsc::channel::<services::LocalHostEvent>(LOCAL_HOSTS_CHANNEL_CAPACITY);
 
     if let Ok(lan_net) = config.lan_ip.parse::<ipnet::Ipv4Net>() {
         let _ = local_hosts_tx.try_send(services::LocalHostEvent::Register {
