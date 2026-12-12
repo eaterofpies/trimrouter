@@ -284,8 +284,12 @@ async fn ping_ip(target_ip: Ipv4Addr, timeout: Duration) -> Result<(), String> {
         let _ = socket.send_to(&ping_data, &dest_addr.into());
         let mut buf = [std::mem::MaybeUninit::new(0u8); 512];
         if let Ok((n, _)) = socket.recv_from(&mut buf) {
-            let slice =
-                unsafe { std::mem::transmute::<&[std::mem::MaybeUninit<u8>], &[u8]>(&buf[..n]) };
+            // SAFETY: Every element of `buf` was initialized to `0u8` before `recv_from`,
+            // and `recv_from` only overwrites the leading `n` bytes with valid initialized bytes.
+            let slice: Vec<u8> = buf[..n]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
             let (icmp_type, icmp_code, recv_id) = if n >= 28 && slice[20] == 0 && slice[21] == 0 {
                 (
                     slice[20],

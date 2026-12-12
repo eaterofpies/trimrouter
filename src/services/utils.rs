@@ -473,10 +473,6 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_epoll_pwait,
     libc::SYS_eventfd2,
     libc::SYS_futex,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_clone,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_clone3,
     libc::SYS_mmap,
     libc::SYS_mprotect,
     libc::SYS_munmap,
@@ -507,7 +503,6 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_getgid,
     libc::SYS_getegid,
     libc::SYS_getrandom,
-    libc::SYS_ioctl,
     libc::SYS_uname,
     #[cfg(not(target_arch = "aarch64"))]
     libc::SYS_pipe,
@@ -637,15 +632,34 @@ pub fn setup_worker_sockets<InMsg: for<'a> Deserialize<'a>>(
     Ok((raw_socket, endpoint, child_fd))
 }
 
+/// Enables `O_NONBLOCK` using `fcntl(F_GETFL/F_SETFL)` instead of `std::net::*::set_nonblocking`,
+/// which uses `ioctl(FIONBIO)` on Linux—allowing `SYS_ioctl` to stay blocked in worker seccomp.
+fn set_fd_nonblocking_fcntl(fd: &OwnedFd) -> Result<(), std::io::Error> {
+    let raw_fd = fd.as_raw_fd();
+    // SAFETY: `fd` is a valid open `OwnedFd` and `F_GETFL`/`F_SETFL` take no pointers.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (flags & libc::O_NONBLOCK) == 0 {
+        // SAFETY: `fd` is a valid open `OwnedFd` and `flags | O_NONBLOCK` is a valid flag mask.
+        let res = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if res < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub fn async_udp_socket(fd: OwnedFd) -> Result<tokio::net::UdpSocket, std::io::Error> {
+    set_fd_nonblocking_fcntl(&fd)?;
     let std_sock = std::net::UdpSocket::from(fd);
-    std_sock.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(std_sock)
 }
 
 pub fn async_tcp_listener(fd: OwnedFd) -> Result<tokio::net::TcpListener, std::io::Error> {
+    set_fd_nonblocking_fcntl(&fd)?;
     let std_listener = std::net::TcpListener::from(fd);
-    std_listener.set_nonblocking(true)?;
     tokio::net::TcpListener::from_std(std_listener)
 }
 
