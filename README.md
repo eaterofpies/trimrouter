@@ -94,16 +94,21 @@ level = "info"
 
 ### Testing
 
-#### 1. Integration Test Suite
-To run the automated integration tests that boot the target image inside a micro-QEMU VM to verify routing, DNS forwarding, firewall drops, and DHCP renewals:
+#### 1. Unit & Integration Test Suite
+To run unit tests on the host:
 ```bash
-make test
+cargo test --lib
+```
+
+To run the automated integration tests that boot the x86_64 UEFI image inside a micro-QEMU VM to verify routing, DNS forwarding, firewall drops, and DHCP renewals:
+```bash
+make test-x86_64
 ```
 
 #### 2. Interactive QEMU Emulation
-To boot the image interactively inside QEMU and inspect console output:
+To boot the x86_64 image interactively inside QEMU and inspect console output:
 ```bash
-make qemu
+make qemu-x86_64
 ```
 * Once booted, open `http://localhost:8080` in your host browser to access the live Web Dashboard and JSON API.
 * Press `Ctrl+A` then `X` to exit the QEMU console.
@@ -118,7 +123,7 @@ make qemu
 make image-arm64
 ```
 
-This outputs a bootable flash image at `target/<arch>/trimrouter.img`.
+This outputs a bootable flash image at `target/arm64/trimrouter.img` (and `make upgrade-arm64` produces an in-place boot partition upgrade tarball at `target/arm64/trimrouter-upgrade.tar.xz`).
 
 ### Flash to Hardware
 
@@ -137,13 +142,13 @@ qemu-system-aarch64 \
     -M virt \
     -cpu cortex-a53 \
     -m 1024 \
-    -kernel target/arm64/pi_boot/kernel8.img \
-    -initrd target/arm64/pi_initramfs.cpio.gz \
+    -kernel target/arm64/test_boot/vmlinuz \
+    -initrd target/arm64/initramfs.cpio.gz \
     -drive file=target/arm64/trimrouter.img,format=raw,media=disk,if=virtio \
     -device virtio-net-pci,netdev=wan0,mac=52:54:00:12:34:56 \
     -netdev user,id=wan0 \
     -device virtio-net-pci,netdev=lan0,mac=52:54:00:12:34:57 \
     -netdev user,id=lan0 \
-    -append "console=ttyAMA0 root=/dev/ram0 rdinit=/init quiet" \
+    -append "console=ttyAMA0 root=/dev/ram0 rdinit=/init quiet net.ifnames=0" \
     -nographic
 ```

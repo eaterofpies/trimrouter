@@ -16,19 +16,19 @@ All `trimrouter` disk images use a **Master Boot Record (MBR / msdos)** partitio
 | Region | Byte Offset | Size | Filesystem | Flags |
 | :--- | :--- | :--- | :--- | :--- |
 | MBR + Alignment Gap | `0x00000000` (`0`) | `1 MiB` | — | — |
-| **Partition 1 — Boot** | `0x00100000` (`1 MiB`) | `120 MiB` | FAT32 (`vfat`) | Active (bootable) |
-| Unallocated | `0x07900000` (`121 MiB`) | `7 MiB` | — | — |
-| **Total Image File Size** | — | `128 MiB` | — | — |
+| **Partition 1 — Boot** | `0x00100000` (`1 MiB`) | `239 MiB` | FAT32 (`vfat`) | Active (bootable) |
+| Unallocated | `0x0F000000` (`240 MiB`) | `16 MiB` | — | — |
+| **Total Image File Size** | — | `256 MiB` | — | — |
 
 **Post-first-boot layout** (after `trimrouter` runs on the physical drive):
 
 | Region | Byte Offset | Size | Filesystem | Flags |
 | :--- | :--- | :--- | :--- | :--- |
 | MBR + Alignment Gap | `0x00000000` (`0`) | `1 MiB` | — | — |
-| **Partition 1 — Boot** | `0x00100000` (`1 MiB`) | `120 MiB` | FAT32 (`vfat`) | Active (bootable) |
-| **Partition 2 — Log** | `0x07900000` (`121 MiB`) | Remainder of drive | FAT32 (`vfat`) | — |
+| **Partition 1 — Boot** | `0x00100000` (`1 MiB`) | `239 MiB` | FAT32 (`vfat`) | Active (bootable) |
+| **Partition 2 — Log** | `0x0F000000` (`240 MiB`, sector `491520`) | Remainder of drive | FAT32 (`vfat`) | — |
 
-On first boot, `trimrouter` writes the partition 2 MBR entry and formats it as FAT32, claiming all space from 121 MiB to the last sector of the physical drive.
+On first boot, `trimrouter` dynamically computes Partition 2's starting LBA from Partition 1's end (aligned to a 1 MiB / 2048-sector boundary, i.e., `240 MiB` / sector `491520`), writes the Partition 2 MBR entry, and formats it as FAT32 only when mounting fails with `EINVAL` and no valid FAT boot sector exists, claiming all space to the last sector of the physical drive.
 
 The `1 MiB` alignment gap before the first partition is standard practice to ensure compatibility with both legacy BIOS systems and Raspberry Pi GPU firmware, which both expect the MBR at sector 0 and the boot partition at an aligned offset.
 
@@ -40,14 +40,13 @@ Both partitions use **FAT32** to ensure the log partition can be read and writte
 
 The raw disk image is constructed by the `scripts/build_image.sh` script, invoked by the Makefile targets (`make image-<arch>`), using fully unprivileged tooling (no `sudo`, loop device, or `chroot`):
 
-1. **Allocate blank image**: `dd` writes `128 MiB` of zeros into the raw block file.
+1. **Allocate blank image**: `dd` writes `256 MiB` of zeros into the raw block file.
 2. **Write partition table**: `parted` stamps an MBR partition table with a single primary FAT32 partition:
-   - Partition 1 (boot): `1 MiB` → `121 MiB` (120 MiB fixed)
-3. **Format boot partition**: `mformat` (from `mtools`) formats partition 1 as FAT32, referenced by byte offset (e.g., `target/<arch>/trimrouter.img@@1M`).
-4. **Stamp volume label**: `mlabel` writes the fixed volume label `TRIMROUTER` into the FAT32 boot sector of partition 1.
-5. **Copy boot files**: `mcopy` (from `mtools`) copies all boot payloads directly into the FAT32 boot partition without mounting it.
+   - Partition 1 (boot): `1 MiB` → `240 MiB` (239 MiB fixed)
+3. **Format & label boot partition**: `mformat -v TRIMROUTER` (from `mtools`) formats partition 1 as FAT32 with the fixed volume label `TRIMROUTER`, referenced by byte offset (e.g., `target/<arch>/trimrouter.img@@1M`).
+4. **Copy boot files**: `mcopy` (from `mtools`) copies all boot payloads directly into the FAT32 boot partition without mounting it.
 
-No log partition is created at build time. The `7 MiB` of space after the boot partition in the image file remains unallocated.
+No log partition is created at build time. The `16 MiB` of space after the boot partition in the image file remains unallocated.
 
 ---
 
@@ -55,13 +54,11 @@ No log partition is created at build time. The `7 MiB` of space after the boot p
 
 The FAT32 boot partition stores all files required for kernel boot and system startup. The exact contents differ per architecture:
 
-### 3.1 x86_64 (QEMU VirtIO / Generic)
+### 3.1 x86_64 (UEFI UKI / QEMU OVMF / Generic)
 
 | Path in Partition | Source | Description |
 | :--- | :--- | :--- |
-| `/vmlinuz` | `target/x86_64/test_boot/vmlinuz` | Linux kernel image (extracted from Debian generic package) |
-| `/initramfs.cpio.gz` | `target/x86_64/initramfs.cpio.gz` | Compressed initramfs CPIO archive containing the `trimrouter` binary as `/init` and kernel modules |
-| `/cmdline.txt` | Generated at build time | Kernel command line: `console=ttyS0,115200 console=tty0 loglevel=7 panic=1 net.ifnames=0` (customizable via `TRIMROUTER_CMDLINE`) |
+| `/EFI/BOOT/BOOTX64.EFI` | Assembled by `objcopy` with dynamic page-aligned VMAs | Unified Kernel Image (UKI) bundling `systemd-boot` EFI stub, Linux kernel (`vmlinuz`), `initramfs.cpio.gz`, and kernel command line |
 | `/config/trimrouter.toml` | `config/trimrouter.toml` (or `TRIMROUTER_CONFIG` override) | Router TOML configuration file |
 | `/modules.erofs` | `target/x86_64/modules.erofs` | Read-only EROFS compressed image containing the full kernel module tree |
 
