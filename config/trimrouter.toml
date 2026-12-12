@@ -17,11 +17,16 @@ prefix_length = 24
 # Hardware watchdog supervision (/dev/watchdog) (default: true)
 # watchdog = true
 
+# Optional logging configuration
+# [logging]
+# level = "info"           # "off", "error", "warn", "info", "debug", "trace"
+# max_log_size_mb = 100    # Rotation threshold per log file in MiB
+
 # Optional static DHCP reservations
-# [dhcp]
-# reservations = [
-#     { mac = "52:54:00:12:34:58", ip = "192.168.1.50" },
-# ]
+# [[dhcp.reservations]]
+# mac = "52:54:00:12:34:58"
+# ip = "192.168.1.50"
+# hostname = "printer"     # Optional single-label hostname for local DNS (.lan)
 
 # Optional inbound port forwarding rules (DNAT)
 # [[port_forwarding]]
