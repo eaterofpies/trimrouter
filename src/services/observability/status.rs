@@ -510,11 +510,15 @@ pub fn collect_status_response(
     lan_interface: &str,
     lan_ip: &str,
 ) -> StatusResponse {
-    let wan_lease = receivers.wan_lease.borrow();
-    let dhcp_leases = receivers.dhcp_leases.borrow();
-    let dns_stats = receivers.dns_stats.borrow();
-    let sntp = receivers.sntp_status.borrow();
-    let watchdog_active = *receivers.watchdog_active.borrow();
+    // Snapshot watch channels and release all read guards before performing
+    // synchronous `/proc`, `/sys`, and `statvfs` filesystem reads.
+    let (wan_lease, dhcp_leases, dns_stats, sntp, watchdog_active) = (
+        receivers.wan_lease.borrow().clone(),
+        receivers.dhcp_leases.borrow().clone(),
+        receivers.dns_stats.borrow().clone(),
+        receivers.sntp_status.borrow().clone(),
+        *receivers.watchdog_active.borrow(),
+    );
 
     let system = collect_system_status(watchdog_active);
     let network = collect_network_status(&wan_lease, DEFAULT_WAN_INTERFACE, lan_interface, lan_ip);

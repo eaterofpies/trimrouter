@@ -257,8 +257,36 @@ pub fn clean_target(target: &str) -> String {
     }
 }
 
+fn parse_bracketed_level(token: &str) -> Option<Level> {
+    match token.to_ascii_uppercase().as_str() {
+        "ERROR" => Some(Level::Error),
+        "WARN" | "WARNING" => Some(Level::Warn),
+        "INFO" => Some(Level::Info),
+        "DEBUG" => Some(Level::Debug),
+        "TRACE" => Some(Level::Trace),
+        _ => None,
+    }
+}
+
 pub fn parse_line_level(message: &str) -> Level {
-    let lower = message.to_ascii_lowercase();
+    let trimmed = message.trim_start();
+    // 1. Parse structured "[timestamp] [LEVEL] ..." or "[LEVEL] ..." prefix first.
+    if let Some(after_first) = trimmed.strip_prefix('[')
+        && let Some((first_bracket, rest)) = after_first.split_once(']')
+    {
+        if let Some(level) = parse_bracketed_level(first_bracket) {
+            return level;
+        }
+        if let Some(after_second) = rest.trim_start().strip_prefix('[')
+            && let Some((second_bracket, _)) = after_second.split_once(']')
+            && let Some(level) = parse_bracketed_level(second_bracket)
+        {
+            return level;
+        }
+    }
+
+    // 2. Fallback heuristic for unstructured raw lines (e.g., kernel/stderr output).
+    let lower = trimmed.to_ascii_lowercase();
     if lower.contains("fatal")
         || lower.contains("error")
         || lower.contains("failed")
@@ -929,5 +957,26 @@ mod tests {
         assert_eq!(logger.current_size, entry2.len() as u64);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_line_level_prefers_structured_bracket_over_body_keywords() {
+        assert_eq!(
+            parse_line_level("[2026-10-04T12:00:01Z] [INFO] [init] Failed to open optional file"),
+            Level::Info
+        );
+        assert_eq!(
+            parse_line_level("[2026-10-04T12:00:01Z] [WARN] [dns] Debug mode disabled"),
+            Level::Warn
+        );
+        assert_eq!(
+            parse_line_level("[2026-10-04T12:00:01Z] [DEBUG] [dhcp] Error count: 0"),
+            Level::Debug
+        );
+        assert_eq!(
+            parse_line_level("[ERROR] something went wrong"),
+            Level::Error
+        );
+        assert_eq!(parse_line_level("FATAL: unstructured error"), Level::Error);
     }
 }
