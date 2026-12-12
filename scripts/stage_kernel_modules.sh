@@ -2,9 +2,9 @@
 # =========================================================================
 # Kernel Module Pre-Stager (Caches kernel module dependency resolution)
 # =========================================================================
-set -e
+set -euo pipefail
 
-ARCH=$1
+ARCH=${1:-}
 if [ -z "$ARCH" ]; then
     echo "Usage: $0 <arch>"
     exit 1
@@ -32,24 +32,24 @@ if [ -n "$KVER" ]; then
     mkdir -p "${STAGED_MODULES}/lib/modules/${KVER}"
 
     for dep in ${DIRECT_DEPS}; do
-        paths=$(modprobe -d "${CURDIR}/${TEST_BOOT}" -S "$KVER" --show-depends "$dep" 2>/dev/null | awk '/^insmod/ {print $2}')
-        for path in ${paths}; do
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
             rel_path=${path#"${CURDIR}/${TEST_BOOT}/lib/modules/${KVER}/"}
             mkdir -p "${STAGED_MODULES}/lib/modules/${KVER}/$(dirname "${rel_path}")"
             cp "$path" "${STAGED_MODULES}/lib/modules/${KVER}/${rel_path}" 2>/dev/null || true
-        done
+        done < <(modprobe -d "${CURDIR}/${TEST_BOOT}" -S "$KVER" --show-depends "$dep" 2>/dev/null | awk '/^insmod/ {print $2}' || true)
     done
 
     if [ -d "${TEST_BOOT}/lib/modules/${KVER}/kernel/drivers/net/usb" ]; then
         echo "[build] Staging all USB network drivers and their dependencies..."
-        find "${TEST_BOOT}/lib/modules/${KVER}/kernel/drivers/net/usb" -name "*.ko" -o -name "*.ko.*" | while read -r ko; do
+        find "${TEST_BOOT}/lib/modules/${KVER}/kernel/drivers/net/usb" \( -name "*.ko" -o -name "*.ko.*" \) | while IFS= read -r ko; do
             mod_name=$(basename "$ko" | cut -d. -f1)
-            paths=$(modprobe -d "${CURDIR}/${TEST_BOOT}" -S "$KVER" --show-depends "$mod_name" 2>/dev/null | awk '/^insmod/ {print $2}')
-            for path in ${paths}; do
+            while IFS= read -r path; do
+                [ -n "$path" ] || continue
                 rel_path=${path#"${CURDIR}/${TEST_BOOT}/lib/modules/${KVER}/"}
                 mkdir -p "${STAGED_MODULES}/lib/modules/${KVER}/$(dirname "${rel_path}")"
                 cp "$path" "${STAGED_MODULES}/lib/modules/${KVER}/${rel_path}" 2>/dev/null || true
-            done
+            done < <(modprobe -d "${CURDIR}/${TEST_BOOT}" -S "$KVER" --show-depends "$mod_name" 2>/dev/null | awk '/^insmod/ {print $2}' || true)
         done
     fi
 
