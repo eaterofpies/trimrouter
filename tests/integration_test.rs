@@ -169,6 +169,7 @@ async fn main() {
     let mut passed = 0;
     let mut failed = 0;
     let mut suite_status = None;
+    let mut host_verification_errors: Vec<String> = Vec::new();
 
     let result = tokio::time::timeout(test_timeout, async {
         loop {
@@ -223,6 +224,8 @@ async fn main() {
                         let _ = env.wan_cmd_tx.send("SIMULATE_DNS_OUTAGE".to_string()).await;
                     } else if sig == "END_DNS_OUTAGE" {
                         let _ = env.wan_cmd_tx.send("END_DNS_OUTAGE".to_string()).await;
+                    } else if sig.ends_with("_FAILED") || sig.ends_with("_WRONG") {
+                        host_verification_errors.push(sig);
                     }
                 }
             }
@@ -244,8 +247,17 @@ async fn main() {
         std::process::exit(102);
     }
 
+    if !host_verification_errors.is_empty() {
+        println!(
+            "\ntest result: FAILED (Host network verification errors: {:?})\n",
+            host_verification_errors
+        );
+        std::process::exit(104);
+    }
+
     // Verify system.log persists in FAT32 Partition 2 on the host disk image
-    let image_path = PathBuf::from("target/x86_64/trimrouter-test.img");
+    let target_arch = std::env::var("ARCH").unwrap_or_else(|_| "x86_64".to_string());
+    let image_path = PathBuf::from(format!("target/{}/trimrouter-test.img", target_arch));
     if let Err(e) = verify_host_image_log_partition(&image_path) {
         println!(
             "\n[test-host] FAILED to verify system.log on Partition 2: {}\n",
@@ -791,6 +803,16 @@ async fn handle_invalid_conntrack_traffic(
     frame[tcp_offset + 12] = 5 << 4; // Data offset
     frame[tcp_offset + 13] = 0x03; // SYN + FIN
 
+    // Compute valid IPv4 header checksum and TCP checksum so the packet reaches netfilter conntrack
+    if let Some(ip_pkt) = pnet::packet::ipv4::Ipv4Packet::new(&frame[eth_header_len..tcp_offset]) {
+        let ip_csum = pnet::packet::ipv4::checksum(&ip_pkt);
+        frame[eth_header_len + 10..eth_header_len + 12].copy_from_slice(&ip_csum.to_be_bytes());
+    }
+    if let Some(tcp_pkt) = pnet::packet::tcp::TcpPacket::new(&frame[tcp_offset..]) {
+        let tcp_csum = pnet::packet::tcp::ipv4_checksum(&tcp_pkt, &MOCK_SERVER_IP, &MOCK_CLIENT_IP);
+        frame[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+    }
+
     let _ = mock.send_frame(&frame).await;
 
     // Start a 1-second monitoring window to check if any response comes back
@@ -814,6 +836,9 @@ async fn handle_invalid_conntrack_traffic(
 
     if packet_received {
         println!("[isp-test] ERROR: Router responded to invalid conntrack packet!");
+        let _ = verification_tx
+            .send("INVALID_CONNTRACK_FAILED".to_string())
+            .await;
     } else {
         println!(
             "[isp-test] Verified: Firewall ct state invalid successfully dropped invalid TCP packet."
