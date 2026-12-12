@@ -2,9 +2,9 @@
 # =========================================================================
 # Generic Kernel Stager (Uses pinned local host/container kernel only)
 # =========================================================================
-set -e
+set -euo pipefail
 
-ARCH=$1
+ARCH=${1:-}
 if [ -z "$ARCH" ]; then
     echo "Usage: $0 <arch>"
     exit 1
@@ -56,13 +56,20 @@ else
     exit 1
 fi
 
-echo "[kernel-extract] Staging pinned container kernel for ${ARCH} from ${INSTALLED_VMLINUZ}..."
+KVER=$(basename "$INSTALLED_VMLINUZ")
+KVER=${KVER#vmlinuz-}
+if [ -z "$KVER" ] || [ ! -d "${MODULES_SRC}/${KVER}" ]; then
+    echo "[kernel-extract] ERROR: Kernel modules directory '${MODULES_SRC}/${KVER}' not found for '${INSTALLED_VMLINUZ}'."
+    exit 1
+fi
+
+echo "[kernel-extract] Staging pinned container kernel ${KVER} for ${ARCH} from ${INSTALLED_VMLINUZ}..."
 rm -rf "$TEST_BOOT"
 mkdir -p "$TEST_BOOT/boot" "$TEST_BOOT/lib/modules"
 
-# Copy kernel image and module hierarchy
+# Copy kernel image and matching module hierarchy only
 cp "$INSTALLED_VMLINUZ" "$TEST_BOOT/vmlinuz"
-cp -a "$MODULES_SRC"/* "$TEST_BOOT/lib/modules/" 2>/dev/null || true
+cp -a "${MODULES_SRC}/${KVER}" "$TEST_BOOT/lib/modules/"
 
 # Support usr-merged layout symlinks
 if [ ! -d "$TEST_BOOT/usr/lib" ]; then
@@ -71,12 +78,6 @@ if [ ! -d "$TEST_BOOT/usr/lib" ]; then
 fi
 
 # Generate depmod database for guest boot
-KVER=$(ls "$TEST_BOOT/lib/modules" 2>/dev/null | head -n 1)
-if [ -z "$KVER" ]; then
-    echo "[kernel-extract] ERROR: No kernel version subdirectory found in $MODULES_SRC."
-    exit 1
-fi
-
 echo "[kernel-extract] Generating kernel module dependency database for $KVER..."
 depmod -b "${CURDIR}/${TEST_BOOT}" "$KVER"
 
