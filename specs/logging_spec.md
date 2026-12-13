@@ -10,7 +10,7 @@ This specification describes how `trimrouter` captures, formats, persists, and r
 flowchart TD
     subgraph Producers ["Log Producers"]
         P1["PID 1 Init Daemon (log::info!, log::warn!, log::error!)"]
-        P2["Unprivileged Worker Processes (dhcp-client, dhcp-server, dns-forwarder, sntp)"]
+        P2["Unprivileged Worker Processes (dhcp-client, dhcp-server, dns-forwarder, sntp, observability)"]
         P3["Linux Kernel Ring Buffer (/dev/kmsg reader)"]
     end
 
@@ -132,7 +132,7 @@ Logging configuration is specified in `trimrouter.toml` under the `[logging]` se
 ```toml
 [logging]
 max_log_size_mb = 100   # (Optional: defaults to 100 MiB)
-level = "info"          # (Optional: "error", "warn", "info", "debug", "trace" — defaults to "info")
+level = "info"          # (Optional: "off", "error", "warn", "info", "debug", "trace" — defaults to "info")
 ```
 
 If the `[logging]` section or any key is absent, defaults are used (`max_log_size_mb = 100`, `level = "info"`). Messages below the configured log level are filtered out before writing to disk.
@@ -141,9 +141,9 @@ If the `[logging]` section or any key is absent, defaults are used (`max_log_siz
 
 ## 6. Early Boot Logging & Console Fallback
 
-PID 1 initializes early logging (`init_early_logging`) at the start of early boot:
+PID 1 initializes early logging (`init_early_logging`) at the start of early boot, while sandboxed worker processes initialize console/pipe-only logging (`init_worker_logging`) so workers never open `/var/log/system.log`:
 1. **Early Boot**: Prior to mounting storage, log messages stream directly to the system console (`/dev/console`) and accumulate in the in-memory ring buffer.
-2. **Log File Attachment**: As soon as the log partition is formatted/mounted to `/var/log`, `open_log_file` opens `/var/log/system.log` in append mode and flushes all buffered early boot log lines into the persistent file. All subsequent init events, configuration parsing warnings, and fatal errors stream concurrently to both `/dev/console` and `/var/log/system.log`.
+2. **Log File Attachment**: As soon as the log partition is formatted/mounted to `/var/log`, `open_log_file` opens `/var/log/system.log` in append mode and flushes buffered early boot log lines into the persistent file once (subsequent size/daily rotations open a fresh file without replaying ring-buffer history). All subsequent init events, configuration parsing warnings, and fatal errors stream concurrently to both `/dev/console` and `/var/log/system.log`.
 3. **Panic Logging**: The custom panic hook formats the critical panic trace, writes it via the logging subsystem, and explicitly calls `flush` to sync the error to `/var/log/system.log` prior to system halt or reboot.
 4. **Console Fallback**: If the log partition fails to mount, logging continues seamlessly in console-only mode without crashing PID 1. Log rotation and reclamation are disabled in console-only mode.
 
@@ -176,7 +176,7 @@ These values ensure dirty log pages are flushed to flash within at most 35 secon
 ## 8. Kernel Log Ingestion (`/dev/kmsg`)
 
 PID 1 continuously streams kernel log ring buffer records from `/dev/kmsg` into the unified router logging pipeline:
-1. **Source & Format**: Reads records from `/dev/kmsg` containing kernel syslog priority prefixes, timestamps, and message payloads.
+1. **Source & Format**: Reads records from `/dev/kmsg` containing kernel syslog priority prefixes, timestamps, and message payloads, recovering automatically from kernel ring-buffer overruns (`EPIPE`) rather than exiting.
 2. **Tagging & Severity**: Messages are mapped to standard severity levels (`ERROR`, `WARN`, `INFO`, `DEBUG`) and prefixed with the `[kernel]` service identifier.
 3. **Unified Sinks**: Ingested kernel messages are dispatched through the logger engine to `/var/log/system.log`, the in-memory ring buffer, and active Server-Sent Events subscribers on the web dashboard.
 

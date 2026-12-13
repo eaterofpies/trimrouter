@@ -19,8 +19,8 @@ This document explicitly tracks architectural features, designs, and capabilitie
 *   **Status**: **Rejected / Non-Goal**
 *   **Rationale**:
     *   `trimrouter` has **no mechanism (and intentionally will not provide any mechanism) to modify configuration at runtime**.
-    *   The boot partition containing `/boot/config/trimrouter.toml` is mounted read-only (`MS_RDONLY`), and the entire root filesystem is immutable EROFS. There are no writable configuration directories, management daemons, administrative shells, or remote configuration APIs.
-    *   Configuration can only be altered offline (e.g. by editing the configuration file directly on the storage media while the device is powered down) or passed via kernel command-line parameters at boot time.
+    *   The boot partition containing `/boot/config/trimrouter.toml` is mounted read-only (`MS_RDONLY`), the root filesystem runs from an immutable in-RAM `initramfs`, and kernel modules are mounted read-only from `/boot/modules.erofs`. There are no writable configuration directories, management daemons, administrative shells, or remote configuration APIs.
+    *   Configuration can only be altered offline by editing `/boot/config/trimrouter.toml` on the boot partition while the device is powered down (or by rebuilding the image with `TRIMROUTER_CONFIG=...`).
     *   Because the running system has no writable access to its configuration, runtime hot-reloading (such as `SIGHUP` handlers) is fundamentally unsupported. All changes take effect exclusively upon the next hardware boot.
 
 ---

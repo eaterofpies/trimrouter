@@ -60,20 +60,16 @@ This design combines instantaneous event-driven response with periodic hardware 
 
 ## 2. Common Data Structure
 
-Both WAN and LAN will be defined as instances of `ManagedInterface`. The specific behaviors and services are injected dynamically.
-
 The network stack represents both WAN and LAN boundaries using a unified `ManagedInterface` model. The unique behaviors and network services of each interface are injected dynamically upon link state activation.
 
 The structure encapsulates:
-- **Interface Classification**: Identifies the interface role (either WAN for external upstream transit, or LAN for internal local distribution).
 - **Target Interface Name**: The target system name mapped in the host kernel (e.g. `"wan"`, `"lan"`).
 - **Hardware MAC Address**: The unique hardware MAC address used to discover, identify, and bind the physical link.
-- **IP Configuration**: An optional static IP address configuration (typically assigned to the LAN gateway interface).
-- **Active Service Suite**: A list of running network service controllers (like DHCP client/server or SNTP time sync) dynamically bound to this interface's lifecycle.
+- **Active Service Suite**: A list of running network service controllers (`RouterService` instances such as `DhcpClient`, `SntpClient`, or `LanManager`) dynamically bound to this interface's lifecycle.
 - **Active Kernel Index**: The dynamic kernel-level interface index (registered once the device is detected on netlink).
 
 > [!NOTE]
-> [`DnsForwarder`](dns_forwarder_spec.md) is **not** part of the `RouterService` enum. The DNS forwarder is a global singleton started once during init before interface monitoring begins. It is not tied to the LAN interface lifecycle.
+> Static IP configuration and WAN/LAN subnet conflict handling are owned by `LanManager` rather than stored on `ManagedInterface`. [`DnsForwarder`](dns_forwarder_spec.md) is **not** part of the `RouterService` enum; it is a global singleton started once during init before interface monitoring begins and is not tied to the LAN interface lifecycle.
 
 ### Dynamic Service Mapping (Dependency Injection)
 
@@ -139,18 +135,16 @@ Each interface task transitions through the following state machine:
 
 ## 4. Implementation Code Layout
 
-A new module [src/interface.rs](../src/interface.rs) will be created to isolate this logic:
+The interface lifecycle logic is isolated in [`src/interface.rs`](../src/interface.rs) and wired into early boot in [`src/init/mod.rs`](../src/init/mod.rs):
 
-The system logic is divided into a dedicated interface monitoring module and a simplified application entrypoint:
+### Interface Controller Module (`src/interface.rs`)
+The interface manager exposes an entry point that accepts the list of managed interfaces and the shared watchdog heartbeat sender. It maintains a unified Netlink link listener, periodically checks carrier state, renames colliding interfaces via the shared `rtnetlink` handle, and manages service lifecycle activation and teardown routines.
 
-### Interface Controller Module (`interface.rs`)
-The interface manager exposes an entry point that accepts a list of managed interfaces and the shared WAN lease state. It maintains a unified Netlink link listener, watching for device status changes, and manages service lifecycle activation and teardown routines.
-
-### System Startup Initialization (`main.rs`)
+### System Startup Initialization (`src/init/mod.rs`)
 At startup, the initialization sequence performs the following high-level tasks:
-1. Instantiates a shared WAN lease record.
-2. Constructs the managed interface configurations for WAN and LAN, populating them with target names, discovery MAC addresses, static IPs (for LAN), and classifications.
-3. Spawns the interface monitoring task with the collection of managed interfaces, kicking off the main event loop.
+1. Instantiates shared watch channels (WAN lease, DHCP leases, DNS stats, SNTP status, watchdog state) and starts the global `DnsForwarder`.
+2. Constructs the `ManagedInterface` configurations for WAN (`DhcpClient`, `SntpClient`) and LAN (`LanManager`, which owns LAN IP assignment, `DhcpServer`, and `ObservabilityService`).
+3. Runs the interface monitoring loop with the collection of managed interfaces.
 
 ---
 

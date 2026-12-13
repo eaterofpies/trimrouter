@@ -25,10 +25,11 @@ Crucially, **no external userspace utilities** (`iptables`, `nft`, `ip`, `dnsmas
                  ▼
        [ Service Controller (PID 1 Parent) ]
         ├── Interface Raw Sockets (AF_PACKET WAN/LAN Routing & Encoding)
-        ├── DHCP WAN Client Worker (Sandboxed IPC)
-        ├── DHCP LAN Server Worker (Sandboxed IPC)
-        ├── DNS Forwarder Worker (Sandboxed UDP/TCP)
-        ├── SNTP Client Worker (Sandboxed UDP)
+        ├── DHCP WAN Client Worker (Sandboxed IPC, UID 10002)
+        ├── DHCP LAN Server Worker (Sandboxed IPC, UID 10003)
+        ├── DNS Forwarder Worker (Sandboxed UDP/TCP + Parent Upstream Relay, UID 10004)
+        ├── SNTP Client Worker (Sandboxed UDP, UID 10001)
+        ├── Observability Worker (Sandboxed HTTP/SSE Dashboard, UID 10005)
         └── NAT/Netlink Controller
 ```
 
@@ -77,7 +78,7 @@ At early startup, PID 1 mounts the required pseudo-filesystems before initializi
 5. **Storage Flush & Poweroff**: Flushes in-memory log buffers to `/var/log/system.log`, executes `sync()` across all mounted filesystems, and invokes `nix::sys::reboot::reboot(RebootMode::RB_POWER_OFF)`.
 
 #### Emergency Panic Teardown & Recovery (Panic in PID 1)
-1. **Diagnostic Persistence**: Captures panic payload (reason), file, line, column, and backtrace, writing the diagnostic report directly to `/var/log/system.log`.
+1. **Diagnostic Persistence**: Captures panic payload (reason) and source location (file, line, column), writing the diagnostic report directly to `/dev/console` and `/var/log/system.log` via non-blocking `try_lock` (preventing logger mutex deadlocks).
 2. **Two-Phase Process Teardown**:
    - Sends `SIGTERM` to all child processes (`kill(-1, SIGTERM)`), giving active workers a 2-second grace period (`PANIC_GRACE_PERIOD = 2s`) to finalize in-flight log records and shut down cleanly.
    - Actively reaps exiting child processes via non-blocking `waitpid(-1, WNOHANG)`.
@@ -168,7 +169,7 @@ prefix_length = 24                   # Optional — shared prefix length (8-30, 
 
 [logging]
 max_log_size_mb = 100                # Optional — maximum active log size before rotation (default: 100)
-level = "info"                       # Optional — log filter level (default: "info")
+level = "info"                       # Optional — log filter level ("off", "error", "warn", "info", "debug", "trace"; default: "info")
 
 [system]
 watchdog = true                      # Optional — enable /dev/watchdog hardware supervisor (default: true)

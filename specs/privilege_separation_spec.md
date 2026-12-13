@@ -1,11 +1,11 @@
 # Specification: Privilege Separation
 
-This document specifies the privilege separation architecture for `trimrouter`. 
+This document specifies the privilege separation architecture for `trimrouter`.
 
-Currently, `trimrouter` runs as the initialization process (PID 1) entirely as the `root` user (UID 0), meaning all network-facing packet parsers (DHCP, DNS, SNTP) operate with full system privileges. To protect against remote code execution vulnerabilities in third-party parsing libraries, `trimrouter` must isolate network-facing services into unprivileged child processes.
+To protect against remote code execution vulnerabilities in third-party packet and HTTP parsing libraries (such as `dhcproto`, `hickory-proto`, `sntpc`, and `hyper`/`axum`), `trimrouter` runs PID 1 as a minimal privileged supervisor while isolating all five network-facing services into unprivileged, chrooted, seccomp-sandboxed child worker processes.
 
 > [!NOTE]
-> **Status: Implemented.** Chroot jail, UID/GID dropping, seccomp-BPF filters, and socket passing are all in place. The IPC protocol (§4) and process supervision (§3.4) are implemented.
+> **Status: Implemented.** Pre-runtime chroot jail, `setgroups(&[])` + `setresgid`/`setresuid`, capability clearing, `PR_SET_NO_NEW_PRIVS`, `KillProcess` seccomp-BPF with argument filters, console-only worker logging, socket passing, strongly typed `postcard` IPC, and process supervision are all in place and verified in live QEMU tests.
 
 ---
 
@@ -25,39 +25,40 @@ Currently, `trimrouter` runs as the initialization process (PID 1) entirely as t
 
 ## 2. Process Architecture
 
-`trimrouter` transitions from a monolithic process to a multi-process architecture:
+`trimrouter` separates privileged kernel orchestration from unprivileged network protocol parsing across a PID 1 supervisor and five isolated worker processes:
 
-```
-                      [ trimrouter PID 1 (root) ]
-                   (VFS, Kmod, Netlink Router, IPC)
-                   /        /           \        \
-                 /        /               \        \
-               /        /                   \        \
-  [ dhcp-client ]  [ dhcp-server ]  [ dns-forwarder ]  [ sntp-client ]
-   (UID 10002)      (UID 10003)       (UID 10004)      (UID 10001)
+```text
+                             [ trimrouter PID 1 (root) ]
+                     (VFS, Kmod, Netlink Router, Firewall, IPC)
+                   /        /            |            \         \
+                  v        v             v             v         v
+        [ sntp-client ] [ dhcp-client ] [ dhcp-server ] [ dns-forwarder ] [ observability ]
+          (UID 10001)    (UID 10002)     (UID 10003)      (UID 10004)       (UID 10005)
 ```
 
 ### 2.1 The Privileged Parent (PID 1 Manager)
-*   **Permissions**: Runs as `root` (UID 0, GID 0) in the host user namespace.
+*   **Permissions**: Runs as `root` (UID 0, GID 0).
 *   **Duties**:
-    *   Mounts virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`).
-    *   Loads required kernel modules.
-    *   Configures firewall tables/chains (`rustables`) and default routing.
-    *   Manages interface-bound raw packet sockets (`AF_PACKET`) on WAN and LAN, routing incoming frames to worker processes over IPC and encoding/transmitting outgoing frames requested by workers.
-    *   Binds non-raw sockets for unprivileged workers (DNS, SNTP) and passes them during launch.
-    *   Reaps zombie child processes.
-    *   Listens to IPC requests from child workers to mutate network configuration (IP addresses, routes, netfilter rules).
-    *   **Netlink Neighbor Listener**: Subscribes to kernel neighbor updates via `MulticastGroup::Neigh` (which requires `CAP_NET_ADMIN` privileges) and forwards discovered IP/MAC associations to the unprivileged DHCP Server worker via IPC.
+    *   Mounts virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`, `/tmp`) and storage partitions (`/boot`, `/var/log`).
+    *   Loads required kernel modules and ingests `/dev/kmsg`.
+    *   Configures firewall tables/chains (`rustables`) and routing/addresses via a shared serialized `rtnetlink` handle.
+    *   Manages interface-bound raw packet sockets (`AF_PACKET`) on WAN and LAN, routing incoming frames to DHCP workers over IPC and encoding/transmitting outgoing frames requested by workers.
+    *   Relays upstream DNS UDP (ephemeral per-query sockets for RFC 5452 port randomization) and TCP fallback queries on behalf of the DNS worker.
+    *   Binds privileged sockets (`UDP/TCP :53`, LAN `TCP :80`, SNTP UDP client socket) and passes only the required descriptors to workers at launch (`stdin` redirected to `/dev/null`, `stdout`/`stderr` piped to PID 1's logger).
+    *   Reaps zombie child processes and supervises worker restarts with exponential backoff.
+    *   **Netlink Neighbor Listener**: Subscribes to kernel neighbor updates via `MulticastGroup::Neigh` (`CAP_NET_ADMIN`) and forwards discovered IP/MAC associations to the unprivileged DHCP Server worker via IPC.
+    *   **Observability Snapshot Collector**: Samples `/proc`, `/sys`, `/var/log`, and subsystem watch channels every 1 second and pushes typed snapshots and log entries unidirectionally to the observability worker.
 
 ### 2.2 Unprivileged Child Workers
-Every service is spawned as a child process of the parent. The child drops privileges immediately after startup:
+Every network-facing service runs as an isolated child process that completes privilege dropping synchronously in `fn main()` **before** creating its single-threaded Tokio runtime:
 
-| Worker Service | Target User/Group | Required Socket FDs | Required Capabilities | Sandboxing Mechanics |
+| Worker Service | Target UID/GID | Inherited Non-Stdio FDs | Required Capabilities | Sandboxing Mechanics |
 | :--- | :--- | :--- | :--- | :--- |
-| **DHCP Client** | `dhcp-client` (10002) | None (IPC-only, raw socket I/O handled by parent) | None | User Namespace, chroot, Seccomp (Pure IPC) |
-| **DHCP Server** | `dhcp-server` (10003) | None (IPC-only, raw socket I/O handled by parent) | None | User Namespace, chroot, Seccomp (Pure IPC) |
-| **DNS Forwarder** | `dns-forwarder` (10004) | Passed `AF_INET` UDP port 53 socket, TCP listener | None | User Namespace, chroot, Seccomp |
-| **SNTP Client** | `sntp` (10001) | Passed `AF_INET` UDP socket | None | User Namespace, chroot, Seccomp |
+| **SNTP Client** | `sntp` (`10001`) | IPC socket, pre-bound UDP socket | None | Chroot (`/run/empty`), UID/GID drop, cap clear, `KillProcess` seccomp-BPF |
+| **DHCP Client** | `dhcp-client` (`10002`) | IPC socket only (raw socket stays in parent) | None | Chroot (`/run/empty`), UID/GID drop, cap clear, `KillProcess` seccomp-BPF |
+| **DHCP Server** | `dhcp-server` (`10003`) | IPC socket only (raw socket stays in parent) | None | Chroot (`/run/empty`), UID/GID drop, cap clear, `KillProcess` seccomp-BPF |
+| **DNS Forwarder** | `dns-forwarder` (`10004`) | IPC socket, LAN/lo UDP `:53`, LAN/lo TCP `:53` (upstream UDP/TCP relayed via parent) | None | Chroot (`/run/empty`), UID/GID drop, cap clear, `KillProcess` seccomp-BPF |
+| **Observability** | `observability` (`10005`) | IPC socket, LAN-bound TCP `:80` listener | None | Chroot (`/run/empty`), UID/GID drop, cap clear, `KillProcess` seccomp-BPF |
 
 ---
 
@@ -66,32 +67,32 @@ Every service is spawned as a child process of the parent. The child drops privi
 Because `trimrouter` runs on a read-only filesystem with no external binaries or user directories, sandboxing is initialized programmatically using system calls.
 
 ### 3.1 Socket Passing and Raw Socket Isolation
-Unprivileged services cannot bind to privileged ports (like port 53) or open raw sockets (`AF_PACKET`):
-1.  **Non-Raw Sockets (DNS, SNTP)**: The Privileged Parent opens and binds UDP port 53 (and the TCP listener) for the DNS forwarder and the UDP client socket for SNTP before dropping privileges. These descriptors are passed to the child process during launch.
+Unprivileged services cannot bind to privileged ports (like port 53 or 80) or open raw sockets (`AF_PACKET`):
+1.  **Pre-Bound Sockets (DNS, SNTP, Observability)**: The Privileged Parent opens and binds UDP/TCP port 53 for the DNS forwarder (upstream UDP/TCP queries are relayed over IPC by the parent for RFC 5452 ephemeral source-port randomization), the UDP client socket for SNTP, and the LAN-scoped TCP port 80 listener for Observability before spawning each worker. Inherited FD numbers are strictly validated (`>= 3`, live via `F_DUPFD_CLOEXEC`, deduplicated) before use.
 2.  **Raw Packet Sockets (DHCP Client, DHCP Server)**: Raw packet sockets (`AF_PACKET`) are **retained entirely in the Privileged Parent** and are never passed to child workers. The parent opens interface-bound raw sockets on WAN and LAN bound to `ETH_P_IP` and installs an in-kernel Classic BPF filter (`SO_ATTACH_FILTER`) restricting incoming traffic strictly to the service's target UDP port (68 for client, 67 for server), dropping all non-DHCP transit traffic directly in the kernel. Inbound frames are routed to workers over IPC, and the parent encodes and transmits outbound frames on behalf of workers.
 
 #### 3.1.1 Security Justification of Raw Socket Isolation
 Retaining raw packet sockets in the privileged parent and restricting workers to IPC yields critical security benefits:
-*   **Total Capability and Descriptor Stripping**: Child workers never hold an `AF_PACKET` file descriptor in their address space. Without a raw socket descriptor, a compromised worker cannot sniff arbitrary transit traffic on the gateway interfaces, configure promiscuous mode, or inject raw Ethernet frames onto the physical network wire.
+*   **Total Capability and Descriptor Stripping**: Child workers never hold an `AF_PACKET` file descriptor or any open `/var/log/system.log` file descriptor (`init_worker_logging` keeps worker logging console/pipe-only, and `stdin` is bound to `/dev/null`). Without a raw socket descriptor, a compromised worker cannot sniff arbitrary transit traffic, configure promiscuous mode, or inject raw Ethernet frames onto the physical wire.
 *   **Asymmetric Processing Model (Decode in Child, Constrained Encode in Parent)**:
     *   *Inbound Decode*: The parent routes raw Layer-2 Ethernet frames to the child via IPC (`RawPacket`). The unprivileged child worker performs full packet decoding in userspace (Ethernet, IPv4, UDP, and DHCP options), applies anti-spoofing checks, and advances its protocol state machine.
     *   *Outbound Constrained Encode*: The worker cannot emit arbitrary raw bytes or forged packet headers. Instead, it sends specific, strongly typed semantic domain messages over IPC (such as `SendOffer`, `SendAck`, `SendNak`, `ProbeArpConflict`, `SendDiscover`, `SendRequest`).
-    *   *Parent Gatekeeping*: The privileged parent validates the request (e.g., verifying that offered IPs reside within the configured LAN subnet), encodes the DHCP message and authoritative options (Subnet Mask, Router, DNS, Lease Time), encapsulates the UDP, IPv4, and Ethernet headers, and transmits the frame.
-*   **Pure IPC Seccomp Profile**: Because DHCP workers possess no network descriptors, their Seccomp-BPF filters can be strictly hardened to a pure-IPC profile, dropping network syscalls like `SYS_accept`, `SYS_accept4`, `SYS_ioctl` (`SIOCGIFINDEX`), `SYS_getsockopt`, and `SYS_setsockopt`.
+    *   *Parent Gatekeeping*: The privileged parent validates every request (verifying offered IPs are valid non-network/non-broadcast hosts within the configured LAN subnet, rejecting zero/broadcast MACs, sanitizing DNS hostnames and blocking `router`/static reservations, and filtering WAN DNS resolvers with `is_valid_upstream_resolver`), encodes the DHCP message and authoritative options, encapsulates UDP/IPv4/Ethernet headers, and transmits the frame.
+*   **Shared `KillProcess` Seccomp-BPF Filter**: As documented in [`non_goals.md`](non_goals.md), all five workers share a single strict Seccomp-BPF allowlist enforced with `SeccompAction::KillProcess` (`SIGSYS`) that blocks socket creation (`socket`, `connect`, `bind`), filesystem opening (`open`, `openat`), process execution (`execve`, `fork`, `clone`), executable memory mappings (`mmap`/`mprotect` with `PROT_EXEC`), and unsafe `prctl` operations.
 
 ### 3.2 Programmatic Privilege Reduction
-Each worker drops privileges using the following sequence:
+Each worker initializes console-only logging (`init_worker_logging`), then completes the following irreversible privilege drop synchronously in `fn main()` **prior to constructing its single-threaded Tokio runtime** (`Builder::new_current_thread`):
 1.  **Chroot**: Calls `chroot("/run/empty")` (a directory created by PID 1 on a `tmpfs` mount, owned by `root:root` with strict read-only `0555` permissions) and `chdir("/")` to lock the worker in an empty, non-writable root directory.
-2.  **User Namespace & ID Shift**: Shifts the process's effective UID and GID to its designated unique system user/group (e.g., `10001` for `sntp`).
-3.  **Capability Dropping**: Drops all capabilities from the bounding, effective, and permitted sets completely.
-4.  **Seccomp Syscall Whitelisting**: Installs a strict Seccomp-BPF filter allowing only required system calls (e.g., `read`, `write`, `recvmsg`, `sendmsg`, `epoll_wait`, `nanosleep`, `exit`).
+2.  **Supplementary Groups & UID/GID Drop**: Clears supplementary groups (`setgroups(&[])`) and drops real, effective, and saved IDs via `setresgid` and `setresuid` to the worker's unique unprivileged UID/GID (`10001`–`10005`).
+3.  **Capability Clearing**: Clears all Linux capability sets (`Bounding`, `Inheritable`, `Effective`, `Permitted`, and `Ambient`).
+4.  **No-New-Privs & Seccomp-BPF**: Sets `PR_SET_NO_NEW_PRIVS` and installs the shared Seccomp-BPF allowlist via `seccompiler::apply_filter_all_threads` with `SeccompAction::KillProcess` (including argument filters rejecting `PROT_EXEC` on `mmap`/`mprotect` and allowing only safe read-only/thread-name `prctl` options).
 
 ### 3.3 Helper Libraries (Rust Ecosystem)
 The privilege dropping sequence uses:
-*   **[`nix`](https://docs.rs/nix)**: Performs low-level POSIX and Linux system operations (e.g. `setuid`, `setgid`, `chroot`, signal handling, and process termination) safely in Rust.
-*   **[`caps`](https://docs.rs/caps)**: Provides support for querying, clearing, and dropping specific Linux process/thread capability sets (Bounding, Inheritable, Effective, Permitted).
-*   **[`seccompiler`](https://docs.rs/seccompiler)**: A pure-Rust Seccomp-BPF filter compiler from the `rust-vmm` project. It generates and applies BPF filters directly in Rust without calling out to `libseccomp` C libraries, ensuring completely static binaries.
-*   **[`pktbaffle`](https://docs.rs/pktbaffle)**: A pure-Rust libpcap-compatible packet filter compiler. It compiles human-readable filter expressions (e.g. `ip and udp dst port 67`) directly into Classic BPF (`cBPF`) bytecode loaded via `SO_ATTACH_FILTER`, eliminating manual BPF bytecode construction without C dependencies.
+*   **[`nix`](https://docs.rs/nix)**: Performs low-level POSIX and Linux system operations (`chroot`, `chdir`, `setgroups`, `setresgid`, `setresuid`, signal handling, and process termination) safely in Rust.
+*   **[`caps`](https://docs.rs/caps)**: Clears Linux process capability sets (`Bounding`, `Inheritable`, `Effective`, `Permitted`, `Ambient`).
+*   **[`seccompiler`](https://docs.rs/seccompiler)**: A pure-Rust Seccomp-BPF filter compiler from the `rust-vmm` project. Generates and applies BPF filters with argument-level rules directly in Rust without C `libseccomp` dependencies (`x86_64` and `aarch64`).
+*   **[`pktbaffle`](https://docs.rs/pktbaffle)**: A pure-Rust libpcap-compatible packet filter compiler. Compiles filter expressions (e.g. `ip and udp dst port 67`) directly into Classic BPF (`cBPF`) bytecode loaded via `SO_ATTACH_FILTER`.
 
 ### 3.4 Service Lifecycle & Process Supervision
 Starting, stopping, and reconfiguring services corresponds directly to executing and terminating their respective child processes:
@@ -110,147 +111,32 @@ Workers communicate with the Privileged Parent over standard bidirectional **Uni
 
 ### 4.1 Serialization & Message Boundaries
 Rather than parsing complex and potentially vulnerable JSON strings, IPC relies on a **strongly-typed binary serialization** format:
-1.  **Format**: Messages are serialized using **`postcard`**, a safe, zero-copy, `no_std` compatible binary format.
-2.  **Kernel Datagram Framing**: Sockets use Linux `SOCK_SEQPACKET`, which preserves discrete message boundaries in the kernel. Each atomic `recv` returns an exact complete datagram, eliminating manual length-prefix framing while retaining connection-oriented EOF lifecycle detection when a peer closes or crashes.
-3.  **Payload Length Cap**: IPC messages are strictly limited to a maximum length of 64 KB (`MAX_IPC_MSG_LEN = 65536`). Outgoing or incoming payloads exceeding this bound are rejected immediately with `io::ErrorKind::InvalidData`, preventing memory exhaustion (OOM) attacks against the privileged supervisor.
-4.  **Security Benefit**: Since the parent and child are instances of the same compiled Rust binary, they share the exact same enum memory schemas. Postcard deserialization is linear and does not allocate arbitrary memory or parse nested string structures, eliminating parser-level vulnerability surfaces in PID 1.
+1.  **Format**: Messages are serialized using **`postcard`**, a compact, non-self-describing binary format. Deserialization uses `postcard::take_from_bytes` and rejects frames containing unexpected trailing bytes (`ErrorKind::InvalidData`).
+2.  **Kernel Datagram Framing**: Sockets use Linux `SOCK_SEQPACKET`, which preserves discrete message boundaries in the kernel. Each atomic `recv` reuses a pre-allocated buffer inside `IpcEndpoint` (avoiding per-poll 64 KiB allocations) and returns an exact complete datagram, eliminating manual length-prefix framing while retaining connection-oriented EOF lifecycle detection when a peer closes or crashes.
+3.  **Payload Length Cap**: IPC messages are strictly limited to a maximum length of 64 KiB (`MAX_IPC_MSG_LEN = 65536`). Outgoing or incoming payloads exceeding this bound are rejected immediately with `io::ErrorKind::InvalidData`, preventing memory exhaustion (OOM) attacks against the privileged supervisor.
+4.  **Security Benefit**: Since the parent and child are instances of the same compiled Rust binary, they share identical enum schemas in [`src/services/ipc.rs`](../src/services/ipc.rs), eliminating text-parser vulnerability surfaces in PID 1.
 
-### 4.2 Parent-to-Worker Protocol
-The parent routes raw frames and configuration events to children using strongly typed enums isolated per channel:
+### 4.2 Parent-to-Worker Protocol Summary
+Each worker receives only the strongly typed parent-to-worker enum defined for its channel in [`src/services/ipc.rs`](../src/services/ipc.rs):
 
-```rust
-/// Messages sent from the parent supervisor to the DHCP Client worker
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum DhcpClientParentToWorkerMsg {
-    /// Inbound raw Ethernet frame received on WAN for full userspace decode in the worker
-    RawPacket { frame: Vec<u8> },
-}
+| Worker Channel | Parent-to-Worker Messages | Purpose |
+| :--- | :--- | :--- |
+| **DHCP Client** | `RawPacket` | Delivers inbound WAN Ethernet frames matching the kernel BPF filter for userspace decode |
+| **DHCP Server** | `RawPacket`, `AddNeighbor`, `SetStaticLeases` | Delivers LAN DHCP frames, kernel neighbor IP/MAC updates, and static lease reservations |
+| **DNS Forwarder** | `SetUpstreamResolvers`, `RegisterLocalHost`, `DeregisterLocalHost`, `InitComplete`, `UpstreamUdpReply`, `UpstreamTcpReply` | Pushes upstream resolvers and `.lan` hosts, signals startup config readiness, and returns parent-relayed upstream DNS responses |
+| **SNTP Client** | `TimeServerResolved` | Returns the parent-resolved IPv4 address (or error) for the configured NTP server |
+| **Observability** | `StatusSnapshot`, `LogBatch`, `LogLine` | Unidirectionally pushes periodic `StatusResponse` snapshots and log ring-buffer updates |
 
-/// Messages sent from the parent supervisor to the DHCP Server worker
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum DhcpServerParentToWorkerMsg {
-    /// Inbound raw Ethernet frame received on LAN for full userspace decode in the worker
-    RawPacket { frame: Vec<u8> },
-    /// Active IP/MAC mappings discovered via the parent's Netlink listener
-    AddNeighbor {
-        ip_address: Ipv4Addr,
-        mac_address: MacAddr,
-    },
-    /// Static DHCP lease reservations passed at startup or upon LAN reconfiguration
-    SetStaticLeases {
-        leases: Vec<StaticLease>,
-    },
-}
+### 4.3 Worker-to-Parent Protocol Summary
+Workers can emit only semantic domain requests scoped to their own channel in [`src/services/ipc.rs`](../src/services/ipc.rs); the privileged parent validates every field before touching kernel state or transmitting packets:
 
-/// Messages sent from the parent supervisor to the DNS Forwarder worker
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum DnsParentToWorkerMsg {
-    /// Configures the DNS forwarder with the active upstream DNS servers
-    SetUpstreamResolvers {
-        servers: Vec<Ipv4Addr>,
-    },
-    /// Registers a local hostname mapping into the DNS table
-    RegisterLocalHost { name: String, ip: Ipv4Addr },
-    /// Deregisters a local hostname mapping
-    DeregisterLocalHost { name: String },
-}
-
-/// Messages sent from the parent supervisor to the SNTP Client worker
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum SntpParentToClientMsg {
-    /// Response with the resolved time server IP
-    TimeServerResolved {
-        result: Result<Ipv4Addr, String>,
-    },
-}
-```
-
-### 4.3 Worker-to-Parent Protocol
-To prevent a compromised worker from executing commands outside its scope or forging raw packets, worker messages are strictly constrained to semantic domain actions per channel. The parent performs packet encoding and transmission:
-
-```rust
-/// Messages that only the DHCP Client worker is permitted to send
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum DhcpClientToParentMsg {
-    /// Requests the parent to encode and broadcast a DHCPDISCOVER frame on WAN
-    SendDiscover {
-        xid: u32,
-    },
-    /// Requests the parent to encode and transmit a DHCPREQUEST frame on WAN
-    SendRequest {
-        xid: u32,
-        requested_ip: Ipv4Addr,
-        server_ip: Option<Ipv4Addr>,
-        ciaddr: Ipv4Addr,
-    },
-    /// Sent when a WAN lease is acquired
-    ApplyWanLease {
-        ip_address: Ipv4Addr,
-        prefix_len: u8,
-        gateway: Ipv4Addr,
-        dns_servers: Vec<Ipv4Addr>,
-    },
-    /// Sent when the WAN lease is lost or expired
-    ClearWanLease,
-    /// Keepalive tick for the watchdog supervisor
-    Heartbeat,
-}
-
-/// Messages that only the DHCP Server worker is permitted to send
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum DhcpServerWorkerToParentMsg {
-    /// Requests the parent to validate, encode, and transmit a DHCPOFFER frame on LAN
-    SendOffer {
-        client_mac: MacAddr,
-        xid: u32,
-        offered_ip: Ipv4Addr,
-        broadcast: bool,
-    },
-    /// Requests the parent to validate, encode, and transmit a DHCPACK frame on LAN
-    SendAck {
-        client_mac: MacAddr,
-        xid: u32,
-        leased_ip: Ipv4Addr,
-        broadcast: bool,
-    },
-    /// Requests the parent to encode and broadcast a DHCPNAK frame on LAN
-    SendNak {
-        client_mac: MacAddr,
-        xid: u32,
-    },
-    /// Requests the parent to emit an ARP resolution probe for conflict detection
-    ProbeArpConflict {
-        target_ip: Ipv4Addr,
-    },
-    /// Emitted periodically to synchronize active leases with the parent & observability
-    Heartbeat {
-        leases: Vec<DhcpLeaseInfo>,
-    },
-    /// Dynamic hostname registration discovered from client Option 12
-    RegisterLocalHost { name: String, ip: Ipv4Addr },
-    /// Dynamic hostname deregistration upon lease expiry or release
-    DeregisterLocalHost { name: String },
-}
-
-/// Messages that only the SNTP Client worker is permitted to send
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum SntpClientToParentMsg {
-    /// Sent to update the system time
-    SetSystemTime {
-        seconds: i64,
-        nanoseconds: i64,
-    },
-    /// Request resolution of the configured time server IP from the supervisor
-    ResolveTimeServer,
-}
-
-/// Messages that only the DNS Forwarder worker is permitted to send
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum DnsWorkerToParentMsg {
-    /// Telemetry and watchdog heartbeat
-    Heartbeat { stats: DnsStatsInfo },
-}
-```
+| Worker Channel | Worker-to-Parent Messages | Parent Validation & Action |
+| :--- | :--- | :--- |
+| **DHCP Client** | `SendDiscover`, `SendRequest`, `ApplyWanLease`, `ClearWanLease`, `Heartbeat` | Encodes/transmits DHCP frames (raw broadcast or unicast UDP for RENEWING), validates lease IP/prefix/gateway/DNS resolvers before Netlink config, and relays watchdog heartbeats |
+| **DHCP Server** | `SendOffer`, `SendAck`, `SendNak`, `ProbeArpConflict`, `Heartbeat`, `RegisterLocalHost`, `DeregisterLocalHost` | Validates LAN host IP/MAC bounds before encoding DHCP/ARP frames, sanitizes `.lan` hostnames (blocking `router` and static conflicts), publishes active leases, and relays watchdog heartbeats |
+| **DNS Forwarder** | `Heartbeat`, `UpstreamUdpQuery`, `UpstreamTcpQuery` | Publishes aggregate DNS counters, relays watchdog heartbeats, and executes ephemeral-port upstream UDP/TCP queries to validated resolvers |
+| **SNTP Client** | `SetSystemTime`, `ResolveTimeServer` | Enforces epoch bounds and post-sync step limits before `clock_settime`, updates SNTP observability status (including stratum), and resolves `time.google.com` |
+| **Observability** | `Heartbeat` | Keepalive only (data flow is unidirectional parent -> worker; HTTP requests never trigger privileged work in PID 1) |
 
 ### 4.4 Channel Isolation & Endpoint Verification
 To enforce this security boundary:
@@ -260,13 +146,11 @@ To enforce this security boundary:
 
 ---
 
-## 5. Implementation Roadmap
+## 5. Verification & FD Hygiene
 
-1.  **Phase 1: Custom User Creation**: Implement user/group shifting in Rust.
-2.  **Phase 2: IPC Framework**: Build the Unix socket message dispatcher loop in PID 1.
-3.  **Phase 3: Worker Extraction**: Refactor the DNS Forwarder to run as a separate process utilizing an inherited socket descriptor.
-4.  **Phase 4: DHCP Service Separation**: Extract the DHCP client/server into unprivileged child processes.
-5.  **Phase 5: Seccomp lockdown**: Enable strict BPF syscall filters on all workers.
+Live QEMU integration tests verify:
+*   **Seccomp Enforcement**: Disallowed syscalls (`ptrace`, `socket`), executable memory mappings (`mmap` with `PROT_EXEC`), and disallowed `prctl` options terminate sandboxed children with `SIGSYS` (`KillProcess`).
+*   **Descriptor Hygiene**: Inspecting `/proc/<pid>/fd` on live `dns-forwarder` and `observability` workers verifies strict FD bounds with zero leaked `/var/log/system.log`, `/dev/console`, or extra socket descriptors.
 
 ---
 
