@@ -115,6 +115,7 @@ pub enum DnsParentToWorkerMsg {
     DeregisterLocalHost {
         name: String,
     },
+    InitComplete,
     UpstreamUdpReply {
         request_id: u64,
         from_server: Ipv4Addr,

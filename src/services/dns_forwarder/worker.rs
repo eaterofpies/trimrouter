@@ -14,7 +14,8 @@ use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A, rdata::PTR};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 
 use log::{debug, info, warn};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::io::Error as IoError;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::io::OwnedFd;
@@ -56,6 +57,220 @@ struct CacheEntry {
     response: Vec<u8>,
     inserted_at: Instant,
     expiry: Instant,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct DnsCache {
+    entries: HashMap<Vec<u8>, CacheEntry>,
+    expiry_heap: BinaryHeap<Reverse<(Instant, u64, Vec<u8>)>>,
+    next_generation: u64,
+}
+
+impl DnsCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &[u8]) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn get(&self, key: &[u8]) -> Option<&CacheEntry> {
+        self.entries.get(key)
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: Vec<u8>,
+        response: Vec<u8>,
+        inserted_at: Instant,
+        expiry: Instant,
+    ) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.entries.insert(
+            key.clone(),
+            CacheEntry {
+                response,
+                inserted_at,
+                expiry,
+                generation,
+            },
+        );
+        self.expiry_heap.push(Reverse((expiry, generation, key)));
+        self.compact_heap_if_needed();
+    }
+
+    fn compact_heap_if_needed(&mut self) {
+        if self.expiry_heap.len() <= MAX_CACHE_ENTRIES * 2 {
+            return;
+        }
+        self.expiry_heap = self
+            .entries
+            .iter()
+            .map(|(k, v)| Reverse((v.expiry, v.generation, k.clone())))
+            .collect();
+    }
+
+    fn pop_live_earliest(&mut self) -> Option<Vec<u8>> {
+        while let Some(Reverse((_, generation, key))) = self.expiry_heap.pop() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                self.entries.remove(&key);
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn evict_expired(&mut self) {
+        let now = Instant::now();
+        while let Some(Reverse((expiry, generation, _))) = self.expiry_heap.peek() {
+            if *expiry > now {
+                break;
+            }
+            let expected_gen = *generation;
+            if let Some(Reverse((_, _, key))) = self.expiry_heap.pop()
+                && self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| entry.generation == expected_gen)
+            {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn evict_for_capacity(&mut self, incoming_key: &[u8]) {
+        if self.entries.len() < MAX_CACHE_ENTRIES || self.entries.contains_key(incoming_key) {
+            return;
+        }
+        self.evict_expired();
+        if self.entries.len() >= MAX_CACHE_ENTRIES {
+            let _ = self.pop_live_earliest();
+        }
+    }
+
+    fn lookup(&mut self, cache_key: &[u8]) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        match self.entries.get(cache_key) {
+            Some(entry) if entry.expiry > now => {
+                let elapsed = now
+                    .saturating_duration_since(entry.inserted_at)
+                    .as_secs()
+                    .min(u32::MAX as u64) as u32;
+                Some(decrement_cached_ttls(&entry.response, elapsed))
+            }
+            Some(_) => {
+                self.entries.remove(cache_key);
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingTable {
+    by_xid: HashMap<u16, PendingQuery>,
+    by_key: HashMap<Vec<u8>, u16>,
+}
+
+impl PendingTable {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.by_xid.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.by_xid.is_empty()
+    }
+
+    fn contains_xid(&self, xid: u16) -> bool {
+        self.by_xid.contains_key(&xid)
+    }
+
+    fn get(&self, xid: &u16) -> Option<&PendingQuery> {
+        self.by_xid.get(xid)
+    }
+
+    fn get_mut(&mut self, xid: &u16) -> Option<&mut PendingQuery> {
+        self.by_xid.get_mut(xid)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, u16, PendingQuery> {
+        self.by_xid.iter()
+    }
+
+    fn insert(&mut self, xid: u16, query: PendingQuery) {
+        if !query.cache_key.is_empty() {
+            self.by_key.entry(query.cache_key.clone()).or_insert(xid);
+        }
+        self.by_xid.insert(xid, query);
+    }
+
+    fn remove(&mut self, xid: &u16) -> Option<PendingQuery> {
+        let removed = self.by_xid.remove(xid)?;
+        if !removed.cache_key.is_empty() && self.by_key.get(&removed.cache_key) == Some(xid) {
+            self.by_key.remove(&removed.cache_key);
+        }
+        Some(removed)
+    }
+
+    fn find_by_key_mut(&mut self, cache_key: &[u8]) -> Option<&mut PendingQuery> {
+        if cache_key.is_empty() {
+            return None;
+        }
+        let &xid = self.by_key.get(cache_key)?;
+        if self.by_xid.contains_key(&xid) {
+            self.by_xid.get_mut(&xid)
+        } else {
+            self.by_key.remove(cache_key);
+            None
+        }
+    }
+
+    fn collect_and_prune_expired(&mut self, now: Instant) -> Vec<u16> {
+        let mut retry_list = Vec::new();
+        let mut removed_keys = Vec::new();
+        self.by_xid.retain(|&xid, query| {
+            if query.deadline > now {
+                return true;
+            }
+            if query.current_server_idx + 1 < query.upstream_servers.len() {
+                retry_list.push(xid);
+                return true;
+            }
+            removed_keys.push((xid, query.cache_key.clone()));
+            false
+        });
+        for (xid, key) in removed_keys {
+            if self.by_key.get(&key) == Some(&xid) {
+                self.by_key.remove(&key);
+            }
+        }
+        retry_list
+    }
 }
 
 struct PendingTcpFallback {
@@ -178,16 +393,55 @@ pub fn run_dns_forwarder_worker(
     )
 }
 
+async fn wait_for_initial_dns_config(
+    ipc: &IpcEndpoint<DnsParentToWorkerMsg>,
+    upstream_servers: &mut Vec<Ipv4Addr>,
+    local_hosts: &mut HashMap<String, Ipv4Addr>,
+    local_ips: &mut HashMap<Ipv4Addr, String>,
+) -> bool {
+    loop {
+        match ipc.recv().await {
+            Ok(Some(DnsParentToWorkerMsg::SetUpstreamResolvers { servers })) => {
+                *upstream_servers = servers;
+            }
+            Ok(Some(DnsParentToWorkerMsg::RegisterLocalHost { name, ip })) => {
+                register_local_host(local_hosts, local_ips, name, ip);
+            }
+            Ok(Some(DnsParentToWorkerMsg::DeregisterLocalHost { name })) => {
+                deregister_local_host(local_hosts, local_ips, &name);
+            }
+            Ok(Some(DnsParentToWorkerMsg::InitComplete)) => return true,
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                info!("[dns-forwarder-worker] Parent IPC closed during initial sync.");
+                return false;
+            }
+        }
+    }
+}
+
 async fn run_forwarder_loop(
     dns_socket: UdpSocket,
     dns_tcp_listener: TcpListener,
     ipc: IpcEndpoint<DnsParentToWorkerMsg>,
 ) {
-    let mut cache = HashMap::<Vec<u8>, CacheEntry>::new();
-    let mut pending_queries = HashMap::<u16, PendingQuery>::new();
+    let mut cache = DnsCache::new();
+    let mut pending_queries = PendingTable::new();
     let mut upstream_servers = Vec::<Ipv4Addr>::new();
     let mut local_hosts = HashMap::<String, Ipv4Addr>::new();
     let mut local_ips = HashMap::<Ipv4Addr, String>::new();
+
+    if !wait_for_initial_dns_config(
+        &ipc,
+        &mut upstream_servers,
+        &mut local_hosts,
+        &mut local_ips,
+    )
+    .await
+    {
+        return;
+    }
+
     let mut client_buf = [0u8; RECV_BUF_SIZE];
     let mut cleanup_timer = tokio::time::interval(CLEANUP_INTERVAL);
     let mut rate_limiter = DnsRateLimiter::default();
@@ -230,7 +484,7 @@ async fn run_forwarder_loop(
                 {
                     debug!("[dns-forwarder-worker] Failed to send heartbeat to parent: {}", e);
                 }
-                evict_expired_cache(&mut cache);
+                cache.evict_expired();
                 rate_limiter.retain_recent();
                 check_pending_timeouts(&mut pending_queries, &mut upstream_relay);
                 expire_pending_tcp_fallbacks(&mut upstream_relay.pending_tcp, &dns_socket).await;
@@ -246,6 +500,7 @@ async fn run_forwarder_loop(
                     Ok(Some(DnsParentToWorkerMsg::DeregisterLocalHost { name })) => {
                         deregister_local_host(&mut local_hosts, &mut local_ips, &name);
                     }
+                    Ok(Some(DnsParentToWorkerMsg::InitComplete)) => {}
                     Ok(Some(DnsParentToWorkerMsg::UpstreamUdpReply {
                         request_id,
                         from_server,
@@ -415,8 +670,8 @@ async fn handle_incoming_query(
     query: &[u8],
     origin: ClientOrigin,
     ctx: &ForwarderContext<'_>,
-    cache: &mut HashMap<Vec<u8>, CacheEntry>,
-    pending: &mut HashMap<u16, PendingQuery>,
+    cache: &mut DnsCache,
+    pending: &mut PendingTable,
     upstream_relay: &mut UpstreamRelayState,
     rate_limiter: &mut DnsRateLimiter,
     stats: &mut DnsStatsInfo,
@@ -440,30 +695,44 @@ async fn handle_incoming_query(
         return;
     }
 
+    // Parse incoming DNS wire packet once and reuse across local, cache, and upstream paths.
+    let Ok(query_msg) = Message::from_bytes(query) else {
+        return;
+    };
+
     if let Some(local_resp) =
-        try_resolve_local_query(query, ctx.local_table.hosts, ctx.local_table.ips)
+        try_resolve_local_query_msg(&query_msg, ctx.local_table.hosts, ctx.local_table.ips)
     {
         origin.send_reply(local_resp, ctx.dns_socket, None).await;
         return;
     }
 
-    let Some(cache_key) = get_cache_key(query) else {
+    if query_msg.message_type != MessageType::Query {
+        return;
+    }
+    let Some(cache_key) = message_cache_key(&query_msg) else {
         return;
     };
+    let client_max_payload = client_max_payload_from_msg(&query_msg);
 
-    if let Some(mut response) = lookup_cache(&cache_key, cache) {
+    if let Some(mut response) = cache.lookup(&cache_key) {
         stats.cache_hits_total = stats.cache_hits_total.saturating_add(1);
         response[0] = query[0];
         response[1] = query[1];
-        let max_payload = extract_client_max_payload(query);
         origin
-            .send_reply(response, ctx.dns_socket, Some(max_payload))
+            .send_reply(response, ctx.dns_socket, Some(client_max_payload))
             .await;
         return;
     }
 
     let mut origin_opt = Some(origin);
-    if try_join_in_flight_query(pending, &cache_key, query, &mut origin_opt) {
+    if try_join_in_flight_query(
+        pending,
+        &cache_key,
+        query,
+        client_max_payload,
+        &mut origin_opt,
+    ) {
         return;
     }
     let origin = origin_opt.expect("origin must be present if not joined");
@@ -472,6 +741,7 @@ async fn handle_incoming_query(
         query,
         origin,
         cache_key,
+        client_max_payload,
         upstream_relay,
         pending,
         ctx.configured_servers,
@@ -479,12 +749,13 @@ async fn handle_incoming_query(
 }
 
 fn try_join_in_flight_query(
-    pending: &mut HashMap<u16, PendingQuery>,
+    pending: &mut PendingTable,
     cache_key: &[u8],
     query: &[u8],
+    client_max_payload: usize,
     origin: &mut Option<ClientOrigin>,
 ) -> bool {
-    let Some(existing) = pending.values_mut().find(|p| p.cache_key == cache_key) else {
+    let Some(existing) = pending.find_by_key_mut(cache_key) else {
         return false;
     };
     if existing.clients.len() >= MAX_JOINED_CLIENTS_PER_QUERY {
@@ -494,7 +765,6 @@ fn try_join_in_flight_query(
         return false;
     };
     let client_xid = u16::from_be_bytes([query[0], query[1]]);
-    let client_max_payload = extract_client_max_payload(query);
     existing.clients.push(PendingClient {
         origin: orig,
         client_xid,
@@ -507,8 +777,9 @@ fn forward_new_client_query(
     query: &[u8],
     client_origin: ClientOrigin,
     cache_key: Vec<u8>,
+    client_max_payload: usize,
     upstream_relay: &mut UpstreamRelayState,
-    pending: &mut HashMap<u16, PendingQuery>,
+    pending: &mut PendingTable,
     configured_servers: &[Ipv4Addr],
 ) {
     if pending.len() >= MAX_PENDING_QUERIES {
@@ -519,7 +790,6 @@ fn forward_new_client_query(
     };
 
     let client_xid = u16::from_be_bytes([query[0], query[1]]);
-    let client_max_payload = extract_client_max_payload(query);
     let upstream_servers = get_upstream_resolvers(configured_servers);
     let target_server = upstream_servers[0];
 
@@ -553,8 +823,8 @@ async fn handle_upstream_reply(
     from_server: Ipv4Addr,
     reply: &[u8],
     dns_socket: &UdpSocket,
-    cache: &mut HashMap<Vec<u8>, CacheEntry>,
-    pending: &mut HashMap<u16, PendingQuery>,
+    cache: &mut DnsCache,
+    pending: &mut PendingTable,
     upstream_relay: &mut UpstreamRelayState,
 ) {
     if reply.len() < DNS_HEADER_SIZE {
@@ -612,7 +882,7 @@ async fn handle_upstream_reply(
         .remove(&upstream_xid)
         .expect("query exists in pending");
 
-    insert_cache(query_meta.cache_key, reply.to_vec(), cache);
+    insert_cache_parsed(query_meta.cache_key, reply.to_vec(), &msg, cache);
     fanout_client_replies(query_meta.clients, reply, dns_socket).await;
 }
 
@@ -704,7 +974,7 @@ async fn handle_upstream_tcp_reply(
     reply: Result<Vec<u8>, String>,
     pending_tcp_fallbacks: &mut HashMap<u64, PendingTcpFallback>,
     dns_socket: &UdpSocket,
-    cache: &mut HashMap<Vec<u8>, CacheEntry>,
+    cache: &mut DnsCache,
 ) {
     let Some(pending) = pending_tcp_fallbacks.remove(&request_id) else {
         return;
@@ -712,15 +982,17 @@ async fn handle_upstream_tcp_reply(
 
     match reply {
         Ok(bytes) => {
-            if validate_upstream_reply(&bytes, pending.upstream_xid, &pending.cache_key).is_none() {
+            let Some(msg) =
+                validate_upstream_reply(&bytes, pending.upstream_xid, &pending.cache_key)
+            else {
                 warn!(
                     "[dns-forwarder] WARNING: Rejecting invalid or mismatched upstream TCP reply for xid {}",
                     pending.upstream_xid
                 );
                 fanout_client_replies(pending.clients, &pending.fallback_reply, dns_socket).await;
                 return;
-            }
-            insert_cache(pending.cache_key, bytes.clone(), cache);
+            };
+            insert_cache_parsed(pending.cache_key, bytes.clone(), &msg, cache);
             fanout_client_replies(pending.clients, &bytes, dns_socket).await;
         }
         Err(e) => {
@@ -751,24 +1023,8 @@ async fn expire_pending_tcp_fallbacks(
     }
 }
 
-fn check_pending_timeouts(
-    pending: &mut HashMap<u16, PendingQuery>,
-    upstream_relay: &mut UpstreamRelayState,
-) {
-    let now = Instant::now();
-    let mut retry_list = Vec::new();
-
-    pending.retain(|&xid, query| {
-        if query.deadline > now {
-            return true;
-        }
-        if query.current_server_idx + 1 < query.upstream_servers.len() {
-            retry_list.push(xid);
-            return true;
-        }
-        false
-    });
-
+fn check_pending_timeouts(pending: &mut PendingTable, upstream_relay: &mut UpstreamRelayState) {
+    let retry_list = pending.collect_and_prune_expired(Instant::now());
     for xid in retry_list {
         if let Some(query) = pending.get_mut(&xid) {
             try_failover_upstream_query(query, xid, upstream_relay);
@@ -776,13 +1032,18 @@ fn check_pending_timeouts(
     }
 }
 
-fn extract_client_max_payload(query_bytes: &[u8]) -> usize {
-    if let Ok(msg) = Message::from_bytes(query_bytes)
-        && let Some(edns) = &msg.edns
-    {
+fn client_max_payload_from_msg(msg: &Message) -> usize {
+    if let Some(edns) = &msg.edns {
         return (edns.max_payload() as usize).clamp(RFC1035_MAX_UDP_PAYLOAD, MAX_EDNS_PAYLOAD_SIZE);
     }
     RFC1035_MAX_UDP_PAYLOAD
+}
+
+#[cfg(test)]
+fn extract_client_max_payload(query_bytes: &[u8]) -> usize {
+    Message::from_bytes(query_bytes)
+        .map(|msg| client_max_payload_from_msg(&msg))
+        .unwrap_or(RFC1035_MAX_UDP_PAYLOAD)
 }
 
 fn prepare_client_response(mut response: Vec<u8>, max_payload: usize) -> Vec<u8> {
@@ -802,11 +1063,6 @@ fn prepare_client_response(mut response: Vec<u8>, max_payload: usize) -> Vec<u8>
         response.truncate(DNS_HEADER_SIZE);
     }
     response
-}
-
-fn evict_expired_cache(cache: &mut HashMap<Vec<u8>, CacheEntry>) {
-    let now = Instant::now();
-    cache.retain(|_, entry| entry.expiry > now);
 }
 
 fn question_identity(packet: &Message) -> Option<String> {
@@ -853,6 +1109,7 @@ fn validate_upstream_reply(
     Some(msg)
 }
 
+#[cfg(test)]
 fn get_cache_key(query_bytes: &[u8]) -> Option<Vec<u8>> {
     let packet = Message::from_bytes(query_bytes).ok()?;
     if packet.message_type != MessageType::Query {
@@ -891,22 +1148,9 @@ fn decrement_cached_ttls(response: &[u8], elapsed_secs: u32) -> Vec<u8> {
     }
 }
 
-fn lookup_cache(cache_key: &[u8], cache: &mut HashMap<Vec<u8>, CacheEntry>) -> Option<Vec<u8>> {
-    let now = Instant::now();
-    match cache.get(cache_key) {
-        Some(entry) if entry.expiry > now => {
-            let elapsed = now
-                .saturating_duration_since(entry.inserted_at)
-                .as_secs()
-                .min(u32::MAX as u64) as u32;
-            Some(decrement_cached_ttls(&entry.response, elapsed))
-        }
-        Some(_) => {
-            cache.remove(cache_key);
-            None
-        }
-        None => None,
-    }
+#[cfg(test)]
+fn lookup_cache(cache_key: &[u8], cache: &mut DnsCache) -> Option<Vec<u8>> {
+    cache.lookup(cache_key)
 }
 
 fn calculate_cache_ttl(packet: &Message) -> Option<Duration> {
@@ -953,47 +1197,42 @@ fn calculate_negative_ttl(packet: &Message) -> Option<Duration> {
     Some(Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64))
 }
 
-fn insert_cache(cache_key: Vec<u8>, response: Vec<u8>, cache: &mut HashMap<Vec<u8>, CacheEntry>) {
+fn insert_cache_parsed(
+    cache_key: Vec<u8>,
+    response: Vec<u8>,
+    packet: &Message,
+    cache: &mut DnsCache,
+) {
     if response.len() < DNS_HEADER_SIZE {
         return;
     }
-    let packet = match Message::from_bytes(&response) {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let Some(ttl_duration) = calculate_cache_ttl(&packet) else {
+    let Some(ttl_duration) = calculate_cache_ttl(packet) else {
         return;
     };
     let now = Instant::now();
     let expiry = now + ttl_duration;
 
-    if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&cache_key) {
-        evict_expired_cache(cache);
-        if cache.len() >= MAX_CACHE_ENTRIES
-            && let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.expiry)
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest_key);
-        }
-    }
-    cache.insert(
-        cache_key,
-        CacheEntry {
-            response,
-            inserted_at: now,
-            expiry,
-        },
-    );
+    cache.evict_for_capacity(&cache_key);
+    cache.insert_entry(cache_key, response, now, expiry);
 }
 
-fn allocate_unique_xid(pending: &HashMap<u16, PendingQuery>) -> Option<u16> {
+#[cfg(test)]
+fn insert_cache(cache_key: Vec<u8>, response: Vec<u8>, cache: &mut DnsCache) {
+    if response.len() < DNS_HEADER_SIZE {
+        return;
+    }
+    let Ok(packet) = Message::from_bytes(&response) else {
+        return;
+    };
+    insert_cache_parsed(cache_key, response, &packet, cache);
+}
+
+fn allocate_unique_xid(pending: &PendingTable) -> Option<u16> {
     if pending.len() >= MAX_PENDING_QUERIES {
         return None;
     }
     let mut rng_xid = rand::random::<u16>();
-    while rng_xid == 0 || pending.contains_key(&rng_xid) {
+    while rng_xid == 0 || pending.contains_xid(rng_xid) {
         rng_xid = rand::random::<u16>();
     }
     Some(rng_xid)
@@ -1067,12 +1306,21 @@ fn is_mdns_local_domain(name: &str) -> bool {
     lower == crate::services::utils::MDNS_DOMAIN || lower.ends_with(&dot_suffix)
 }
 
+#[cfg(test)]
 fn try_resolve_local_query(
     query_bytes: &[u8],
     local_hosts: &HashMap<String, Ipv4Addr>,
     local_ips: &HashMap<Ipv4Addr, String>,
 ) -> Option<Vec<u8>> {
     let query_msg = Message::from_bytes(query_bytes).ok()?;
+    try_resolve_local_query_msg(&query_msg, local_hosts, local_ips)
+}
+
+fn try_resolve_local_query_msg(
+    query_msg: &Message,
+    local_hosts: &HashMap<String, Ipv4Addr>,
+    local_ips: &HashMap<Ipv4Addr, String>,
+) -> Option<Vec<u8>> {
     if query_msg.op_code != OpCode::Query || query_msg.queries.is_empty() {
         return None;
     }
@@ -1084,14 +1332,14 @@ fn try_resolve_local_query(
     if let Some((label, is_lan_qualified)) = extract_local_forward_name(&qname_str) {
         if let Some(&ip) = local_hosts.get(&label) {
             return match qtype {
-                RecordType::A => Some(build_authoritative_a_response(&query_msg, qname, ip)),
-                _ => Some(build_authoritative_nodata_response(&query_msg)),
+                RecordType::A => Some(build_authoritative_a_response(query_msg, qname, ip)),
+                _ => Some(build_authoritative_nodata_response(query_msg)),
             };
         } else if is_lan_qualified {
-            return Some(build_authoritative_nxdomain_response(&query_msg));
+            return Some(build_authoritative_nxdomain_response(query_msg));
         }
     } else if is_lan_domain(&qname_str) {
-        return Some(build_authoritative_nxdomain_response(&query_msg));
+        return Some(build_authoritative_nxdomain_response(query_msg));
     }
 
     if qtype == RecordType::PTR {
@@ -1102,21 +1350,21 @@ fn try_resolve_local_query(
                 let ptr_target = format!("{}.{}.", hostname, crate::services::utils::LOCAL_DOMAIN);
                 if let Ok(target_name) = Name::from_ascii(&ptr_target) {
                     return Some(build_authoritative_ptr_response(
-                        &query_msg,
+                        query_msg,
                         qname,
                         target_name,
                     ));
                 }
             }
             if is_locally_served_ipv4(v4.addr()) {
-                return Some(build_authoritative_nxdomain_response(&query_msg));
+                return Some(build_authoritative_nxdomain_response(query_msg));
             }
         }
         return None;
     }
 
     if is_mdns_local_domain(&qname_str) {
-        return Some(build_authoritative_nxdomain_response(&query_msg));
+        return Some(build_authoritative_nxdomain_response(query_msg));
     }
 
     None
@@ -1184,6 +1432,7 @@ fn build_authoritative_nxdomain_response(query_msg: &Message) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::services::dns_forwarder::FALLBACK_DNS_SERVER;
+    use crate::services::ipc::create_ipc_channel;
     use crate::services::utils::is_valid_upstream_resolver;
     use hickory_proto::rr::rdata::SOA;
 
@@ -1226,7 +1475,7 @@ mod tests {
         resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 1, 0x2c, 0, 4, 8, 8, 8, 8]);
         resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0x96, 0, 4, 8, 8, 4, 4]);
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"key".to_vec(), resp, &mut cache);
 
         let entry = cache.get(&b"key".to_vec()[..]).unwrap();
@@ -1275,7 +1524,7 @@ mod tests {
         corrupted_resp[7] = 1; // ANCount = 1
         corrupted_resp.extend_from_slice(&[0xff, 0xff, 0xff]); // Garbage payload
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"corrupted_key".to_vec(), corrupted_resp, &mut cache);
 
         assert!(!cache.contains_key(&b"corrupted_key".to_vec()[..]));
@@ -1329,7 +1578,7 @@ mod tests {
         // TTL == 0: RFC 2181 behavior - must NOT be cached
         let mut resp_zero = resp.clone();
         resp_zero.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 8, 8, 8, 8]);
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"zero_key".to_vec(), resp_zero, &mut cache);
         assert!(!cache.contains_key(&b"zero_key".to_vec()[..]));
 
@@ -1368,7 +1617,7 @@ mod tests {
 
     #[test]
     fn test_allocate_unique_xid_never_zero() {
-        let pending = HashMap::new();
+        let pending = PendingTable::new();
         for _ in 0..100 {
             let xid = allocate_unique_xid(&pending);
             assert!(xid.is_some());
@@ -1378,15 +1627,13 @@ mod tests {
 
     #[test]
     fn test_lookup_cache_expired_entry_evicted_on_lookup() {
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let key = b"expired_key".to_vec();
-        cache.insert(
+        cache.insert_entry(
             key.clone(),
-            CacheEntry {
-                response: vec![1, 2, 3],
-                inserted_at: Instant::now() - Duration::from_secs(10),
-                expiry: Instant::now() - Duration::from_secs(1), // Already expired
-            },
+            vec![1, 2, 3],
+            Instant::now() - Duration::from_secs(10),
+            Instant::now() - Duration::from_secs(1), // Already expired
         );
 
         assert_eq!(lookup_cache(&key, &mut cache), None);
@@ -1402,7 +1649,7 @@ mod tests {
         resp.extend_from_slice(&[7, b'i', b'n', b'v', b'a', b'l', b'i', b'd', 0]);
         resp.extend_from_slice(&[0, 1, 0, 1]); // Type A, Class IN
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"nxdomain_key".to_vec(), resp, &mut cache);
 
         let entry = cache
@@ -1430,7 +1677,7 @@ mod tests {
         resp_refused
             .extend_from_slice(&[7, b'i', b'n', b'v', b'a', b'l', b'i', b'd', 0, 0, 1, 0, 1]);
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"servfail_key".to_vec(), resp_servfail, &mut cache);
         assert!(!cache.contains_key(&b"servfail_key".to_vec()[..]));
 
@@ -1467,7 +1714,7 @@ mod tests {
         let mut encoder = BinEncoder::new(&mut buf);
         msg.emit(&mut encoder).unwrap();
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"nxdomain_soa".to_vec(), buf, &mut cache);
 
         let entry = cache.get(&b"nxdomain_soa".to_vec()[..]).unwrap();
@@ -1507,7 +1754,7 @@ mod tests {
         ]);
         resp_tc.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 8, 8, 8, 8]);
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"tc_key".to_vec(), resp_tc, &mut cache);
         assert!(!cache.contains_key(&b"tc_key".to_vec()[..]));
     }
@@ -1521,7 +1768,7 @@ mod tests {
             6, b'g', b'o', b'o', b'g', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
         ]);
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         insert_cache(b"query_key".to_vec(), query, &mut cache);
         assert!(!cache.contains_key(&b"query_key".to_vec()[..]));
     }
@@ -2121,8 +2368,8 @@ mod tests {
             },
             configured_servers: &upstream_servers,
         };
-        let mut cache = HashMap::new();
-        let mut pending = HashMap::new();
+        let mut cache = DnsCache::new();
+        let mut pending = PendingTable::new();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
@@ -2200,7 +2447,7 @@ mod tests {
         let mut enc = BinEncoder::new(&mut query_bytes);
         client_query.emit(&mut enc).unwrap();
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let cache_key = get_cache_key(&query_bytes).unwrap();
         insert_cache(cache_key, cached_bytes, &mut cache);
 
@@ -2210,7 +2457,7 @@ mod tests {
             peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 54321),
             reply_tx,
         };
-        let mut pending = HashMap::new();
+        let mut pending = PendingTable::new();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
@@ -2243,7 +2490,7 @@ mod tests {
         let client_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 54321);
 
         let (reply_tx, reply_rx) = oneshot_channel();
-        let mut pending = HashMap::new();
+        let mut pending = PendingTable::new();
         let upstream_xid = 0xbeef;
         let client_xid = 0x1234;
         let active_request_id = 77;
@@ -2289,7 +2536,7 @@ mod tests {
         let mut resp_enc = BinEncoder::new(&mut resp_bytes);
         upstream_resp.emit(&mut resp_enc).unwrap();
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         handle_upstream_reply(
@@ -2328,8 +2575,8 @@ mod tests {
             configured_servers: &upstream_servers,
         };
 
-        let mut cache = HashMap::new();
-        let mut pending = HashMap::new();
+        let mut cache = DnsCache::new();
+        let mut pending = PendingTable::new();
         let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
@@ -2427,7 +2674,7 @@ mod tests {
 
     #[test]
     fn test_try_join_in_flight_query_capacity_limit() {
-        let mut pending = HashMap::new();
+        let mut pending = PendingTable::new();
         let cache_key = b"limit.test.:A:IN".to_vec();
         let mut clients = Vec::new();
         for idx in 0..MAX_JOINED_CLIENTS_PER_QUERY {
@@ -2459,7 +2706,13 @@ mod tests {
             9999,
         ));
         let mut origin_opt = Some(origin);
-        let joined = try_join_in_flight_query(&mut pending, &cache_key, &query, &mut origin_opt);
+        let joined = try_join_in_flight_query(
+            &mut pending,
+            &cache_key,
+            &query,
+            RFC1035_MAX_UDP_PAYLOAD,
+            &mut origin_opt,
+        );
         assert!(
             !joined,
             "Joining must be rejected once MAX_JOINED_CLIENTS_PER_QUERY is reached"
@@ -2525,8 +2778,8 @@ mod tests {
                 },
                 configured_servers: &upstream_servers,
             };
-            let mut cache = HashMap::new();
-            let mut pending = HashMap::new();
+            let mut cache = DnsCache::new();
+            let mut pending = PendingTable::new();
             let (upstream_tx, _upstream_rx) = mpsc_channel(32);
             let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
             let mut rate_limiter = DnsRateLimiter::default();
@@ -2602,8 +2855,8 @@ mod tests {
             configured_servers: &upstream_servers,
         };
 
-        let mut cache = HashMap::new();
-        let mut pending = HashMap::new();
+        let mut cache = DnsCache::new();
+        let mut pending = PendingTable::new();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
@@ -2703,7 +2956,7 @@ mod tests {
         let (reply_tx, mut reply_rx) = oneshot_channel();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
-        let mut pending = HashMap::new();
+        let mut pending = PendingTable::new();
         let upstream_xid = 0xbeef;
         let client_xid = 0x1234;
         let qname = Name::from_ascii("secure.test.").unwrap();
@@ -2734,7 +2987,7 @@ mod tests {
 
         let resp_bytes =
             build_test_response(upstream_xid, qname.clone(), Ipv4Addr::new(6, 6, 6, 6));
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
 
         // 1. Spoofed server IP (1.1.1.1) rejected
         handle_upstream_reply(
@@ -2813,8 +3066,8 @@ mod tests {
             configured_servers: &upstream_servers,
         };
 
-        let mut cache = HashMap::new();
-        let mut pending = HashMap::new();
+        let mut cache = DnsCache::new();
+        let mut pending = PendingTable::new();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
@@ -2999,7 +3252,7 @@ mod tests {
         let (reply_tx, mut reply_rx) = oneshot_channel();
         let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
-        let mut pending = HashMap::new();
+        let mut pending = PendingTable::new();
         let upstream_xid = 0x5555;
         let client_xid = 0x1111;
         let qname = Name::from_ascii("failover.test.").unwrap();
@@ -3028,7 +3281,7 @@ mod tests {
             },
         );
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
 
         // 1. Server 1 returns SERVFAIL
         let mut servfail_msg = Message::new(
@@ -3103,7 +3356,7 @@ mod tests {
         let (reply_tx, mut reply_rx) = oneshot_channel();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
-        let mut pending = HashMap::new();
+        let mut pending = PendingTable::new();
         let upstream_xid = 0x6666;
         let client_xid = 0x2222;
         let qname = Name::from_ascii("allfail.test.").unwrap();
@@ -3132,7 +3385,7 @@ mod tests {
             },
         );
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let mut servfail_msg = Message::new(
             upstream_xid,
             hickory_proto::op::MessageType::Response,
@@ -3171,7 +3424,7 @@ mod tests {
     #[tokio::test]
     async fn test_upstream_tcp_fallback_reply_handling() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let (reply_tx, reply_rx) = oneshot_channel();
         let client_xid = 0x7777;
         let upstream_xid = 0x9999;
@@ -3223,7 +3476,7 @@ mod tests {
     #[tokio::test]
     async fn test_upstream_tcp_fallback_failed_reply_delivers_truncated() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let (reply_tx, reply_rx) = oneshot_channel();
         let client_xid = 0x8888;
         let upstream_xid = 0x9999;
@@ -3290,7 +3543,7 @@ mod tests {
         let (reply_tx, mut reply_rx) = oneshot_channel();
         let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
-        let mut pending = HashMap::new();
+        let mut pending = PendingTable::new();
         let upstream_xid = 0x4242;
         let client_xid = 0x1337;
         let qname = Name::from_ascii("expected.example.").unwrap();
@@ -3318,7 +3571,7 @@ mod tests {
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
 
         // 1. Wrong QNAME (cache poisoning attempt) must be rejected
         let wrong_qname = build_test_response(
@@ -3400,7 +3653,7 @@ mod tests {
     #[tokio::test]
     async fn test_upstream_tcp_reply_rejects_mismatched_reply_and_falls_back() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let (reply_tx, reply_rx) = oneshot_channel();
         let client_xid = 0x5555;
         let upstream_xid = 0x9999;
@@ -3467,8 +3720,8 @@ mod tests {
         let (reply_tx, reply_rx) = oneshot_channel();
         let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
-        let mut pending = HashMap::new();
-        let mut cache = HashMap::new();
+        let mut pending = PendingTable::new();
+        let mut cache = DnsCache::new();
 
         let upstream_xid = 0xabcd;
         let client_xid = 0x2222;
@@ -3620,16 +3873,14 @@ mod tests {
         let mut raw = Vec::new();
         resp.emit(&mut BinEncoder::new(&mut raw)).unwrap();
 
-        let mut cache = HashMap::new();
+        let mut cache = DnsCache::new();
         let key = b"ttl.example.:A:IN:cd=0:do=1".to_vec();
         let now = Instant::now();
-        cache.insert(
+        cache.insert_entry(
             key.clone(),
-            CacheEntry {
-                response: raw,
-                inserted_at: now - Duration::from_secs(45),
-                expiry: now + Duration::from_secs(75),
-            },
+            raw,
+            now - Duration::from_secs(45),
+            now + Duration::from_secs(75),
         );
 
         let hit = lookup_cache(&key, &mut cache).expect("cache hit");
@@ -3701,8 +3952,8 @@ mod tests {
         let mut query_bytes = Vec::new();
         q.emit(&mut BinEncoder::new(&mut query_bytes)).unwrap();
 
-        let mut cache = HashMap::new();
-        let mut pending = HashMap::new();
+        let mut cache = DnsCache::new();
+        let mut pending = PendingTable::new();
         let (upstream_tx, _upstream_rx) = mpsc_channel(32);
         let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::new(1.0, 1.0);
@@ -3761,5 +4012,155 @@ mod tests {
         truncated.extend_from_slice(&[0u8; 16]);
         let mut cursor2 = std::io::Cursor::new(truncated);
         assert!(read_tcp_dns_query(&mut cursor2).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_initial_dns_config_applies_resolvers_and_hosts_before_ready() {
+        let (parent_ipc, worker_fd) =
+            create_ipc_channel::<DnsWorkerToParentMsg>().expect("create_ipc_channel");
+        let worker_ipc =
+            IpcEndpoint::<DnsParentToWorkerMsg>::from_owned_fd(worker_fd).expect("worker ipc");
+
+        let resolver = Ipv4Addr::new(1, 1, 1, 1);
+        let host_ip = Ipv4Addr::new(192, 168, 1, 42);
+        let sender = tokio::spawn(async move {
+            parent_ipc
+                .send(&DnsParentToWorkerMsg::SetUpstreamResolvers {
+                    servers: vec![resolver],
+                })
+                .await
+                .unwrap();
+            parent_ipc
+                .send(&DnsParentToWorkerMsg::RegisterLocalHost {
+                    name: "nas".to_string(),
+                    ip: host_ip,
+                })
+                .await
+                .unwrap();
+            parent_ipc
+                .send(&DnsParentToWorkerMsg::InitComplete)
+                .await
+                .unwrap();
+        });
+
+        let mut resolvers = Vec::new();
+        let mut local_hosts = HashMap::new();
+        let mut local_ips = HashMap::new();
+        let ready = wait_for_initial_dns_config(
+            &worker_ipc,
+            &mut resolvers,
+            &mut local_hosts,
+            &mut local_ips,
+        )
+        .await;
+        sender.await.unwrap();
+
+        assert!(ready, "handshake must succeed on InitComplete");
+        assert_eq!(resolvers, vec![resolver]);
+        assert_eq!(local_hosts.get("nas"), Some(&host_ip));
+        assert_eq!(local_ips.get(&host_ip).map(String::as_str), Some("nas"));
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_initial_dns_config_returns_false_on_early_eof() {
+        let (parent_ipc, worker_fd) =
+            create_ipc_channel::<DnsWorkerToParentMsg>().expect("create_ipc_channel");
+        let worker_ipc =
+            IpcEndpoint::<DnsParentToWorkerMsg>::from_owned_fd(worker_fd).expect("worker ipc");
+        drop(parent_ipc);
+
+        let mut resolvers = Vec::new();
+        let mut local_hosts = HashMap::new();
+        let mut local_ips = HashMap::new();
+        let ready = wait_for_initial_dns_config(
+            &worker_ipc,
+            &mut resolvers,
+            &mut local_hosts,
+            &mut local_ips,
+        )
+        .await;
+        assert!(!ready, "EOF before InitComplete must abort startup");
+    }
+
+    #[test]
+    fn test_dns_cache_evicts_expired_and_earliest_live_entry_with_stale_generations() {
+        let mut cache = DnsCache::new();
+        let now = Instant::now();
+
+        // Overwrite "updated" with a much later expiry so the first heap entry is stale.
+        cache.insert_entry(
+            b"updated".to_vec(),
+            vec![1],
+            now,
+            now + Duration::from_secs(5),
+        );
+        cache.insert_entry(
+            b"updated".to_vec(),
+            vec![2],
+            now,
+            now + Duration::from_secs(500),
+        );
+        cache.insert_entry(
+            b"expired".to_vec(),
+            vec![3],
+            now - Duration::from_secs(20),
+            now - Duration::from_secs(1),
+        );
+        cache.insert_entry(
+            b"earliest_live".to_vec(),
+            vec![4],
+            now,
+            now + Duration::from_secs(10),
+        );
+
+        cache.evict_expired();
+        assert!(!cache.contains_key(b"expired"));
+        assert!(cache.contains_key(b"updated"));
+        assert!(cache.contains_key(b"earliest_live"));
+
+        // pop_live_earliest must skip the stale generation for "updated" and evict "earliest_live".
+        let evicted = cache.pop_live_earliest();
+        assert_eq!(evicted.as_deref(), Some(b"earliest_live".as_slice()));
+        assert!(!cache.contains_key(b"earliest_live"));
+        assert_eq!(cache.get(b"updated").unwrap().response, vec![2]);
+    }
+
+    #[test]
+    fn test_pending_table_o1_key_index_and_pruning() {
+        let mut pending = PendingTable::new();
+        let now = Instant::now();
+
+        let make_pending = |key: &[u8], deadline: Instant| PendingQuery {
+            clients: vec![PendingClient {
+                origin: ClientOrigin::Udp(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+                    12345,
+                )),
+                client_xid: 1,
+                client_max_payload: RFC1035_MAX_UDP_PAYLOAD,
+            }],
+            query_payload: vec![0u8; DNS_HEADER_SIZE],
+            cache_key: key.to_vec(),
+            upstream_servers: vec![Ipv4Addr::new(8, 8, 8, 8)],
+            current_server_idx: 0,
+            active_request_id: 1,
+            deadline,
+        };
+
+        pending.insert(10, make_pending(b"a.example", now + Duration::from_secs(5)));
+        pending.insert(11, make_pending(b"b.example", now - Duration::from_secs(1)));
+        pending.insert(12, make_pending(b"", now + Duration::from_secs(5)));
+
+        assert!(pending.find_by_key_mut(b"a.example").is_some());
+        assert!(pending.find_by_key_mut(b"").is_none());
+
+        let retries = pending.collect_and_prune_expired(now);
+        assert!(retries.is_empty());
+        assert!(pending.get(&11).is_none());
+        assert!(pending.find_by_key_mut(b"b.example").is_none());
+
+        assert!(pending.remove(&10).is_some());
+        assert!(pending.find_by_key_mut(b"a.example").is_none());
+        assert_eq!(pending.len(), 1);
     }
 }
