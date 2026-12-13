@@ -2,15 +2,17 @@
 # =========================================================================
 # trimrouter Boot Partition & Disk Image Builder (x86_64, arm64)
 # =========================================================================
-set -e
+set -euo pipefail
 
-ARCH=$1
+ARCH=${1:-}
 if [ -z "$ARCH" ]; then
     echo "Usage: $0 <arch> [config_file] [output_name]"
     exit 1
 fi
 CONFIG_FILE=${2:-config/trimrouter.toml}
 OUTPUT_NAME=${3:-trimrouter.img}
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
+export SOURCE_DATE_EPOCH
 
 CURDIR=$(pwd)
 OUTPUT="target/${ARCH}/${OUTPUT_NAME}"
@@ -185,7 +187,7 @@ if [ "$IS_UPGRADE" -eq 1 ]; then
             echo "[build-image] ERROR: No boot payloads staged in '$BOOT_DIR'."
             exit 1
         fi
-        tar --sort=name --owner=0 --group=0 --numeric-owner -cf - "${ENTRIES[@]}" | xz -9 > "${CURDIR}/${OUTPUT}"
+        tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "${ENTRIES[@]}" | xz -9 > "${CURDIR}/${OUTPUT}"
     )
 
     echo "========================================================="
@@ -201,6 +203,7 @@ else
 
     echo "[build-image] Building disk image for ${ARCH}..."
     stage_boot_payloads
+    find "$BOOT_DIR" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
     # 1. Allocate blank raw disk image with bootable FAT32 partition (MBR table)
     dd if=/dev/zero of="$OUTPUT" bs=1M count=256 2>/dev/null
@@ -210,8 +213,9 @@ else
         parted -s "$OUTPUT" mklabel msdos mkpart primary fat32 1MiB 240MiB
     fi
 
-    # 2. Format partition as FAT32 with label TRIMROUTER
-    mformat -v TRIMROUTER -i "${OUTPUT}@@1M" -F
+    # 2. Format partition as FAT32 with deterministic label and volume serial number
+    #    (0x5452494d = ASCII "TRIM") so disk images are reproducible across builds
+    mformat -v TRIMROUTER -N 0x5452494d -i "${OUTPUT}@@1M" -F
 
     # 3. Copy staged boot payloads into the FAT32 partition
     shopt -s nullglob

@@ -36,30 +36,33 @@ if [ "$CURRENT_UNAME_M" != "$HOST_ARCH" ]; then
     exit 1
 fi
 
-# 2. Locate installed kernel image
-INSTALLED_VMLINUZ=$(ls -1 /boot/vmlinuz-* 2>/dev/null | head -n 1 || true)
-if [ -z "$INSTALLED_VMLINUZ" ] || [ ! -f "$INSTALLED_VMLINUZ" ]; then
+# 2. Locate installed kernel image (select highest version deterministically if multiple exist)
+shopt -s nullglob
+VMLINUZ_CANDIDATES=(/boot/vmlinuz-*)
+shopt -u nullglob
+if [ ${#VMLINUZ_CANDIDATES[@]} -eq 0 ]; then
     echo "[kernel-extract] ERROR: No installed kernel found in /boot/vmlinuz-*."
     echo "[kernel-extract] Please install the pinned kernel package '${KERNEL_PKG}' (e.g. via Dockerfile apt-get install)."
     exit 1
 fi
-
-# 3. Locate installed kernel modules directory
-MODULES_SRC=""
-if [ -d "/usr/lib/modules" ] && [ "$(ls -A /usr/lib/modules 2>/dev/null)" ]; then
-    MODULES_SRC="/usr/lib/modules"
-elif [ -d "/lib/modules" ] && [ "$(ls -A /lib/modules 2>/dev/null)" ]; then
-    MODULES_SRC="/lib/modules"
+if [ ${#VMLINUZ_CANDIDATES[@]} -gt 1 ]; then
+    INSTALLED_VMLINUZ=$(printf '%s\n' "${VMLINUZ_CANDIDATES[@]}" | sort -V | tail -n 1)
+    echo "[kernel-extract] WARNING: Multiple kernels found in /boot (${VMLINUZ_CANDIDATES[*]}); selecting newest '${INSTALLED_VMLINUZ}'."
 else
-    echo "[kernel-extract] ERROR: No kernel modules directory found in /lib/modules or /usr/lib/modules."
-    echo "[kernel-extract] Please install the pinned kernel package '${KERNEL_PKG}'."
-    exit 1
+    INSTALLED_VMLINUZ="${VMLINUZ_CANDIDATES[0]}"
 fi
 
+# 3. Locate installed kernel modules directory matching selected kernel version
 KVER=$(basename "$INSTALLED_VMLINUZ")
 KVER=${KVER#vmlinuz-}
-if [ -z "$KVER" ] || [ ! -d "${MODULES_SRC}/${KVER}" ]; then
-    echo "[kernel-extract] ERROR: Kernel modules directory '${MODULES_SRC}/${KVER}' not found for '${INSTALLED_VMLINUZ}'."
+MODULES_SRC=""
+if [ -n "$KVER" ] && [ -d "/usr/lib/modules/${KVER}" ]; then
+    MODULES_SRC="/usr/lib/modules"
+elif [ -n "$KVER" ] && [ -d "/lib/modules/${KVER}" ]; then
+    MODULES_SRC="/lib/modules"
+else
+    echo "[kernel-extract] ERROR: Kernel modules directory for '${KVER}' not found in /usr/lib/modules or /lib/modules."
+    echo "[kernel-extract] Please install the pinned kernel package '${KERNEL_PKG}'."
     exit 1
 fi
 

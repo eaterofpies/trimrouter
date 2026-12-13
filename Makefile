@@ -108,7 +108,7 @@ target/$(1)/.modules_staged: target/$(1)/test_boot/.kernel_extracted scripts/sta
 # Rule for building the EROFS full module filesystem
 target/$(1)/modules.erofs: target/$(1)/test_boot/.kernel_extracted
 	@echo "[build] Building EROFS kernel module image for $(1)..."
-	@mkfs.erofs -zlz4hc $$@ target/$(1)/test_boot/lib/modules
+	@mkfs.erofs -zlz4hc -T "$${SOURCE_DATE_EPOCH:-0}" --all-root $$@ target/$(1)/test_boot/lib/modules
 	@ls -lh $$@ | awk '{print "  EROFS image:", $$$$5, $$$$9}'
 
 # Rule for building the target initramfs cpio archive
