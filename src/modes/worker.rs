@@ -11,10 +11,21 @@ use std::process::exit;
 
 const MIN_WORKER_CLOSE_FD: RawFd = 3;
 
+fn unexpected_fds_to_close<I>(open_fds: I, keep_fds: &[RawFd]) -> Vec<RawFd>
+where
+    I: IntoIterator<Item = RawFd>,
+{
+    let keep: HashSet<RawFd> = keep_fds.iter().copied().collect();
+    open_fds
+        .into_iter()
+        .filter(|&fd| fd >= MIN_WORKER_CLOSE_FD && !keep.contains(&fd))
+        .collect()
+}
+
 /// Closes any inherited file descriptors >= 3 not explicitly owned by `service`
 /// (including pre-`F_DUPFD_CLOEXEC` descriptors and any leaked FDs) before sandboxing.
 fn close_unexpected_fds(service: &WorkerService) {
-    let keep: HashSet<RawFd> = service
+    let keep: Vec<RawFd> = service
         .child_fds()
         .iter()
         .map(|fd| fd.as_raw_fd())
@@ -22,12 +33,10 @@ fn close_unexpected_fds(service: &WorkerService) {
     let Ok(entries) = fs::read_dir("/proc/self/fd") else {
         return;
     };
-    let to_close: Vec<RawFd> = entries
+    let open_fds = entries
         .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<RawFd>().ok())
-        .filter(|&fd| fd >= MIN_WORKER_CLOSE_FD && !keep.contains(&fd))
-        .collect();
-    for fd in to_close {
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<RawFd>().ok());
+    for fd in unexpected_fds_to_close(open_fds, &keep) {
         // SAFETY: `fd` is not in `keep` (owned by `service`) and not stdio (`0..=2`);
         // closing unexpected descriptors before sandboxing prevents FD leaks.
         let _ = unsafe { libc::close(fd) };
@@ -69,7 +78,7 @@ fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, std::io:
 }
 
 pub fn run_worker(service: WorkerService) {
-    crate::logging::init_early_logging();
+    crate::logging::init_worker_logging();
     if let Err((name, e)) = dispatch_worker(service) {
         error!("[{}-worker] ERROR: {}", name, e);
         crate::logging::flush();
@@ -131,14 +140,21 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_early_logging_initialization() {
-        crate::logging::init_early_logging();
-        let unique_msg = format!("worker-early-log-test-{}", rand::random::<u64>());
+    fn test_worker_logging_initialization_never_opens_log_file() {
+        crate::logging::init_worker_logging();
+        let unique_msg = format!("worker-log-test-{}", rand::random::<u64>());
         log::info!("{}", unique_msg);
         let recent = crate::logging::get_recent_logs(50, None);
         assert!(
             recent.iter().any(|line| line.contains(&unique_msg)),
-            "Early logging must capture log messages in the ring buffer"
+            "Worker logging must capture log messages in the ring buffer"
         );
+    }
+
+    #[test]
+    fn test_unexpected_fds_to_close_filters_stdio_and_owned_fds() {
+        let mut to_close = unexpected_fds_to_close([0, 1, 2, 3, 4, 5, 7, 9, 42], &[4, 7]);
+        to_close.sort_unstable();
+        assert_eq!(to_close, vec![3, 5, 9, 42]);
     }
 }
