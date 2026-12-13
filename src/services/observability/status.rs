@@ -145,14 +145,10 @@ pub struct NetworkStatus {
 pub struct WanStatus {
     pub interface: String,
     pub mac: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix_len: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
     pub dns_servers: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_expiry_seconds: Option<u64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -183,7 +179,6 @@ pub struct DhcpServerStatus {
 pub struct DhcpLeaseEntry {
     pub mac: String,
     pub ip: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     pub expires_in_seconds: u64,
     pub is_static: bool,
@@ -201,11 +196,8 @@ pub struct DnsForwarderStatus {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct SntpStatus {
     pub synchronized: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_sync_timestamp: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub stratum: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
 }
 

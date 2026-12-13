@@ -17,18 +17,23 @@ This specification describes the built-in observability subsystem of `trimrouter
 
 ## 2. Architecture & Service Topology
 
+The HTTP/SSE dashboard server runs in a **sandboxed, unprivileged child worker process** (`observability`, UID/GID `10005`, empty `chroot("/run/empty")`, `PR_SET_NO_NEW_PRIVS`, and `KillProcess` seccomp-BPF). The privileged parent supervisor binds the LAN-only TCP listener (`SO_BINDTODEVICE` + explicit LAN IP, never `0.0.0.0`) and passes only the pre-bound listener FD and a Unix `SOCK_SEQPACKET` IPC FD to the worker.
+
+Data flow across IPC is strictly **unidirectional (parent -> worker)**: the parent collects system/network snapshots (`/proc`, `/sys`, `/var/log` space, subsystem watch channels) every 1 second (and immediately on lease/state changes) plus log ring-buffer updates and pushes them to the worker. HTTP requests never trigger privileged work or syscalls in PID 1.
+
 ```mermaid
 flowchart TD
-    Client["Web Browser / curl on LAN"] -->|"HTTP / SSE (Port 80) on LAN IP"| Svc["Observability Service (Axum / Tokio)"]
-    Svc -->|"GET /"| Dash["Static Web Dashboard"]
-    Svc -->|"GET /api/status"| Status["JSON Subsystem Health"]
-    Svc -->|"GET /api/logs"| Recent["Snapshot of Recent Logs"]
-    Svc -->|"GET /api/logs/stream"| SSE["Server-Sent Events Stream"]
+    Client["Web Browser / curl on LAN"] -->|"HTTP / SSE (Port 80) on LAN IP"| Svc["Observability Worker (UID 10005 / Chroot / Seccomp)"]
+    Parent["PID 1 Parent Supervisor"] -->|"Unidirectional IPC (StatusSnapshot / LogBatch / LogLine)"| Svc
+    Parent -->|"Inspects"| Sys["System and Network (/proc, /sys, /var/log)"]
+    Parent -->|"Inspects"| State["Subsystem State (WAN/LAN Leases, DNS Stats, SNTP)"]
+    Parent -->|"Subscribes"| Ring["PID 1 Log Ring Buffer & Broadcast Channel"]
 
-    Status -->|"Inspects"| Sys["System and Network (Uptime, CPU, RAM, Interfaces)"]
-    Status -->|"Inspects"| State["Subsystem State (WAN/LAN Leases, DNS Stats, SNTP)"]
-    Recent -->|"Queries"| Ring["Log Ring Buffer (500-line memory cap)"]
-    SSE -->|"Subscribes"| Bcast["Broadcast Channel (Real-time dispatch)"]
+    Svc -->|"GET /"| Dash["Static Web Dashboard"]
+    Svc -->|"GET /dashboard.js"| Js["Static Dashboard Script"]
+    Svc -->|"GET /api/status"| Status["Cached JSON Status Snapshot"]
+    Svc -->|"GET /api/logs"| Recent["Worker Log Ring Buffer (500-line cap)"]
+    Svc -->|"GET /api/logs/stream"| SSE["Worker Server-Sent Events Stream"]
 ```
 
 ---

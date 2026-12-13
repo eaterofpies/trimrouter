@@ -45,6 +45,8 @@ pub const DHCP_SERVER_UID: u32 = 10003;
 pub const DHCP_SERVER_GID: u32 = 10003;
 pub const DNS_FORWARDER_UID: u32 = 10004;
 pub const DNS_FORWARDER_GID: u32 = 10004;
+pub const OBSERVABILITY_UID: u32 = 10005;
+pub const OBSERVABILITY_GID: u32 = 10005;
 
 // Standard network protocol ports
 pub const DNS_PORT: u16 = 53;
