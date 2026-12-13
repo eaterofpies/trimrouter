@@ -2,9 +2,11 @@ use crate::config::StaticLease;
 use crate::services::observability::StatusResponse;
 use pnet::util::MacAddr;
 use serde::{Deserialize, Serialize};
+use std::io::{Error as IoError, ErrorKind};
 use std::marker::PhantomData;
 use std::net::Ipv4Addr;
 use std::os::unix::io::{FromRawFd, OwnedFd};
+use tokio::sync::Mutex;
 use tokio_seqpacket::UnixSeqpacket;
 
 /// Represents a strongly-typed bidirectional Unix domain SEQPACKET IPC channel.
@@ -12,6 +14,7 @@ use tokio_seqpacket::UnixSeqpacket;
 /// Features native datagram message boundaries with connection lifecycle & EOF detection.
 pub struct IpcEndpoint<InMsg> {
     pub socket: UnixSeqpacket,
+    recv_buf: Mutex<Vec<u8>>,
     _phantom: PhantomData<fn() -> InMsg>,
 }
 
@@ -19,38 +22,49 @@ impl<InMsg: for<'a> Deserialize<'a>> IpcEndpoint<InMsg> {
     pub fn new(socket: UnixSeqpacket) -> Self {
         Self {
             socket,
+            recv_buf: Mutex::new(vec![0u8; MAX_IPC_MSG_LEN]),
             _phantom: PhantomData,
         }
     }
 
-    pub fn from_owned_fd(fd: OwnedFd) -> Result<Self, std::io::Error> {
+    pub fn from_owned_fd(fd: OwnedFd) -> Result<Self, IoError> {
         let socket = UnixSeqpacket::try_from(fd)?;
         Ok(Self::new(socket))
     }
 
-    pub async fn recv(&self) -> Result<Option<InMsg>, std::io::Error> {
-        let mut buf = vec![0u8; MAX_IPC_MSG_LEN];
+    pub async fn recv(&self) -> Result<Option<InMsg>, IoError> {
+        let mut buf = self.recv_buf.lock().await;
         let info = self.socket.recv(&mut buf).await?;
         if info.truncated() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
                 "IPC SEQPACKET message truncated (exceeded MAX_IPC_MSG_LEN)",
             ));
         }
-        if info.bytes_read() == 0 {
+        let bytes_read = info.bytes_read();
+        if bytes_read == 0 {
             return Ok(None);
         }
-        let msg = postcard::from_bytes(&buf[..info.bytes_read()])
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let (msg, remainder) = postcard::take_from_bytes::<InMsg>(&buf[..bytes_read])
+            .map_err(|e| IoError::new(ErrorKind::InvalidData, e))?;
+        if !remainder.is_empty() {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "IPC message contains {} unexpected trailing byte(s)",
+                    remainder.len()
+                ),
+            ));
+        }
         Ok(Some(msg))
     }
 
-    pub async fn send<OutMsg: Serialize>(&self, msg: &OutMsg) -> Result<(), std::io::Error> {
-        let serialized = postcard::to_stdvec(msg)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    pub async fn send<OutMsg: Serialize>(&self, msg: &OutMsg) -> Result<(), IoError> {
+        let serialized =
+            postcard::to_stdvec(msg).map_err(|e| IoError::new(ErrorKind::InvalidData, e))?;
         if serialized.len() > MAX_IPC_MSG_LEN {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
                 format!(
                     "Serialized IPC message length {} exceeds maximum limit of {}",
                     serialized.len(),
@@ -64,8 +78,10 @@ impl<InMsg: for<'a> Deserialize<'a>> IpcEndpoint<InMsg> {
 }
 
 pub fn create_ipc_channel<InMsg: for<'a> Deserialize<'a>>()
--> Result<(IpcEndpoint<InMsg>, OwnedFd), std::io::Error> {
+-> Result<(IpcEndpoint<InMsg>, OwnedFd), IoError> {
     let (s1, s2) = UnixSeqpacket::pair()?;
+    // SAFETY: `into_raw_fd()` consumes `s2` and transfers sole ownership of the valid,
+    // open Unix SEQPACKET file descriptor to `OwnedFd` without closing it.
     let child_fd = unsafe { OwnedFd::from_raw_fd(s2.into_raw_fd()) };
     Ok((IpcEndpoint::new(s1), child_fd))
 }
@@ -561,5 +577,38 @@ mod tests {
         let err = res.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds maximum limit"));
+    }
+
+    #[tokio::test]
+    async fn test_ipc_recv_rejects_trailing_bytes_and_reuses_buffer() {
+        let (parent_ipc, child_fd) = create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let child_socket = UnixSeqpacket::try_from(child_fd).unwrap();
+
+        let initial_ptr = parent_ipc.recv_buf.lock().await.as_ptr();
+
+        // Append unexpected trailing byte to a valid serialized message
+        let mut payload = postcard::to_stdvec(&DhcpClientToParentMsg::Heartbeat).unwrap();
+        payload.push(0x99);
+        child_socket.send(&payload).await.unwrap();
+
+        let err = parent_ipc
+            .recv()
+            .await
+            .expect_err("trailing bytes must be rejected");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("trailing"));
+
+        // Send a valid message and verify the exact same recv_buf allocation is reused
+        let valid = postcard::to_stdvec(&DhcpClientToParentMsg::Heartbeat).unwrap();
+        child_socket.send(&valid).await.unwrap();
+        assert_eq!(
+            parent_ipc.recv().await.unwrap(),
+            Some(DhcpClientToParentMsg::Heartbeat)
+        );
+        assert_eq!(
+            parent_ipc.recv_buf.lock().await.as_ptr(),
+            initial_ptr,
+            "recv_buf allocation must be reused without reallocating"
+        );
     }
 }
