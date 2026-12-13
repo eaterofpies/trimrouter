@@ -52,7 +52,7 @@ No log partition is created at build time. The `16 MiB` of space after the boot 
 
 `scripts/build_image.sh` (invoked via `make upgrade-<arch>`) also supports packaging the staged boot partition payloads into a compressed archive (`target/<arch>/trimrouter-upgrade.tar.xz`, exported alongside the compressed disk image in container builds as `trimrouter-<arch>-upgrade.tar.xz`):
 
-- **Included payloads**: All architecture-specific boot payloads from §3 (`EFI/BOOT/BOOTX64.EFI`, `cmdline.txt`, and `modules.erofs` on `x86_64`; kernel, initramfs, `raspi-firmware`, DTBs/overlays, boot scripts, and `modules.erofs` on `arm64`/`armhf`).
+- **Included payloads**: All architecture-specific boot payloads from §3 (`EFI/BOOT/BOOTX64.EFI`, `cmdline.txt`, and `modules.erofs` on `x86_64`; kernel, initramfs, `raspi-firmware`, DTBs/overlays, boot scripts, and `modules.erofs` on `arm64`).
 - **Excluded files**: `/config/trimrouter.toml` (and `/config/`) is intentionally omitted so extracting the archive over an existing mounted boot partition upgrades the kernel, initramfs, UKI, firmware, and modules without overwriting the device's existing router configuration or touching partition 2 logs.
 
 ---
@@ -80,7 +80,7 @@ The FAT32 boot partition stores all files required for kernel boot and system st
 | `/initramfs.cpio.gz` | `target/<arch>/initramfs.cpio.gz` | Compressed initramfs CPIO archive containing the `trimrouter` binary as `/init` |
 | `/modules.erofs` | `target/<arch>/modules.erofs` | Read-only EROFS compressed image containing the full kernel module tree |
 | `/config.txt` | Generated at build time | Raspberry Pi GPU firmware configuration |
-| `/cmdline.txt` | Generated at build time | Kernel command line: `console=serial0,115200 console=tty1 root=/dev/ram0 rdinit=/init quiet panic=-1 net.ifnames=0` |
+| `/cmdline.txt` | Generated at build time | Kernel command line: `console=serial0,115200 console=tty1 root=/dev/ram0 rdinit=/init quiet panic=-1 net.ifnames=0 ipv6.disable=1` |
 | `/*.dtb` | Installed Debian `raspi-firmware` | Device Tree Blobs for supported Pi board variants |
 | `/overlays/` | Installed Debian `raspi-firmware` | Directory of Device Tree overlay files |
 | `/config/trimrouter.toml` | `config/trimrouter.toml` (or `TRIMROUTER_CONFIG` override) | Router TOML configuration file |

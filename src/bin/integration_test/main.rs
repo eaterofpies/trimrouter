@@ -136,6 +136,31 @@ async fn run_integration_suite() {
             }
         }
 
+        // Test: Kernel IPv6 Disabled
+        std::println!("[test] Starting kernel IPv6 disabled verification test...");
+        let ipv6_sys_exists = std::path::Path::new("/proc/sys/net/ipv6").exists();
+        match std::fs::read_to_string("/proc/cmdline") {
+            Ok(cmdline) if cmdline.contains("ipv6.disable=1") && !ipv6_sys_exists => {
+                std::println!("[test-control] TEST_PASSED ipv6_disabled");
+                passed += 1;
+            }
+            Ok(cmdline) => {
+                std::println!(
+                    "[test-control] TEST_FAILED ipv6_disabled Expected ipv6.disable=1 and absent /proc/sys/net/ipv6 (exists={}, cmdline={})",
+                    ipv6_sys_exists,
+                    cmdline.trim()
+                );
+                failed += 1;
+            }
+            Err(e) => {
+                std::println!(
+                    "[test-control] TEST_FAILED ipv6_disabled Failed to read /proc/cmdline: {}",
+                    e
+                );
+                failed += 1;
+            }
+        }
+
         // Test 0: Network Device Discovery (Waiting for interfaces to appear via MAC)
         std::println!("[test] Starting Network Device Discovery test...");
         let mut devices_ready = false;

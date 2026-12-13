@@ -58,4 +58,5 @@ This document explicitly tracks architectural features, designs, and capabilitie
         *   Dedicated IPv6 Netfilter firewall tables and chains with complex ingress filtering and ICMPv6 neighbor discovery rules.
         *   Dual-stack DNS forwarder lookup logic and reverse mapping handlers (`ip6.arpa`).
     *   Focusing strictly on IPv4 allows the entire appliance (PID 1, network supervisors, sandboxed workers, Netfilter firewall, and storage management) to remain compact, deterministic, easily auditable, and free of multi-protocol complexity.
+    *   Because the firewall ruleset is IPv4-only, boot images pass `ipv6.disable=1` on the kernel command line so the kernel IPv6/ICMPv6/NDP/SLAAC stack is completely disabled and never exposed unfiltered on WAN.
 
