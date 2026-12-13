@@ -13,7 +13,10 @@ use pnet::packet::ipv4::Ipv4Packet;
 use pnet::packet::udp::UdpPacket;
 use pnet::util::MacAddr;
 use rtnetlink::packet_route::link::LinkAttribute;
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule,
+};
 use serde::Deserialize;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::BTreeMap;
@@ -441,6 +444,19 @@ pub fn is_valid_ntp_server_ip(ip: Ipv4Addr) -> bool {
         && !ip.is_documentation()
 }
 
+const SECCOMP_MMAP_PROT_ARG_IDX: u8 = 2;
+const SECCOMP_MPROTECT_PROT_ARG_IDX: u8 = 2;
+const SECCOMP_PRCTL_OPTION_ARG_IDX: u8 = 0;
+
+const ALLOWED_PRCTL_OPTIONS: &[libc::c_int] = &[
+    libc::PR_GET_NAME,
+    libc::PR_SET_NAME,
+    libc::PR_GET_DUMPABLE,
+    libc::PR_GET_TIMERSLACK,
+    libc::PR_GET_NO_NEW_PRIVS,
+    libc::PR_GET_SECCOMP,
+];
+
 const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_read,
     libc::SYS_write,
@@ -473,15 +489,12 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_epoll_pwait,
     libc::SYS_eventfd2,
     libc::SYS_futex,
-    libc::SYS_mmap,
-    libc::SYS_mprotect,
     libc::SYS_munmap,
     libc::SYS_brk,
     libc::SYS_sched_yield,
     libc::SYS_madvise,
     libc::SYS_gettid,
     libc::SYS_set_robust_list,
-    libc::SYS_prctl,
     #[cfg(target_arch = "x86_64")]
     libc::SYS_arch_prctl,
     libc::SYS_clock_gettime,
@@ -509,26 +522,68 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_pipe2,
 ];
 
+fn build_no_exec_prot_rule(arg_idx: u8) -> Result<SeccompRule, std::io::Error> {
+    let cond = SeccompCondition::new(
+        arg_idx,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(libc::PROT_EXEC as u64),
+        0,
+    )
+    .map_err(std::io::Error::other)?;
+    SeccompRule::new(vec![cond]).map_err(std::io::Error::other)
+}
+
+fn build_allowed_prctl_rules() -> Result<Vec<SeccompRule>, std::io::Error> {
+    ALLOWED_PRCTL_OPTIONS
+        .iter()
+        .map(|&opt| {
+            let cond = SeccompCondition::new(
+                SECCOMP_PRCTL_OPTION_ARG_IDX,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                opt as u64,
+            )
+            .map_err(std::io::Error::other)?;
+            SeccompRule::new(vec![cond]).map_err(std::io::Error::other)
+        })
+        .collect()
+}
+
 #[allow(clippy::useless_conversion)]
-pub fn apply_seccomp() -> Result<(), std::io::Error> {
-    let mut rules = BTreeMap::new();
+pub fn build_seccomp_program() -> Result<BpfProgram, std::io::Error> {
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for &syscall in ALLOWED_SYSCALLS {
         rules.insert(i64::from(syscall), vec![]);
     }
 
+    // Disallow executable mappings (W^X / no-exec) on mmap and mprotect
+    rules.insert(
+        i64::from(libc::SYS_mmap),
+        vec![build_no_exec_prot_rule(SECCOMP_MMAP_PROT_ARG_IDX)?],
+    );
+    rules.insert(
+        i64::from(libc::SYS_mprotect),
+        vec![build_no_exec_prot_rule(SECCOMP_MPROTECT_PROT_ARG_IDX)?],
+    );
+    // Restrict prctl to read-only metadata and thread naming
+    rules.insert(i64::from(libc::SYS_prctl), build_allowed_prctl_rules()?);
+
     let filter = SeccompFilter::new(
         rules,
-        SeccompAction::Errno(libc::EPERM as u32), // mismatch returns EPERM (Operation not permitted)
-        SeccompAction::Allow,                     // match allows syscall
+        SeccompAction::KillProcess, // Immediately terminate on any sandbox violation (SIGSYS)
+        SeccompAction::Allow,       // Match allows syscall
         std::env::consts::ARCH
             .try_into()
             .map_err(std::io::Error::other)?,
     )
     .map_err(std::io::Error::other)?;
 
-    let prog: BpfProgram = filter.try_into().map_err(std::io::Error::other)?;
-    seccompiler::apply_filter_all_threads(&prog).map_err(std::io::Error::other)?;
+    filter.try_into().map_err(std::io::Error::other)
+}
 
+pub fn apply_seccomp() -> Result<(), std::io::Error> {
+    let prog = build_seccomp_program()?;
+    seccompiler::apply_filter_all_threads(&prog).map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -1003,33 +1058,130 @@ mod tests {
         assert!(!is_valid_ntp_server_ip(Ipv4Addr::new(192, 0, 2, 1))); // Documentation
     }
 
-    #[test]
-    fn test_apply_seccomp_returns_eperm_on_disallowed_syscall() {
+    fn run_in_seccomp_child<F: FnOnce()>(action: F) -> nix::sys::wait::WaitStatus {
+        // Compile the BPF program in the parent before fork so the child does no heap allocation.
+        let prog = build_seccomp_program().expect("seccomp BPF program compiles");
         match unsafe { nix::unistd::fork() } {
             Ok(nix::unistd::ForkResult::Child) => {
-                if apply_seccomp().is_err() {
-                    std::process::exit(1);
+                if seccompiler::apply_filter_all_threads(&prog).is_err() {
+                    unsafe { libc::_exit(1) };
                 }
-                let res = unsafe { libc::syscall(libc::SYS_ptrace, 0, 0, 0, 0) };
-                let err = std::io::Error::last_os_error();
-                if res == -1 && err.raw_os_error() == Some(libc::EPERM) {
-                    // Also verify UdpSocket::bind fails with PermissionDenied
-                    match std::net::UdpSocket::bind("127.0.0.1:0") {
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            std::process::exit(0);
-                        }
-                        _ => std::process::exit(3),
-                    }
-                } else {
-                    std::process::exit(2);
-                }
+                action();
+                unsafe { libc::_exit(0) };
             }
             Ok(nix::unistd::ForkResult::Parent { child }) => {
-                let status = nix::sys::wait::waitpid(child, None).expect("waitpid succeeds");
-                assert_eq!(status, nix::sys::wait::WaitStatus::Exited(child, 0));
+                nix::sys::wait::waitpid(child, None).expect("waitpid succeeds")
             }
             Err(e) => panic!("Fork failed: {}", e),
         }
+    }
+
+    #[test]
+    fn test_apply_seccomp_kills_process_on_disallowed_syscalls_and_args() {
+        use nix::sys::signal::Signal;
+        use nix::sys::wait::WaitStatus;
+
+        // 1. Disallowed syscall (ptrace) -> SIGSYS
+        let status = run_in_seccomp_child(|| {
+            unsafe { libc::syscall(libc::SYS_ptrace, 0, 0, 0, 0) };
+        });
+        assert!(
+            matches!(status, WaitStatus::Signaled(_, Signal::SIGSYS, _)),
+            "expected SIGSYS for SYS_ptrace, got {:?}",
+            status
+        );
+
+        // 2. Disallowed socket creation -> SIGSYS
+        let status = run_in_seccomp_child(|| {
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        });
+        assert!(
+            matches!(status, WaitStatus::Signaled(_, Signal::SIGSYS, _)),
+            "expected SIGSYS for SYS_socket, got {:?}",
+            status
+        );
+
+        // 3. Executable mmap (PROT_READ | PROT_EXEC) -> SIGSYS
+        let status = run_in_seccomp_child(|| unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+        });
+        assert!(
+            matches!(status, WaitStatus::Signaled(_, Signal::SIGSYS, _)),
+            "expected SIGSYS for executable mmap, got {:?}",
+            status
+        );
+
+        // 4. Executable mprotect (PROT_READ | PROT_EXEC) -> SIGSYS
+        let status = run_in_seccomp_child(|| {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                unsafe { libc::_exit(2) };
+            }
+            unsafe { libc::mprotect(ptr, 4096, libc::PROT_READ | libc::PROT_EXEC) };
+        });
+        assert!(
+            matches!(status, WaitStatus::Signaled(_, Signal::SIGSYS, _)),
+            "expected SIGSYS for executable mprotect, got {:?}",
+            status
+        );
+
+        // 5. Disallowed prctl option (PR_SET_DUMPABLE) -> SIGSYS
+        let status = run_in_seccomp_child(|| {
+            unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+        });
+        assert!(
+            matches!(status, WaitStatus::Signaled(_, Signal::SIGSYS, _)),
+            "expected SIGSYS for PR_SET_DUMPABLE, got {:?}",
+            status
+        );
+
+        // 6. Allowed non-exec mmap/mprotect and allowed prctl(PR_GET_NAME) -> clean exit 0
+        let status = run_in_seccomp_child(|| {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                unsafe { libc::_exit(3) };
+            }
+            if unsafe { libc::mprotect(ptr, 4096, libc::PROT_READ) } != 0 {
+                unsafe { libc::_exit(4) };
+            }
+            if unsafe { libc::munmap(ptr, 4096) } != 0 {
+                unsafe { libc::_exit(5) };
+            }
+            let mut name_buf = [0u8; 16];
+            if unsafe { libc::prctl(libc::PR_GET_NAME, name_buf.as_mut_ptr(), 0, 0, 0) } != 0 {
+                unsafe { libc::_exit(6) };
+            }
+        });
+        assert!(
+            matches!(status, WaitStatus::Exited(_, 0)),
+            "expected clean exit 0 for allowed mmap/mprotect/prctl, got {:?}",
+            status
+        );
     }
 
     #[test]
