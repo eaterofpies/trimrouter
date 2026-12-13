@@ -1,4 +1,7 @@
-use crate::logging::{LevelFilter, get_recent_logs, get_ring_buffer_len, subscribe_logs};
+use crate::logging::{
+    LevelFilter, MAX_RING_BUFFER_LINES, get_recent_logs, get_ring_buffer_len, parse_line_level,
+    subscribe_logs,
+};
 use crate::services::observability::html::{DASHBOARD_HTML, DASHBOARD_JS};
 use crate::services::observability::status::{
     LogsResponse, ObservabilityReceivers, StatusResponse, collect_status_response,
@@ -16,7 +19,7 @@ use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use log::{debug, warn};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
@@ -27,6 +30,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast::{self, Receiver as BroadcastReceiver, Sender as BroadcastSender};
 use tokio::sync::watch::{self, Receiver as WatchReceiver};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
@@ -45,6 +49,59 @@ pub const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const WORKER_LOG_BROADCAST_CAPACITY: usize = 128;
+
+pub struct WorkerLogStore {
+    ring: Mutex<VecDeque<String>>,
+    broadcaster: BroadcastSender<String>,
+}
+
+impl WorkerLogStore {
+    pub fn new() -> Self {
+        let (broadcaster, _) = broadcast::channel(WORKER_LOG_BROADCAST_CAPACITY);
+        Self {
+            ring: Mutex::new(VecDeque::with_capacity(MAX_RING_BUFFER_LINES)),
+            broadcaster,
+        }
+    }
+
+    pub fn push(&self, line: String) {
+        if let Ok(mut buf) = self.ring.lock() {
+            if buf.len() >= MAX_RING_BUFFER_LINES {
+                buf.pop_front();
+            }
+            buf.push_back(line.clone());
+        }
+        let _ = self.broadcaster.send(line);
+    }
+
+    pub fn recent(&self, max_lines: usize, min_level: Option<LevelFilter>) -> (usize, Vec<String>) {
+        let Ok(buf) = self.ring.lock() else {
+            return (0, Vec::new());
+        };
+        let total = buf.len();
+        let count = max_lines.min(MAX_RING_BUFFER_LINES);
+        let mut result: Vec<String> = buf
+            .iter()
+            .filter(|line| min_level.is_none_or(|filter| parse_line_level(line) <= filter))
+            .cloned()
+            .collect();
+        if result.len() > count {
+            result = result.split_off(result.len() - count);
+        }
+        (total, result)
+    }
+
+    pub fn subscribe(&self) -> BroadcastReceiver<String> {
+        self.broadcaster.subscribe()
+    }
+}
+
+impl Default for WorkerLogStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct HttpTimeouts {
@@ -232,10 +289,21 @@ impl axum::serve::Listener for LimitedTimeoutListener {
 }
 
 #[derive(Clone)]
+enum ObservabilityBackend {
+    InProcess {
+        lan_interface: String,
+        receivers: ObservabilityReceivers,
+    },
+    Worker {
+        status_rx: WatchReceiver<StatusResponse>,
+        log_store: Arc<WorkerLogStore>,
+    },
+}
+
+#[derive(Clone)]
 pub struct AppState {
-    pub lan_interface: String,
     pub lan_ip: String,
-    pub receivers: ObservabilityReceivers,
+    backend: ObservabilityBackend,
     pub sse_semaphore: Arc<Semaphore>,
     pub sse_ip_tracker: Arc<Mutex<HashMap<IpAddr, usize>>>,
     pub shutdown_rx: WatchReceiver<bool>,
@@ -430,6 +498,30 @@ impl HttpServer {
         )
     }
 
+    pub fn from_worker_state(
+        listener: TcpListener,
+        lan_ip: String,
+        status_rx: WatchReceiver<StatusResponse>,
+        log_store: Arc<WorkerLogStore>,
+    ) -> Self {
+        let (_dummy_tx, dummy_shutdown_rx) = watch::channel(false);
+        let state = AppState {
+            lan_ip,
+            backend: ObservabilityBackend::Worker {
+                status_rx,
+                log_store,
+            },
+            sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
+            sse_ip_tracker: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_rx: dummy_shutdown_rx,
+        };
+        Self {
+            listener,
+            state,
+            timeouts: HttpTimeouts::default(),
+        }
+    }
+
     fn with_timeouts(
         listener: TcpListener,
         lan_interface: String,
@@ -439,9 +531,11 @@ impl HttpServer {
     ) -> Self {
         let (_dummy_tx, dummy_shutdown_rx) = watch::channel(false);
         let state = AppState {
-            lan_interface,
             lan_ip,
-            receivers,
+            backend: ObservabilityBackend::InProcess {
+                lan_interface,
+                receivers,
+            },
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
             sse_ip_tracker: Arc::new(Mutex::new(HashMap::new())),
             shutdown_rx: dummy_shutdown_rx,
@@ -514,18 +608,34 @@ async fn handle_dashboard_js() -> impl IntoResponse {
 }
 
 async fn handle_status(State(state): State<AppState>) -> Json<StatusResponse> {
-    let status = collect_status_response(&state.receivers, &state.lan_interface, &state.lan_ip);
+    let status = match &state.backend {
+        ObservabilityBackend::InProcess {
+            lan_interface,
+            receivers,
+        } => collect_status_response(receivers, lan_interface, &state.lan_ip),
+        ObservabilityBackend::Worker { status_rx, .. } => status_rx.borrow().clone(),
+    };
     Json(status)
 }
 
-async fn handle_logs(Query(params): Query<LogsQueryParams>) -> Json<LogsResponse> {
+async fn handle_logs(
+    State(state): State<AppState>,
+    Query(params): Query<LogsQueryParams>,
+) -> Json<LogsResponse> {
     let lines_count = params
         .lines
         .unwrap_or(DEFAULT_LOG_LINES_COUNT)
         .min(MAX_LOG_LINES_COUNT);
     let level_filter = params.level.map(LevelFilter::from);
-    let lines = get_recent_logs(lines_count, level_filter);
-    let total_lines_available = get_ring_buffer_len();
+    let (total_lines_available, lines) = match &state.backend {
+        ObservabilityBackend::InProcess { .. } => (
+            get_ring_buffer_len(),
+            get_recent_logs(lines_count, level_filter),
+        ),
+        ObservabilityBackend::Worker { log_store, .. } => {
+            log_store.recent(lines_count, level_filter)
+        }
+    };
 
     Json(LogsResponse {
         total_lines_available,
@@ -592,7 +702,10 @@ async fn handle_logs_stream(
     };
 
     debug!("[observability] Client {client_ip} connected to SSE log stream");
-    let log_rx = subscribe_logs();
+    let log_rx = match &state.backend {
+        ObservabilityBackend::InProcess { .. } => subscribe_logs(),
+        ObservabilityBackend::Worker { log_store, .. } => log_store.subscribe(),
+    };
     let mut sse_shutdown_rx = state.shutdown_rx.clone();
     let shutdown_signal = async move {
         while !*sse_shutdown_rx.borrow_and_update() {

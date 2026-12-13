@@ -186,6 +186,14 @@ pub enum WorkerService {
         #[arg(value_parser = parse_cli_fd)]
         dns_tcp_listener_fd: CliFd,
     },
+    #[command(name = "observability")]
+    Observability {
+        #[arg(value_parser = parse_cli_fd)]
+        ipc_fd: CliFd,
+        #[arg(value_parser = parse_cli_fd)]
+        http_listener_fd: CliFd,
+        lan_ip: String,
+    },
 }
 
 impl WorkerService {
@@ -228,6 +236,17 @@ impl WorkerService {
                     dns_tcp_listener_fd.as_raw_fd().to_string(),
                 ]
             }
+            Self::Observability {
+                ipc_fd,
+                http_listener_fd,
+                lan_ip,
+            } => {
+                vec![
+                    ipc_fd.as_raw_fd().to_string(),
+                    http_listener_fd.as_raw_fd().to_string(),
+                    lan_ip.clone(),
+                ]
+            }
         }
     }
 
@@ -248,6 +267,11 @@ impl WorkerService {
                 dns_socket_fd.as_fd(),
                 dns_tcp_listener_fd.as_fd(),
             ],
+            Self::Observability {
+                ipc_fd,
+                http_listener_fd,
+                ..
+            } => vec![ipc_fd.as_fd(), http_listener_fd.as_fd()],
         }
     }
 }
@@ -382,7 +406,6 @@ mod tests {
         assert_eq!(dhcp_srv.child_fds().len(), 1);
 
         // DnsForwarder
-        let _ = (fd3, raw3);
         let dns = WorkerService::DnsForwarder {
             ipc_fd: CliFd(std::os::unix::net::UnixStream::pair().unwrap().0.into()),
             dns_socket_fd: fd2,
@@ -391,6 +414,16 @@ mod tests {
         assert_eq!(dns.child_fds().len(), 3);
         assert_eq!(dns.to_args()[1], raw2);
         assert_eq!(dns.to_args()[2], raw4);
+
+        // Observability
+        let obs = WorkerService::Observability {
+            ipc_fd: CliFd(std::os::unix::net::UnixStream::pair().unwrap().0.into()),
+            http_listener_fd: fd3,
+            lan_ip: "192.168.1.1/24".to_string(),
+        };
+        assert_eq!(obs.child_fds().len(), 2);
+        assert_eq!(obs.to_args()[1], raw3);
+        assert_eq!(obs.to_args()[2], "192.168.1.1/24");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use crate::cli::WorkerService;
 use crate::services::{
     DHCP_CLIENT_SERVICE_NAME, DHCP_SERVER_SERVICE_NAME, DNS_FORWARDER_SERVICE_NAME,
-    SNTP_CLIENT_SERVICE_NAME, dhcp_client, dhcp_server, dns_forwarder, sntp_client,
+    OBSERVABILITY_SERVICE_NAME, SNTP_CLIENT_SERVICE_NAME, dhcp_client, dhcp_server, dns_forwarder,
+    observability, sntp_client,
 };
 use log::error;
 use std::collections::HashSet;
@@ -72,6 +73,14 @@ fn dispatch_worker(service: WorkerService) -> Result<(), (&'static str, std::io:
             dns_tcp_listener_fd.into(),
         )
         .map_err(|e| (DNS_FORWARDER_SERVICE_NAME, e)),
+        WorkerService::Observability {
+            ipc_fd,
+            http_listener_fd,
+            lan_ip,
+        } => {
+            observability::run_observability_worker(ipc_fd.into(), http_listener_fd.into(), lan_ip)
+                .map_err(|e| (OBSERVABILITY_SERVICE_NAME, e))
+        }
     }
 }
 
@@ -134,6 +143,17 @@ mod tests {
         };
         assert_eq!(dhcp_srv.child_fds().len(), 1);
         assert_eq!(dhcp_srv.to_args().len(), 3);
+
+        // 5. Observability
+        let (s9, _s10) = std::os::unix::net::UnixStream::pair().unwrap();
+        let http_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let obs = WorkerService::Observability {
+            ipc_fd: CliFd(s9.into()),
+            http_listener_fd: CliFd(http_listener.into()),
+            lan_ip: "192.168.1.1/24".to_string(),
+        };
+        assert_eq!(obs.child_fds().len(), 2);
+        assert_eq!(obs.to_args().len(), 3);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::config::StaticLease;
+use crate::services::observability::StatusResponse;
 use pnet::util::MacAddr;
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
@@ -124,6 +125,18 @@ pub enum DnsWorkerToParentMsg {
         server: Ipv4Addr,
         query: Vec<u8>,
     },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum ObservabilityParentToWorkerMsg {
+    StatusSnapshot(Box<StatusResponse>),
+    LogBatch { lines: Vec<String> },
+    LogLine { line: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum ObservabilityWorkerToParentMsg {
+    Heartbeat,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -343,6 +356,27 @@ mod tests {
         child_sntp_ipc.send(&sntp_msg).await.unwrap();
         let received: SntpClientToParentMsg = parent_sntp_ipc.recv().await.unwrap().unwrap();
         assert_eq!(received, sntp_msg);
+
+        // 6. ObservabilityParentToWorkerMsg::LogBatch & LogLine
+        let (parent_obs_ipc, child_obs_fd) =
+            create_ipc_channel::<ObservabilityWorkerToParentMsg>().unwrap();
+        let child_obs_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_obs_fd).unwrap();
+
+        let batch_msg = ObservabilityParentToWorkerMsg::LogBatch {
+            lines: vec![
+                "[2026-12-13T19:00:00Z] [INFO] [init] boot ok\n".to_string(),
+                "[2026-12-13T19:00:01Z] [WARN] [net] test warn\n".to_string(),
+            ],
+        };
+        parent_obs_ipc.send(&batch_msg).await.unwrap();
+        assert_eq!(child_obs_ipc.recv().await.unwrap(), Some(batch_msg));
+
+        let line_msg = ObservabilityParentToWorkerMsg::LogLine {
+            line: "[2026-12-13T19:00:02Z] [ERROR] [test] err\n".to_string(),
+        };
+        parent_obs_ipc.send(&line_msg).await.unwrap();
+        assert_eq!(child_obs_ipc.recv().await.unwrap(), Some(line_msg));
 
         // 6. SntpClientToParentMsg::ResolveTimeServer
         let resolve_msg = SntpClientToParentMsg::ResolveTimeServer;

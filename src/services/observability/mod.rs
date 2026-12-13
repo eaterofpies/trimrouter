@@ -1,6 +1,7 @@
 pub mod html;
 pub mod server;
 pub mod status;
+pub mod worker;
 
 pub use html::{DASHBOARD_HTML, DASHBOARD_JS};
 pub use server::{HTTP_PORT, HttpServer, LogFilterParam};
@@ -8,25 +9,39 @@ pub use status::{
     ArpEntry, DEFAULT_LAN_INTERFACE, DEFAULT_WAN_INTERFACE, DhcpLeasesReceiver, DhcpLeasesSender,
     DnsStatsReceiver, DnsStatsSender, ObservabilityReceivers, SntpStatus, SntpStatusReceiver,
     SntpStatusSender, StatusResponse, WatchdogActiveReceiver, WatchdogActiveSender,
-    null_dhcp_leases_sender, null_dns_stats_sender, null_sntp_status_sender,
-    null_watchdog_active_sender,
+    collect_status_response, null_dhcp_leases_sender, null_dns_stats_sender,
+    null_sntp_status_sender, null_watchdog_active_sender,
 };
+pub use worker::run_observability_worker;
 
-use crate::services::supervisor::{Service, ServiceController, ServiceError};
-use log::{debug, info};
+use crate::cli::WorkerService;
+use crate::logging::{MAX_RING_BUFFER_LINES, get_recent_logs, subscribe_logs};
+use crate::services::ipc::{
+    IpcEndpoint, ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg, create_ipc_channel,
+};
+use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
+use crate::services::utils::terminate_worker;
+use log::{debug, error, info, warn};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use tokio::net::TcpListener;
+use std::io::Error as IoError;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch::Receiver;
+use tokio::task::JoinHandle;
 
 pub const OBSERVABILITY_SERVICE_NAME: &str = "observability";
 pub const TCP_LISTEN_BACKLOG: i32 = 128;
+const STATUS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
+const INITIAL_LOG_BATCH_SIZE: usize = 20;
+const MAX_IPC_LOG_LINE_BYTES: usize = 4096;
 
 pub struct ObservabilityService {
     lan_interface: String,
     lan_ip: String,
     receivers: ObservabilityReceivers,
     port: u16,
-    controller: ServiceController,
+    state: ExternalWorker,
 }
 
 impl ObservabilityService {
@@ -41,8 +56,12 @@ impl ObservabilityService {
             lan_ip,
             receivers,
             port,
-            controller: ServiceController::new(),
+            state: ExternalWorker::new(OBSERVABILITY_SERVICE_NAME),
         }
+    }
+
+    pub fn get_worker_pid(&self) -> u32 {
+        self.state.get_worker_pid()
     }
 }
 
@@ -89,74 +108,290 @@ fn configure_socket_binding(
     Ok(())
 }
 
-async fn create_bound_tcp_listener(
+fn create_bound_std_tcp_listener(
     lan_interface: &str,
     lan_ip: &str,
     port: u16,
-) -> Result<TcpListener, ServiceError> {
+) -> Result<StdTcpListener, ServiceError> {
     let socket =
         Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).map_err(ServiceError::Io)?;
-
     configure_socket_binding(&socket, lan_interface, lan_ip, port)?;
+    Ok(socket.into())
+}
 
-    let std_listener: std::net::TcpListener = socket.into();
-    TcpListener::from_std(std_listener).map_err(ServiceError::Io)
+fn truncate_log_line(mut line: String) -> String {
+    if line.len() <= MAX_IPC_LOG_LINE_BYTES {
+        return line;
+    }
+    let mut cut = MAX_IPC_LOG_LINE_BYTES;
+    while cut > 0 && !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    line.truncate(cut);
+    line
+}
+
+async fn push_status_snapshot(
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    receivers: &ObservabilityReceivers,
+    lan_interface: &str,
+    lan_ip: &str,
+) -> Result<(), IoError> {
+    let status = collect_status_response(receivers, lan_interface, lan_ip);
+    ipc.send(&ObservabilityParentToWorkerMsg::StatusSnapshot(Box::new(
+        status,
+    )))
+    .await
+}
+
+async fn push_initial_logs(
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+) -> Result<(), IoError> {
+    let recent = get_recent_logs(MAX_RING_BUFFER_LINES, None);
+    for chunk in recent.chunks(INITIAL_LOG_BATCH_SIZE) {
+        let lines = chunk
+            .iter()
+            .cloned()
+            .map(truncate_log_line)
+            .collect::<Vec<_>>();
+        ipc.send(&ObservabilityParentToWorkerMsg::LogBatch { lines })
+            .await?;
+    }
+    Ok(())
+}
+
+struct ObservabilityMonitorParams {
+    child_pid: u32,
+    lan_interface: String,
+    lan_ip: String,
+    receivers: ObservabilityReceivers,
+    shutdown_rx: Receiver<bool>,
+}
+
+async fn run_parent_observability_monitor(
+    ipc: IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    mut params: ObservabilityMonitorParams,
+) {
+    info!(
+        "[observability-parent] Supervising observability worker (PID {})",
+        params.child_pid
+    );
+
+    // Subscribe to live logs BEFORE reading the initial ring-buffer snapshot so no line is missed.
+    let mut log_rx = subscribe_logs();
+
+    if let Err(e) = push_status_snapshot(
+        &ipc,
+        &params.receivers,
+        &params.lan_interface,
+        &params.lan_ip,
+    )
+    .await
+    {
+        error!(
+            "[observability-parent] Failed to send initial status snapshot: {}",
+            e
+        );
+        drop(ipc);
+        terminate_worker(params.child_pid).await;
+        return;
+    }
+
+    if let Err(e) = push_initial_logs(&ipc).await {
+        warn!(
+            "[observability-parent] Failed to send initial log history: {}",
+            e
+        );
+    }
+
+    let mut status_timer = tokio::time::interval(STATUS_PUSH_INTERVAL);
+    status_timer.tick().await;
+
+    while !*params.shutdown_rx.borrow() {
+        tokio::select! {
+            _ = params.shutdown_rx.changed() => break,
+            _ = status_timer.tick() => {
+                if let Err(e) = push_status_snapshot(
+                    &ipc,
+                    &params.receivers,
+                    &params.lan_interface,
+                    &params.lan_ip,
+                )
+                .await
+                {
+                    warn!("[observability-parent] Failed to push status snapshot: {}", e);
+                    break;
+                }
+            }
+            res = params.receivers.wan_lease.changed() => {
+                if res.is_ok()
+                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                {
+                    break;
+                }
+            }
+            res = params.receivers.dhcp_leases.changed() => {
+                if res.is_ok()
+                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                {
+                    break;
+                }
+            }
+            res = params.receivers.sntp_status.changed() => {
+                if res.is_ok()
+                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                {
+                    break;
+                }
+            }
+            res = params.receivers.watchdog_active.changed() => {
+                if res.is_ok()
+                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                {
+                    break;
+                }
+            }
+            log_res = log_rx.recv() => {
+                match log_res {
+                    Ok(line) => {
+                        let msg = ObservabilityParentToWorkerMsg::LogLine {
+                            line: truncate_log_line(line),
+                        };
+                        if let Err(e) = ipc.send(&msg).await {
+                            warn!("[observability-parent] Failed to forward log line: {}", e);
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            ipc_res = ipc.recv() => {
+                match ipc_res {
+                    Ok(Some(ObservabilityWorkerToParentMsg::Heartbeat)) => {}
+                    Ok(None) | Err(_) => {
+                        info!("[observability-parent] Worker closed IPC. Shutting down monitor.");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(ipc);
+    terminate_worker(params.child_pid).await;
+    info!("[observability] Observability service stopped.");
+}
+
+fn setup_observability_attempt(
+    lan_interface: &str,
+    lan_ip: &str,
+    port: u16,
+) -> Result<(WorkerService, IpcEndpoint<ObservabilityWorkerToParentMsg>), ServiceError> {
+    let listener = create_bound_std_tcp_listener(lan_interface, lan_ip, port)?;
+    let bind_addr = listener.local_addr().map_err(ServiceError::Io)?;
+    let (parent_ipc, child_ipc) = create_ipc_channel()?;
+
+    info!(
+        "[observability] Observability service listening on {} (interface: {})",
+        bind_addr, lan_interface
+    );
+
+    Ok((
+        WorkerService::Observability {
+            ipc_fd: child_ipc.into(),
+            http_listener_fd: listener.into(),
+            lan_ip: lan_ip.to_string(),
+        },
+        parent_ipc,
+    ))
+}
+
+fn start_parent_observability_monitor(
+    parent_ipc: IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    params: ObservabilityMonitorParams,
+) -> Result<JoinHandle<()>, ServiceError> {
+    Ok(tokio::spawn(run_parent_observability_monitor(
+        parent_ipc, params,
+    )))
 }
 
 impl Service for ObservabilityService {
     async fn start(&mut self) -> Result<(), ServiceError> {
-        let listener =
-            create_bound_tcp_listener(&self.lan_interface, &self.lan_ip, self.port).await?;
-        let bind_addr = listener.local_addr().map_err(ServiceError::Io)?;
-
-        info!(
-            "[observability] Observability service listening on {} (interface: {})",
-            bind_addr, self.lan_interface
-        );
-
         let lan_interface = self.lan_interface.clone();
         let lan_ip = self.lan_ip.clone();
+        let port = self.port;
+        let setup_iface = lan_interface.clone();
+        let setup_ip = lan_ip.clone();
         let receivers = self.receivers.clone();
 
-        self.controller.start(|shutdown_rx| async move {
-            let server = HttpServer::new(listener, lan_interface, lan_ip, receivers);
-            server.run(shutdown_rx).await;
-            info!("[observability] Observability service stopped.");
-        })
+        self.state.start_supervised(
+            move || setup_observability_attempt(&setup_iface, &setup_ip, port),
+            move |parent_ipc, child_pid, shutdown_rx| {
+                let params = ObservabilityMonitorParams {
+                    child_pid,
+                    lan_interface: lan_interface.clone(),
+                    lan_ip: lan_ip.clone(),
+                    receivers: receivers.clone(),
+                    shutdown_rx,
+                };
+                start_parent_observability_monitor(parent_ipc, params)
+            },
+        )
     }
 
     async fn stop(&mut self) -> Result<(), ServiceError> {
-        self.controller.stop().await
+        self.state.stop().await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::sync::watch;
 
     #[tokio::test]
-    async fn test_observability_service_lifecycle() {
-        let (_lease_tx, lease_rx) = watch::channel(crate::services::WanLease::default());
-        let (_dhcp_tx, dhcp_rx) = watch::channel(Vec::new());
-        let (_dns_tx, dns_rx) = watch::channel(crate::services::ipc::DnsStatsInfo::default());
-        let (_sntp_tx, sntp_rx) = watch::channel(SntpStatus::default());
-        let (_watchdog_tx, watchdog_rx) = watch::channel(false);
-
-        let receivers =
-            ObservabilityReceivers::new(lease_rx, dhcp_rx, dns_rx, sntp_rx, watchdog_rx);
-
-        let mut svc = ObservabilityService::new(
+    async fn test_observability_service_initial_pid_and_setup_attempt() {
+        let svc = ObservabilityService::new(
             String::new(),
             "127.0.0.1/32".to_string(),
-            receivers,
-            0, // Bind to random ephemeral port on loopback for host testing
+            ObservabilityReceivers::default(),
+            0,
         );
+        assert_eq!(svc.get_worker_pid(), 0);
 
-        assert!(svc.start().await.is_ok());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(svc.stop().await.is_ok());
+        let (worker_service, _parent_ipc) =
+            setup_observability_attempt("", "127.0.0.1/32", 0).unwrap();
+        assert_eq!(worker_service.child_fds().len(), 2);
+        assert_eq!(worker_service.to_args().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_push_status_snapshot_and_truncate_log_line() {
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<ObservabilityWorkerToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+
+        let (_lease_tx, lease_rx) = watch::channel(crate::services::WanLease::default());
+        let receivers = ObservabilityReceivers::from_wan_lease(lease_rx);
+        push_status_snapshot(&parent_ipc, &receivers, "lan", "192.168.1.1/24")
+            .await
+            .unwrap();
+
+        match child_ipc.recv().await.unwrap() {
+            Some(ObservabilityParentToWorkerMsg::StatusSnapshot(status)) => {
+                assert_eq!(status.network.lan.ip, "192.168.1.1");
+                assert_eq!(status.network.lan.prefix_len, 24);
+            }
+            other => panic!("Unexpected IPC message: {:?}", other),
+        }
+
+        // Verify UTF-8 safe truncation on oversized log line
+        let oversized = "é".repeat(MAX_IPC_LOG_LINE_BYTES);
+        let truncated = truncate_log_line(oversized);
+        assert!(truncated.len() <= MAX_IPC_LOG_LINE_BYTES);
+        assert!(truncated.is_char_boundary(truncated.len()));
     }
 
     #[test]
@@ -171,10 +406,10 @@ mod tests {
         assert!(resolve_bind_socket_addr("", 80).is_err());
     }
 
-    #[tokio::test]
-    async fn test_observability_bind_does_not_fallback_to_wildcard() {
+    #[test]
+    fn test_observability_bind_does_not_fallback_to_wildcard() {
         // 198.51.100.1 (TEST-NET-2) is not assigned on the host; binding must fail instead of falling back to 0.0.0.0
-        let res = create_bound_tcp_listener("", "198.51.100.1/24", 0).await;
+        let res = create_bound_std_tcp_listener("", "198.51.100.1/24", 0);
         assert!(res.is_err());
     }
 }
