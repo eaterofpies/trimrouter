@@ -81,9 +81,9 @@ stage_boot_payloads() {
             fi
 
             if [ "$MODE" = "test" ]; then
-                DEFAULT_CMDLINE="console=tty0 console=ttyS0,115200 loglevel=7 panic=1 net.ifnames=0"
+                DEFAULT_CMDLINE="console=tty0 console=ttyS0,115200 loglevel=7 panic=1 net.ifnames=0 ipv6.disable=1"
             else
-                DEFAULT_CMDLINE="console=ttyS0,115200 console=tty0 loglevel=7 panic=1 net.ifnames=0"
+                DEFAULT_CMDLINE="console=ttyS0,115200 console=tty0 loglevel=7 panic=1 net.ifnames=0 ipv6.disable=1"
             fi
             CMDLINE="${TRIMROUTER_CMDLINE:-$DEFAULT_CMDLINE}"
 
@@ -152,7 +152,7 @@ stage_boot_payloads() {
             fi
 
             echo -e "${CONFIG_TXT}" > "$BOOT_DIR/config.txt"
-            echo "console=serial0,115200 console=tty1 root=/dev/ram0 rdinit=/init quiet panic=-1 net.ifnames=0" > "$BOOT_DIR/cmdline.txt"
+            echo "console=serial0,115200 console=tty1 root=/dev/ram0 rdinit=/init quiet panic=-1 net.ifnames=0 ipv6.disable=1" > "$BOOT_DIR/cmdline.txt"
 
             if [ -f "$MODULES" ]; then
                 cp "$MODULES" "$BOOT_DIR/modules.erofs"
