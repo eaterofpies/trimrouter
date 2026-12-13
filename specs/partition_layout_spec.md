@@ -66,6 +66,7 @@ The FAT32 boot partition stores all files required for kernel boot and system st
 | Path in Partition | Source | Description |
 | :--- | :--- | :--- |
 | `/EFI/BOOT/BOOTX64.EFI` | Assembled by `objcopy` with dynamic page-aligned VMAs | Unified Kernel Image (UKI) bundling `systemd-boot` EFI stub, Linux kernel (`vmlinuz`), `initramfs.cpio.gz`, and kernel command line |
+| `/cmdline.txt` | Generated at build time | Copy of the kernel command line embedded in the UKI |
 | `/config/trimrouter.toml` | `config/trimrouter.toml` (or `TRIMROUTER_CONFIG` override) | Router TOML configuration file |
 | `/modules.erofs` | `target/x86_64/modules.erofs` | Read-only EROFS compressed image containing the full kernel module tree |
 
@@ -192,14 +193,14 @@ If the log partition fails to mount (e.g., filesystem corruption), `trimrouter` 
 Both partitions are mounted as part of the ordered PID 1 startup sequence, after virtual filesystems are up (so `/dev` is populated) and before configuration is loaded:
 
 ```
-1. mount_virtual_filesystems()          → /proc, /sys, /dev (devtmpfs), /run (tmpfs)
+1. mount_virtual_filesystems()          → /proc, /sys, /dev (devtmpfs), /run (tmpfs), /tmp (tmpfs)
 2. trigger_uevents()                    → early hardware coldplug discovery
 3. load_required_modules()              → early crypto, filesystem & netfilter modules
 4. wait_for_boot_partition()            → scans labels and returns when TRIMROUTER is found
 5. ensure_log_partition_in_mbr()        → updates MBR and re-reads partition table if needed
 6. mount_boot_partition()               → mounts /boot (vfat, read-only)
 7. activate_boot_modules()              → mounts /boot/modules.erofs over /lib/modules & triggers coldplug uevents
-8. setup_log_partition()                 → mounts /var/log (formats FAT32 first if mount fails)
+8. setup_log_partition()                → mounts /var/log (formats FAT32 only on EINVAL with no valid FAT boot sector)
 9. configure_network()                  → interfaces, NAT, services
    └─ for each worker spawn:
       open log file                     → /var/log/system.log (append mode)
@@ -222,8 +223,8 @@ The creation step runs when partition 2 does **not** exist on the parent disk id
 
 The creation sequence executes synchronously, after the boot partition is mounted but before any services start:
 
-1. **Write MBR partition 2 entry**: Use the `mbrman` crate to parse the existing MBR, insert a new FAT32 LBA partition entry (`type 0x0C`) starting at sector `247808` (121 MiB ÷ 512 bytes/sector) and extending to the last usable sector of the disk. Write the updated MBR back to disk and issue `BLKRRPART` to instruct the kernel to re-read the updated partition table.
-2. **Format as FAT32**: Attempt to mount the partition. If the mount fails (e.g. `EINVAL` on an unformatted device), format it as FAT32 using the `fatfs` crate, then retry the mount. The partition is created at its full final size so no later resize step is ever needed.
+1. **Write MBR partition 2 entry**: Use the `mbrman` crate to parse the existing MBR, reject GPT protective MBRs (`0xEE`), verify slot 2 is empty and non-overlapping with slots 3–4, validate that remaining disk capacity meets the minimum FAT32 size (`32 MiB`), insert a new FAT32 LBA partition entry (`type 0x0C`) starting at the 1 MiB-aligned LBA immediately after Partition 1 (sector `491520`, i.e., `240 MiB`) extending to the last usable sector of the disk, write the updated MBR back to disk, and issue `BLKRRPART` to instruct the kernel to re-read the partition table.
+2. **Format as FAT32**: Attempt to mount the partition. Only if mounting fails with `EINVAL` **and** probing the partition finds no existing valid FAT boot sector, format it as FAT32 using the `fatfs` crate and retry the mount. Any other mount failure (e.g., `EIO`, `EBUSY`, missing driver) degrades safely to console-only logging without destroying existing data. The partition is created at its full final size so no later resize step is ever needed.
 3. **Mount**: Mount the newly formatted partition read-write at `/var/log`.
 
 > [!IMPORTANT]

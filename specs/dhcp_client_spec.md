@@ -16,12 +16,10 @@ Because the WAN interface does not have an IP address assigned during initial co
     *   **Ethernet Header**: Extracts source and destination MACs; validates frame types.
     *   **IPv4 & UDP Headers**: Extracts source and destination IPs and ports; validates UDP ports 67/68.
     *   **DHCP Payload & Response Filtering**: Decodes the DHCP message and options, matching against the client MAC address and active transaction ID (`xid`) to filter out unrelated WAN traffic.
-*   **Constrained Outbound Requests & Parent Encoding**: The unprivileged worker does not construct or emit raw packet bytes. Instead, it sends strongly typed semantic domain requests over IPC (`SendDiscover`, `SendRequest`). The privileged parent performs the full packet encoding and transmission:
-    *   **DHCP Message Construction**: Builds the DHCP payload including required options (Parameter Request List, Requested IP, Server Identifier).
-    *   **UDP Header**: Encapsulates source port 68 (DHCP client) and destination port 67 (DHCP server).
-    *   **IPv4 Header**: Sets source IP to `0.0.0.0` (or currently leased IP during unicast renewal) and destination IP to `255.255.255.255` (or unicast server IP during renewal).
-    *   **Ethernet Header**: Sets source MAC to the WAN interface hardware address and destination MAC to broadcast (`FF:FF:FF:FF:FF:FF`) or server unicast MAC.
-    *   **Checksum & Transmit**: Computes IP and UDP checksums and writes the frame directly to the WAN raw packet socket.
+*   **Constrained Outbound Requests & Parent Encoding**: The unprivileged worker does not construct or emit raw packet bytes. Instead, it sends strongly typed semantic domain requests over IPC (`SendDiscover`, `SendRequest`). The privileged parent performs packet encoding and transmission:
+    *   **DHCP Message Construction**: Builds the DHCP payload including Parameter Request List (Option 55), Requested IP (Option 50), and Server Identifier (Option 54) as appropriate for the phase.
+    *   **Broadcast Phases (DISCOVER / REQUEST / REBINDING)**: Encapsulates UDP (`68 -> 67`), IPv4 (`0.0.0.0 -> 255.255.255.255`), and Ethernet (`wan_mac -> FF:FF:FF:FF:FF:FF`) with IP/UDP checksums and transmits directly over the WAN `AF_PACKET` raw socket.
+    *   **Unicast Renewal (RENEWING)**: Sends the `DHCPREQUEST` over a routed UDP socket (`UdpSocket::connect` to `server_ip:67` bound to the leased WAN IP) so renewals work cleanly across Layer-3 DHCP relays as well as on-link servers.
 
 ---
 
@@ -83,17 +81,20 @@ stateDiagram-v2
 The client requests and parses the following standard DHCP options:
 *   **Subnet Mask** (Option 1): Used to compute the local subnet boundary.
 *   **Router / Default Gateway** (Option 3): The gateway IP to route all external traffic.
-*   **DNS Servers** (Option 6): List of upstream DNS resolver IPs.
+*   **DNS Servers** (Option 6): List of upstream DNS resolver IPs (validated by parent with `is_valid_upstream_resolver`).
 *   **IP Address Lease Time** (Option 51): Duration of the lease in seconds.
 *   **DHCP Message Type** (Option 53): Identifies the packet type (Discover, Offer, Request, Ack, Nak).
 *   **Server Identifier** (Option 54): Server IP address to target for renewals and requests.
+*   **Parameter Request List** (Option 55): Sent in `DHCPDISCOVER` and `DHCPREQUEST` requesting Options 1, 3, 6, 51, 58, and 59.
+*   **Renewal (T1, Option 58) & Rebinding (T2, Option 59)**: Honored when valid (`0 < T1 < T2 < lease_time`); otherwise defaulted to `50%` and `87.5%` of lease duration.
 
 ---
 
 ## 4. Failure Recovery & Robustness
 
-*   **Socket Reinitialization**: If the raw socket encounters persistent read/write errors, the parent supervisor tears down the socket, waits 5 seconds (`SOCKET_RESTART_DELAY_SECS`), and rebinds a new socket on the WAN interface.
-*   **Off-Subnet Gateway Protection**: Validates that any offered gateway IP is non-zero, non-broadcast, and contained within the leased subnet before configuring netlink default routes.
+*   **Raw-Socket Error Backoff**: If the parent's `AF_PACKET` raw socket returns persistent receive errors (such as `ENETDOWN` or `ENODEV`), the parent applies non-blocking bounded exponential backoff (`50ms`–`500ms`) via `RawSocketErrorBackoff` so IPC and shutdown handling remain responsive without spinning CPU.
+*   **Continuous Watchdog Heartbeats**: The worker emits periodic IPC heartbeats inside `wait_for_offer`, `wait_for_ack`, and `BOUND` sleep loops so long discovery backoffs or renewal intervals never starve the 30-second hardware watchdog window.
+*   **Off-Subnet Gateway & Resolver Protection**: Validates that any offered gateway IP is non-zero, non-broadcast, non-network, distinct from the leased IP, and contained within the leased subnet (with RFC 3021 `/31` point-to-point support), and filters offered DNS servers against loopback/unspecified/broadcast/multicast/link-local ranges before applying.
 *   **RFC 2131 Renewal Scaling**: Retransmission intervals during renewal and rebinding wait half the remaining time down to 60s for standard leases (`(remaining / 2).max(60)`), and scale dynamically for sub-minute leases (`(remaining / 2).max(1)`).
 *   **Unrecoverable Lease Expiry**: To prevent routing blackholes, if the lease expires during rebinding, the client immediately deletes the IP address and the default gateway route from the WAN interface before restarting discovery.
 *   **LAN/WAN Subnet Overlap Handling**: Subnet conflicts and overlaps between WAN and LAN subnets are managed reactively by the dedicated LAN Manager service.

@@ -89,7 +89,7 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
 * **Purpose**: Fetches the recent log history from the in-memory ring buffer.
 * **Query Parameters**:
   * `lines` *(optional, integer, default: `100`, max: `500`)*: Number of recent log lines to retrieve.
-  * `level` *(optional, string: `"error"`, `"warn"`, `"info"`, `"debug"`)*: Minimum severity filter.
+  * `level` *(optional, string: `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`)*: Minimum severity filter (parsed from the structured `[LEVEL]` tag).
 * **Response Format**: Defined by the `LogsResponse` struct in [`src/services/observability/status.rs`](../src/services/observability/status.rs) containing:
   * **`total_lines_available`**: Total count of log lines currently retained in the in-memory ring buffer.
   * **`lines`**: Array of formatted log string entries matching query constraints.
@@ -150,14 +150,15 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
      * `Referrer-Policy: no-referrer`
 4. **DOM Construction & XSS Prevention**:
    * Dynamic fields rendered into the dashboard DOM (such as DHCP hostnames, IP addresses, MAC addresses, and log message payloads) are constructed exclusively via `document.createElement` and `.textContent` (no `innerHTML` sinks or inline `onclick` handlers), with log-level CSS classes restricted to a strict allowlist (`INFO`, `WARN`, `ERROR`, `DEBUG`, `TRACE`).
-5. **Connection & Concurrency Limits**:
-   * **Maximum Concurrent HTTP Connections**: 16.
+5. **Connection, Timeout & Concurrency Limits**:
+   * **Maximum Concurrent TCP Connections**: 32.
+   * **Maximum Concurrent HTTP Requests**: 16.
    * **Maximum Global Concurrent Live Log Streams (SSE)**: 4.
    * **Maximum Concurrent Live Log Streams per Client IP**: 2.
-   * Requests exceeding these concurrency thresholds receive `HTTP 429 Too Many Requests` or are closed cleanly to preserve memory.
-6. **No Request Body Processing**:
+   * **Slowloris & Idle Protection**: Enforces a 10-second HTTP header read timeout, 30-second idle timeout, and 10-second write timeout per connection; active SSE streams exit immediately on `shutdown_rx` for clean worker stop.
+   * Requests exceeding concurrency thresholds receive `HTTP 429 Too Many Requests` or are closed cleanly to preserve memory.
+6. **Strictly Read-Only (`GET` Only)**:
    * The server rejects all methods other than `GET` with `HTTP 405 Method Not Allowed`.
-   * The server ignores or rejects incoming request payloads exceeding 1 KiB to eliminate buffer bloat and payload injection risks.
 7. **Privacy Isolation**:
    * The DNS forwarder exposes **aggregate statistics only** (total queries, hit/miss ratios, rate-limit drops).
    * Per-client domain names and visited websites are **never** tracked, buffered, or exposed.

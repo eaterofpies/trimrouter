@@ -15,17 +15,17 @@ It manages virtual filesystems, signal forwarding, orphan reaping, and launches 
 
 ## Key Features
 
-- **Init Process (PID 1)**: Mounts virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`), reaps orphaned processes, handles termination signals, integrates with hardware watchdog timers (`/dev/watchdog`) with asynchronous health checks, and monitors ACPI power button events to gracefully power down the virtual machine.
+- **Init Process (PID 1)**: Mounts virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`, `/tmp`), reaps orphaned processes, handles termination signals, integrates with hardware watchdog timers (`/dev/watchdog`) with asynchronous health checks, and monitors ACPI power button events to gracefully power down the virtual machine.
 - **Kernel Module Autoloading**: Bundles a built-in `modprobe` emulator; listens for `NETLINK_KOBJECT_UEVENT` broadcasts and automatically loads required kernel modules at startup and on device hotplug, with no external `modprobe` binary required.
 - **Dynamic Interface Lifecycle**: Monitors Linux kernel Netlink multicast link events to hotplug interfaces, rename them dynamically by MAC, configure IP addresses, and orchestrate service lifecycles.
 - **Kernel-Space NAT & Routing**: Interacts directly with the Linux kernel using Netlink sockets (`NETLINK_ROUTE` and `NETLINK_NETFILTER`) to manage interface states, IP assignments, default routes, Source NAT (Masquerading), and Destination NAT (Inbound Port Forwarding).
-- **Stateful Firewall**: Implements an `nftables` input filter chain that drops all unsolicited incoming traffic on the WAN interface by default, while supporting declarative port forwarding rules to LAN destinations.
+- **Stateful Firewall**: Implements atomic `nftables` `filter_input` and `filter_forward` chains that drop all unsolicited incoming and forwarded traffic from the WAN interface by default, while supporting declarative port forwarding rules to LAN destinations.
 - **Embedded Network Services**:
   - **DHCP Client (WAN)**: Handles dynamic leases and unicast renewals on the WAN interface, isolated in a sandboxed worker communicating with the parent raw socket router over IPC.
   - **DHCP Server (LAN)**: Manages LAN lease allocations, address conflicts, and static reservations via sandboxed worker IPC, with raw packet I/O and frame encoding handled by the parent supervisor.
-  - **DNS Forwarder/Proxy (LAN)**: Accepts inbound queries over both UDP and TCP (RFC 7766), resolves local split-horizon hostnames (`.lan`), serves cached records at wire speed, enforces per-client token-bucket rate limiting on upstream queries, and forwards uncached requests to WAN DNS resolvers with transaction ID randomization and spoofing defense.
-  - **NTP Client (SNTP)**: Periodically synchronizes the router system time from time.google.com.
-  - **Web Dashboard & Observability (LAN)**: Always-on, read-only HTTP status dashboard on port 80 of the LAN gateway (`http://router.lan`), providing a single-page HTML/CSS/JS interface, JSON status inspection API (`/api/status`), recent logs (`/api/logs`), and real-time log streaming via Server-Sent Events (`/api/logs/stream`).
+  - **DNS Forwarder/Proxy (LAN)**: Accepts inbound queries over both UDP and TCP (RFC 7766), resolves local split-horizon hostnames (`.lan`), serves cached records at wire speed, enforces per-client token-bucket rate limiting, and delegates upstream UDP/TCP queries through the parent supervisor with ephemeral port randomization (RFC 5452) and spoofing defense.
+  - **NTP Client (SNTP)**: Periodically synchronizes the router system time from `time.google.com`.
+  - **Web Dashboard & Observability (LAN)**: Always-on, read-only HTTP status dashboard running in a sandboxed worker on port 80 of the LAN gateway (`http://router.lan`), providing a single-page HTML/CSS/JS interface with real-time aggregate and per-core CPU graphs, JSON status inspection API (`/api/status`), recent logs (`/api/logs`), and real-time log streaming via Server-Sent Events (`/api/logs/stream`).
 
 ---
 
@@ -37,7 +37,7 @@ You need a Rust toolchain and the target `x86_64-unknown-linux-musl` installed:
 ```bash
 rustup target add x86_64-unknown-linux-musl
 ```
-You will also need `cpio`, `qemu-system-x86_64`, `parted`, `mtools`, `binutils`, `systemd-boot-efi`, `ovmf`, `erofs-utils` (for `mkfs.erofs`), and `make`.
+You will also need `cpio`, `qemu-system-x86_64`, `parted`, `mtools`, `binutils`, `systemd-boot-efi`, `ovmf`, `erofs-utils` (for `mkfs.erofs`), `zstd`, and `make`.
 
 ### Building and Packaging
 
@@ -48,7 +48,7 @@ make
 This generates the bootable raw VM disk image at `target/x86_64/trimrouter.img` (which bundles the Unified Kernel Image `EFI/BOOT/BOOTX64.EFI` containing the kernel, initramfs, and `trimrouter` binary, plus the full kernel module tree in `modules.erofs`).
 
 #### Upgrade Archive
-Build a `.tar.xz` upgrade archive containing all boot partition payloads except `config/trimrouter.toml` (supported for `x86_64`, `arm64`, and `armhf`):
+Build a `.tar.xz` upgrade archive containing all boot partition payloads except `config/trimrouter.toml` (supported for `x86_64` and `arm64`):
 ```bash
 make upgrade-x86_64
 ```
@@ -81,7 +81,7 @@ prefix_length = 24                   # Optional shared prefix length (default: 2
 [logging]
 # Optional maximum size for active log before rotation in MiB (default: 100)
 max_log_size_mb = 100
-# Optional log level filter: "error", "warn", "info", "debug", "trace" (default: "info")
+# Optional log level filter: "off", "error", "warn", "info", "debug", "trace" (default: "info")
 level = "info"
 
 # Optional static DHCP lease reservations by MAC address
@@ -159,6 +159,6 @@ qemu-system-aarch64 \
     -netdev user,id=wan0 \
     -device virtio-net-pci,netdev=lan0,mac=52:54:00:12:34:57 \
     -netdev user,id=lan0 \
-    -append "console=ttyAMA0 root=/dev/ram0 rdinit=/init quiet net.ifnames=0" \
+    -append "console=ttyAMA0,115200 root=/dev/ram0 rdinit=/init quiet net.ifnames=0 ipv6.disable=1" \
     -nographic
 ```

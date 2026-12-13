@@ -17,12 +17,12 @@ As an immutable, unattended embedded appliance running as PID 1, `trimrouter` mu
 │ - Ticks cleanup/event loop      │──┐ (IPC DnsWorkerToParentMsg::Heartbeat)
 └─────────────────────────────────┘  │
                                      ▼
-┌─────────────────────────────────┐  │ (heartbeat_tx.try_send(MonitoredService::DnsForwarder))
+┌─────────────────────────────────┐  │ (heartbeat_tx.try_send(WatchdogMessage::Heartbeat(DnsForwarder)))
 │ Parent DNS Forwarder Supervisor │──┤
 └─────────────────────────────────┘  │
 ┌─────────────────────────────────┐  │
 │ Parent LAN Manager / Server     │──┼────────► ┌──────────────────────────────────────┐
-└─────────────────────────────────┘  │          │   mpsc::Receiver<MonitoredService>   │
+└─────────────────────────────────┘  │          │   mpsc::Receiver<WatchdogMessage>    │
 ┌─────────────────────────────────┐  │          └──────────────────┬───────────────────┘
 │ Parent DHCP Client Supervisor   │──┤                             │
 └─────────────────────────────────┘  │             ┌───────────────┴───────────────┐
@@ -31,9 +31,9 @@ As an immutable, unattended embedded appliance running as PID 1, `trimrouter` mu
 └─────────────────────────────────┘       [Watchdog Enabled]              [Watchdog Disabled]
                                                    │                               │
                                        Watchdog Monitor Task               Dummy Drain Task
-                                       - Drains heartbeats into local      - Simply drains channel
-                                         HashMap<MonitoredService,           via rx.recv() loop
-                                                 Instant> (stack)          - 0 CPU / 0 locks / 0 errors
+                                       - Tracks active services &          - Simply drains channel
+                                         last-seen timestamps in             via rx.recv() loop
+                                         fixed stack arrays                - 0 CPU / 0 locks / 0 errors
                                        - 0 Mutexes / 0 shared state
                                        - Verifies 30s freshness window
                                        - Pets /dev/watchdog on success
