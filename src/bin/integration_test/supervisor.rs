@@ -1,5 +1,9 @@
+use nix::sys::signal::Signal;
+use nix::sys::wait::{WaitStatus, waitpid};
+use nix::unistd::{ForkResult, fork};
 use std::time::Duration;
 use trimrouter::services::DnsForwarder;
+use trimrouter::services::utils::build_seccomp_program;
 
 pub async fn test_dns_supervisor_recovery(
     dns_forwarder: DnsForwarder,
@@ -69,71 +73,58 @@ pub async fn test_dns_supervisor_recovery(
     }
 }
 
-pub fn test_seccomp_sandbox_enforcement() -> Result<(), String> {
-    std::println!("[test] Starting Seccomp Sandbox BPF Enforcement test...");
-
-    match unsafe { nix::unistd::fork() } {
-        Ok(nix::unistd::ForkResult::Child) => {
-            if let Err(e) = trimrouter::services::utils::apply_seccomp() {
-                std::eprintln!("[test-seccomp] Failed to apply seccomp in child: {}", e);
-                std::process::exit(1);
+fn assert_killed_by_sigsys<F: FnOnce()>(label: &str, action: F) -> Result<(), String> {
+    // Compile the BPF program in the parent before fork so the child does no heap allocation.
+    let prog =
+        build_seccomp_program().map_err(|e| format!("Failed to build seccomp BPF: {}", e))?;
+    match unsafe { fork() } {
+        Ok(ForkResult::Child) => {
+            if seccompiler::apply_filter_all_threads(&prog).is_err() {
+                unsafe { libc::_exit(1) };
             }
-
-            // 1. Verify unauthorized syscall (SYS_ptrace) is blocked with EPERM
-            let res = unsafe { libc::syscall(libc::SYS_ptrace, 0, 0, 0, 0) };
-            let err = std::io::Error::last_os_error();
-            if res != -1 || err.raw_os_error() != Some(libc::EPERM) {
-                std::eprintln!(
-                    "[test-seccomp] SYS_ptrace did not return EPERM: res={}, err={}",
-                    res,
-                    err
-                );
-                std::process::exit(2);
-            }
-
-            // 2. Verify unauthorized socket syscall (SYS_socket) is blocked with EPERM
-            let sock_res =
-                unsafe { libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_DGRAM, 0) };
-            let sock_err = std::io::Error::last_os_error();
-            if sock_res != -1 || sock_err.raw_os_error() != Some(libc::EPERM) {
-                std::eprintln!(
-                    "[test-seccomp] SYS_socket did not return EPERM: res={}, err={}",
-                    sock_res,
-                    sock_err
-                );
-                std::process::exit(3);
-            }
-
-            // 3. Verify std::net::UdpSocket::bind fails with PermissionDenied (EPERM)
-            match std::net::UdpSocket::bind("127.0.0.1:0") {
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    std::process::exit(0);
-                }
-                other => {
-                    std::eprintln!(
-                        "[test-seccomp] UdpSocket::bind did not fail with PermissionDenied: {:?}",
-                        other
-                    );
-                    std::process::exit(4);
-                }
-            }
+            action();
+            unsafe { libc::_exit(2) };
         }
-        Ok(nix::unistd::ForkResult::Parent { child }) => {
-            let status = nix::sys::wait::waitpid(child, None)
-                .map_err(|e| format!("Failed to wait for child: {}", e))?;
+        Ok(ForkResult::Parent { child }) => {
+            let status =
+                waitpid(child, None).map_err(|e| format!("Failed to wait for child: {}", e))?;
             match status {
-                nix::sys::wait::WaitStatus::Exited(_, 0) => {
-                    std::println!(
-                        "[test] Child unauthorized syscalls (SYS_ptrace, SYS_socket, UdpSocket::bind) were successfully blocked with EPERM by kernel seccomp BPF filter."
-                    );
-                    Ok(())
-                }
-                _ => Err(format!(
-                    "Child did not exit cleanly after EPERM enforcement: {:?}",
-                    status
-                )),
+                WaitStatus::Signaled(_, Signal::SIGSYS, _) => Ok(()),
+                other => Err(format!("Expected SIGSYS for {}, got {:?}", label, other)),
             }
         }
         Err(e) => Err(format!("Fork failed: {}", e)),
     }
+}
+
+pub fn test_seccomp_sandbox_enforcement() -> Result<(), String> {
+    std::println!("[test] Starting Seccomp Sandbox BPF Enforcement test...");
+
+    assert_killed_by_sigsys("SYS_ptrace", || {
+        unsafe { libc::syscall(libc::SYS_ptrace, 0, 0, 0, 0) };
+    })?;
+
+    assert_killed_by_sigsys("SYS_socket", || {
+        unsafe { libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    })?;
+
+    assert_killed_by_sigsys("executable mmap", || unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+    })?;
+
+    assert_killed_by_sigsys("prctl(PR_SET_DUMPABLE)", || {
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+    })?;
+
+    std::println!(
+        "[test] Child unauthorized syscalls and arguments were killed with SIGSYS by kernel seccomp BPF filter."
+    );
+    Ok(())
 }
