@@ -171,6 +171,27 @@ pub fn init_early_logging() {
     log::set_max_level(LevelFilter::Info);
 }
 
+/// Initializes console-only logging for sandboxed worker processes.
+///
+/// Workers write logs to stdout/stderr, which the parent supervisor drains into
+/// PID 1's logger. Initializing `GLOBAL_LOGGER` with `log_disabled = true` ensures
+/// workers never open `/var/log/system.log` before `chroot` or retain a writable
+/// file descriptor outside the sandbox.
+pub fn init_worker_logging() {
+    let _ = GLOBAL_LOGGER.set({
+        let mut logger = Logger::new(
+            Path::new(DEFAULT_LOG_DIR),
+            Path::new(DEFAULT_LOG_FILE),
+            DEFAULT_MAX_LOG_SIZE_MB,
+            LevelFilter::Info,
+        );
+        logger.log_disabled = true;
+        Mutex::new(logger)
+    });
+    let _ = log::set_logger(&ROUTER_LOGGER);
+    log::set_max_level(LevelFilter::Info);
+}
+
 pub fn init_logging(max_size_mb: u64, level: LevelFilter) {
     configure_vm_writeback();
     if let Ok(mut logger) = get_logger().lock() {
