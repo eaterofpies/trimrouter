@@ -15,9 +15,7 @@ The DNS Forwarder is a local DNS proxy service in `trimrouter` that resolves DNS
     *   Frames queries and replies using a 2-byte big-endian unsigned length prefix.
     *   Supports pipelining and connection reuse on persistent streams up to a 10-second idle timeout (`TCP_DNS_IDLE_TIMEOUT`).
     *   Enforces a maximum message size limit of 65,535 bytes (`MAX_TCP_DNS_MESSAGE_SIZE`).
-*   **Upstream Client Socket**: Binds a single, long-lived client UDP socket (`0.0.0.0:0`) for all outgoing upstream DNS queries.
-    > [!TIP]
-    > Reusing a single socket avoids binding and closing temporary sockets for each query, preventing ephemeral port exhaustion in high-concurrency environments.
+*   **Upstream Relay via Parent Supervisor (RFC 5452)**: The sandboxed `dns-forwarder` worker holds only the client-facing UDP/TCP port 53 sockets and its parent IPC channel — it has **no direct outbound upstream socket**. On a cache miss, the worker sends `UpstreamUdpQuery` over IPC to the parent supervisor, which validates the destination IP against the active upstream resolver list, enforces a bounded concurrency limit (64 in-flight UDP relays), binds a fresh ephemeral UDP socket (`0.0.0.0:0`) per query for RFC 5452 source-port randomization, calls `connect()` to enforce kernel-level `server:53` source filtering, and returns the raw reply bytes over IPC (`UpstreamUdpReply`) for validation and caching in the worker.
 
 ### 1.1 Upstream Resolver Selection & Precedence
 1. **Custom DNS Overrides**: If custom upstream DNS resolvers are configured in `trimrouter.toml` (e.g. `[network].dns_servers = ["1.1.1.1", "1.0.0.1"]` or `[dns].servers`), the DNS forwarder strictly uses these configured resolvers as upstream servers, ignoring dynamic DNS servers advertised by WAN DHCP leases.
@@ -53,10 +51,10 @@ For every query forwarded upstream:
 3.  A pending record is registered in the `pending_queries` map, mapping the new transaction ID to the client state and deadline.
 
 ### 2.2 Cache Poisoning & Spoofing Protection
-*   The unified event loop selects over client and upstream sockets.
-*   Upon receiving an upstream response, it extracts the transaction ID and retrieves the pending record.
-*   **Verification**: Validates that the packet's sender IP and port match the expected upstream DNS server socket (`IP:53`), and verifies that the parsed DNS message has `QR=1` (`MessageType::Response`), `OpCode::Query`, matching transaction ID, and an identical normalized question (`QNAME`/`QTYPE`/`QCLASS`) before removing pending state, triggering TCP fallback, caching, or fanning out replies.
-*   **Discarding**: If the sender address, message flags, or question do not match, or the transaction ID is unrequested, the packet is logged as a DNS spoofing/mismatch attempt and discarded, protecting the local resolver cache from poisoning.
+*   The parent supervisor binds a fresh ephemeral UDP socket (`0.0.0.0:0`) and calls `connect(server:53)` per upstream UDP query, combining ~15 bits of OS source-port entropy (RFC 5452) with the worker's 16-bit randomized transaction ID and blocking packets from unexpected source IPs/ports in the kernel.
+*   Because the worker has no outbound socket FD, a compromised worker cannot send arbitrary outbound UDP/TCP packets; the parent rejects any relay target not in the active upstream resolver list.
+*   Upon receiving `UpstreamUdpReply` over IPC, the worker verifies the active `request_id`, expected upstream `from_server`, transaction ID, `QR=1` (`MessageType::Response`), `OpCode::Query`, and an identical normalized question (`QNAME`/`QTYPE`/`QCLASS`) before removing pending state, triggering TCP fallback, caching, or fanning out replies.
+*   **Discarding**: If the request ID, sender server, message flags, or question do not match, or the transaction ID is unrequested, the packet is logged as a DNS spoofing/mismatch attempt and discarded, protecting the local resolver cache from poisoning.
 *   If valid, the response is cached, the original transaction ID is restored, and the reply is returned to the client.
 
 ### 2.3 Upstream Target Selection & Fallback

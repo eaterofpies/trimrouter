@@ -184,8 +184,6 @@ pub enum WorkerService {
         #[arg(value_parser = parse_cli_fd)]
         dns_socket_fd: CliFd,
         #[arg(value_parser = parse_cli_fd)]
-        upstream_socket_fd: CliFd,
-        #[arg(value_parser = parse_cli_fd)]
         dns_tcp_listener_fd: CliFd,
     },
 }
@@ -222,13 +220,11 @@ impl WorkerService {
             Self::DnsForwarder {
                 ipc_fd,
                 dns_socket_fd,
-                upstream_socket_fd,
                 dns_tcp_listener_fd,
             } => {
                 vec![
                     ipc_fd.as_raw_fd().to_string(),
                     dns_socket_fd.as_raw_fd().to_string(),
-                    upstream_socket_fd.as_raw_fd().to_string(),
                     dns_tcp_listener_fd.as_raw_fd().to_string(),
                 ]
             }
@@ -246,12 +242,10 @@ impl WorkerService {
             Self::DnsForwarder {
                 ipc_fd,
                 dns_socket_fd,
-                upstream_socket_fd,
                 dns_tcp_listener_fd,
             } => vec![
                 ipc_fd.as_fd(),
                 dns_socket_fd.as_fd(),
-                upstream_socket_fd.as_fd(),
                 dns_tcp_listener_fd.as_fd(),
             ],
         }
@@ -320,11 +314,10 @@ mod tests {
         assert!(Cli::try_parse_from(&exe_worker_args).is_ok());
 
         let (s7, s8) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (s9, s10) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (s9, _s10) = std::os::unix::net::UnixStream::pair().unwrap();
         let fd7 = s7.into_raw_fd();
         let fd8 = s8.into_raw_fd();
         let fd9 = s9.into_raw_fd();
-        let fd10 = s10.into_raw_fd();
         let exe_short_args = vec![
             "exe".to_string(),
             "worker".to_string(),
@@ -332,7 +325,6 @@ mod tests {
             fd7.to_string(),
             fd8.to_string(),
             fd9.to_string(),
-            fd10.to_string(),
         ];
         assert!(Cli::try_parse_from(&exe_short_args).is_ok());
     }
@@ -390,16 +382,15 @@ mod tests {
         assert_eq!(dhcp_srv.child_fds().len(), 1);
 
         // DnsForwarder
+        let _ = (fd3, raw3);
         let dns = WorkerService::DnsForwarder {
             ipc_fd: CliFd(std::os::unix::net::UnixStream::pair().unwrap().0.into()),
             dns_socket_fd: fd2,
-            upstream_socket_fd: fd3,
             dns_tcp_listener_fd: fd4,
         };
-        assert_eq!(dns.child_fds().len(), 4);
+        assert_eq!(dns.child_fds().len(), 3);
         assert_eq!(dns.to_args()[1], raw2);
-        assert_eq!(dns.to_args()[2], raw3);
-        assert_eq!(dns.to_args()[3], raw4);
+        assert_eq!(dns.to_args()[2], raw4);
     }
 
     #[test]

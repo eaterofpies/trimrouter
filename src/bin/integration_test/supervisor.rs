@@ -1,21 +1,91 @@
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, fork};
+use std::fs;
 use std::time::Duration;
 use trimrouter::services::DnsForwarder;
 use trimrouter::services::utils::build_seccomp_program;
+
+const MAX_EXPECTED_DNS_WORKER_FDS: usize = 12;
+// 3 inherited (IPC, UDP:53, TCP:53) + 3 Tokio internal Unix signal-driver FDs
+const MAX_EXPECTED_DNS_WORKER_SOCKETS: usize = 6;
+
+fn verify_worker_fd_hygiene(pid: u32, label: &str) -> Result<(), String> {
+    let fd_dir = format!("/proc/{}/fd", pid);
+    let entries = fs::read_dir(&fd_dir)
+        .map_err(|e| format!("Failed to inspect {} for {}: {}", fd_dir, label, e))?;
+
+    let mut total_fds = 0usize;
+    let mut socket_fds = 0usize;
+    let mut details = Vec::new();
+
+    for entry in entries.flatten() {
+        let Some(fd_num) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        total_fds += 1;
+        let target = fs::read_link(entry.path())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "<unreadable>".to_string());
+        details.push(format!("{}->{}", fd_num, target));
+
+        if fd_num >= 3 {
+            let allowed = target.starts_with("socket:[")
+                || target.starts_with("pipe:[")
+                || target.starts_with("anon_inode:[");
+            if !allowed {
+                return Err(format!(
+                    "Unexpected leaked non-socket/non-pipe FD in {} (PID {}): {} -> {}",
+                    label, pid, fd_num, target
+                ));
+            }
+            if target.starts_with("socket:[") {
+                socket_fds += 1;
+            }
+        }
+    }
+
+    std::println!(
+        "[test] Verified {} (PID {}) FDs (total={}, sockets={}): {}",
+        label,
+        pid,
+        total_fds,
+        socket_fds,
+        details.join(", ")
+    );
+
+    if total_fds > MAX_EXPECTED_DNS_WORKER_FDS {
+        return Err(format!(
+            "FD leak detected in {} (PID {}): {} open FDs exceeds max {}",
+            label, pid, total_fds, MAX_EXPECTED_DNS_WORKER_FDS
+        ));
+    }
+    if socket_fds > MAX_EXPECTED_DNS_WORKER_SOCKETS {
+        return Err(format!(
+            "Unexpected extra sockets in {} (PID {}): {} sockets exceeds max {}",
+            label, pid, socket_fds, MAX_EXPECTED_DNS_WORKER_SOCKETS
+        ));
+    }
+
+    Ok(())
+}
 
 pub async fn test_dns_supervisor_recovery(
     dns_forwarder: DnsForwarder,
 ) -> Result<DnsForwarder, String> {
     std::println!("[test] Starting DNS Supervisor Recovery test...");
 
-    // 1. Get original worker PID
+    // 1. Get original worker PID and verify FD hygiene
     let pid1 = dns_forwarder.get_worker_pid();
     if pid1 == 0 {
         return Err("DNS forwarder has no active worker PID".to_string());
     }
     std::println!("[test] Initial DNS forwarder worker PID: {}", pid1);
+    verify_worker_fd_hygiene(pid1, "dns-forwarder initial worker")?;
 
     // 2. Kill the worker process (simulating a crash)
     let pid_nix = nix::unistd::Pid::from_raw(pid1 as i32);
@@ -27,7 +97,7 @@ pub async fn test_dns_supervisor_recovery(
     std::println!("[test] Waiting for supervisor to restart the crashed worker...");
     tokio::time::sleep(Duration::from_millis(3500)).await;
 
-    // 4. Verify that the new worker PID is active and different
+    // 4. Verify that the new worker PID is active, different, and has clean FDs
     let pid2 = dns_forwarder.get_worker_pid();
     if pid2 == 0 {
         return Err("DNS forwarder supervisor failed to restart worker (PID is 0)".to_string());
@@ -42,6 +112,7 @@ pub async fn test_dns_supervisor_recovery(
         "[test] DNS forwarder supervisor successfully restarted worker. New PID: {}",
         pid2
     );
+    verify_worker_fd_hygiene(pid2, "dns-forwarder respawned worker")?;
 
     // 5. Verify the restarted DNS forwarder is still operational over TCP and UDP
     crate::dns_forwarder::verify_tcp_dns_resolution().await?;
