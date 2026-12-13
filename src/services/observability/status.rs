@@ -87,8 +87,15 @@ pub const DEFAULT_LAN_INTERFACE: &str = "lan";
 const PROC_UPTIME_PATH: &str = "/proc/uptime";
 const PROC_LOADAVG_PATH: &str = "/proc/loadavg";
 const PROC_MEMINFO_PATH: &str = "/proc/meminfo";
+const PROC_STAT_PATH: &str = "/proc/stat";
 pub const PROC_NET_ARP_PATH: &str = "/proc/net/arp";
 const SYS_CLASS_NET_PATH: &str = "/sys/class/net";
+const CPU_USAGE_MIN_PERCENT: f64 = 0.0;
+const CPU_USAGE_MAX_PERCENT: f64 = 100.0;
+const CPU_STAT_MIN_FIELDS: usize = 4;
+const CPU_STAT_NON_GUEST_FIELDS: usize = 8;
+const CPU_PERCENT_ROUND_SCALE: f64 = 10.0;
+const MAX_TRACKED_CPU_CORES: usize = 256;
 
 pub const LOG_PARTITION_PATH: &str = "/var/log";
 
@@ -108,8 +115,89 @@ pub struct SystemStatus {
     pub uptime_seconds: u64,
     pub memory: MemoryStatus,
     pub storage: StorageStatus,
+    pub cpu_usage_percent: f64,
+    pub cpu_cores_percent: Vec<f64>,
     pub load_average: [f64; 3],
     pub watchdog_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub total: u64,
+    pub idle: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuStatSnapshot {
+    pub total: CpuTimes,
+    pub cores: Vec<CpuTimes>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CpuUsageReading {
+    pub total_percent: f64,
+    pub per_core_percent: Vec<f64>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CpuUsageSampler {
+    prev_total: Option<CpuTimes>,
+    last_total_percent: f64,
+    prev_cores: Vec<CpuTimes>,
+    last_cores_percent: Vec<f64>,
+}
+
+impl CpuUsageSampler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sample_from_snapshot(&mut self, current: Option<CpuStatSnapshot>) -> CpuUsageReading {
+        let Some(curr) = current else {
+            return CpuUsageReading {
+                total_percent: self.last_total_percent,
+                per_core_percent: self.last_cores_percent.clone(),
+            };
+        };
+
+        let total_percent = match self.prev_total {
+            Some(prev) if curr.total.total > prev.total => {
+                calculate_cpu_usage_percent(prev, curr.total)
+            }
+            Some(_) => self.last_total_percent,
+            None => CPU_USAGE_MIN_PERCENT,
+        };
+        self.prev_total = Some(curr.total);
+        self.last_total_percent = total_percent;
+
+        let mut per_core_percent = Vec::with_capacity(curr.cores.len());
+        for (idx, &core_curr) in curr.cores.iter().enumerate() {
+            let pct = match self.prev_cores.get(idx).copied() {
+                Some(prev) if core_curr.total > prev.total => {
+                    calculate_cpu_usage_percent(prev, core_curr)
+                }
+                Some(_) => self
+                    .last_cores_percent
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(CPU_USAGE_MIN_PERCENT),
+                None => CPU_USAGE_MIN_PERCENT,
+            };
+            per_core_percent.push(pct);
+        }
+        self.prev_cores = curr.cores;
+        self.last_cores_percent = per_core_percent.clone();
+
+        CpuUsageReading {
+            total_percent,
+            per_core_percent,
+        }
+    }
+
+    pub fn sample(&mut self) -> CpuUsageReading {
+        let content = fs::read_to_string(PROC_STAT_PATH).unwrap_or_default();
+        self.sample_from_snapshot(parse_proc_stat_all(&content))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -205,6 +293,70 @@ pub struct SntpStatus {
 pub struct LogsResponse {
     pub total_lines_available: usize,
     pub lines: Vec<String>,
+}
+
+fn parse_proc_stat_line(line: &str) -> Option<CpuTimes> {
+    let mut cols = Vec::with_capacity(CPU_STAT_NON_GUEST_FIELDS);
+    for token in line
+        .split_whitespace()
+        .skip(1)
+        .take(CPU_STAT_NON_GUEST_FIELDS)
+    {
+        cols.push(token.parse::<u64>().ok()?);
+    }
+    if cols.len() < CPU_STAT_MIN_FIELDS {
+        return None;
+    }
+
+    // Linux /proc/stat columns: user, nice, system, idle, iowait, irq, softirq, steal.
+    // Guest columns (9 & 10) are already accounted for in user/nice, so summing the first 8
+    // avoids double-counting while idle + iowait represents total non-busy CPU time.
+    let idle = cols[3].saturating_add(cols.get(4).copied().unwrap_or(0));
+    let total = cols.iter().fold(0u64, |acc, &v| acc.saturating_add(v));
+    Some(CpuTimes { total, idle })
+}
+
+pub fn parse_proc_stat_all(content: &str) -> Option<CpuStatSnapshot> {
+    let mut total = None;
+    let mut indexed_cores: Vec<(usize, CpuTimes)> = Vec::new();
+
+    for line in content.lines() {
+        let Some(label) = line.split_whitespace().next() else {
+            continue;
+        };
+        if label == "cpu" {
+            total = parse_proc_stat_line(line);
+        } else if let Some(core_str) = label.strip_prefix("cpu")
+            && let Ok(core_idx) = core_str.parse::<usize>()
+            && indexed_cores.len() < MAX_TRACKED_CPU_CORES
+            && let Some(times) = parse_proc_stat_line(line)
+        {
+            indexed_cores.push((core_idx, times));
+        }
+    }
+
+    indexed_cores.sort_by_key(|(idx, _)| *idx);
+    let cores = indexed_cores.into_iter().map(|(_, times)| times).collect();
+    Some(CpuStatSnapshot {
+        total: total?,
+        cores,
+    })
+}
+
+pub fn parse_proc_stat_cpu(content: &str) -> Option<CpuTimes> {
+    parse_proc_stat_all(content).map(|s| s.total)
+}
+
+pub fn calculate_cpu_usage_percent(prev: CpuTimes, curr: CpuTimes) -> f64 {
+    let total_delta = curr.total.saturating_sub(prev.total);
+    if total_delta == 0 {
+        return CPU_USAGE_MIN_PERCENT;
+    }
+    let idle_delta = curr.idle.saturating_sub(prev.idle);
+    let active_delta = total_delta.saturating_sub(idle_delta);
+    let raw_percent = (active_delta as f64 / total_delta as f64) * CPU_USAGE_MAX_PERCENT;
+    let clamped = raw_percent.clamp(CPU_USAGE_MIN_PERCENT, CPU_USAGE_MAX_PERCENT);
+    (clamped * CPU_PERCENT_ROUND_SCALE).round() / CPU_PERCENT_ROUND_SCALE
 }
 
 pub fn parse_uptime_str(content: &str) -> u64 {
@@ -340,7 +492,7 @@ pub fn read_interface_traffic(iface_name: &str) -> (u64, u64, u64, u64) {
     (rx_bytes, tx_bytes, rx_packets, tx_packets)
 }
 
-pub fn collect_system_status(watchdog_active: bool) -> SystemStatus {
+pub fn collect_system_status(watchdog_active: bool, cpu: &CpuUsageReading) -> SystemStatus {
     let version = match option_env!("VERGEN_GIT_DESCRIBE") {
         Some(desc)
             if desc.starts_with('v') || desc.chars().next().is_some_and(|c| c.is_ascii_digit()) =>
@@ -363,12 +515,22 @@ pub fn collect_system_status(watchdog_active: bool) -> SystemStatus {
     let memory = parse_meminfo_str(&meminfo_str);
     let storage = read_storage_stats(LOG_PARTITION_PATH);
 
+    let cpu_cores_percent = cpu
+        .per_core_percent
+        .iter()
+        .map(|p| p.clamp(CPU_USAGE_MIN_PERCENT, CPU_USAGE_MAX_PERCENT))
+        .collect();
+
     SystemStatus {
         version,
         git_sha,
         uptime_seconds,
         memory,
         storage,
+        cpu_usage_percent: cpu
+            .total_percent
+            .clamp(CPU_USAGE_MIN_PERCENT, CPU_USAGE_MAX_PERCENT),
+        cpu_cores_percent,
         load_average,
         watchdog_active,
     }
@@ -502,6 +664,20 @@ pub fn collect_status_response(
     lan_interface: &str,
     lan_ip: &str,
 ) -> StatusResponse {
+    collect_status_response_with_cpu(
+        receivers,
+        lan_interface,
+        lan_ip,
+        &CpuUsageReading::default(),
+    )
+}
+
+pub fn collect_status_response_with_cpu(
+    receivers: &ObservabilityReceivers,
+    lan_interface: &str,
+    lan_ip: &str,
+    cpu: &CpuUsageReading,
+) -> StatusResponse {
     // Snapshot watch channels and release all read guards before performing
     // synchronous `/proc`, `/sys`, and `statvfs` filesystem reads.
     let (wan_lease, dhcp_leases, dns_stats, sntp, watchdog_active) = (
@@ -512,7 +688,7 @@ pub fn collect_status_response(
         *receivers.watchdog_active.borrow(),
     );
 
-    let system = collect_system_status(watchdog_active);
+    let system = collect_system_status(watchdog_active, cpu);
     let network = collect_network_status(&wan_lease, DEFAULT_WAN_INTERFACE, lan_interface, lan_ip);
     let dhcp_server = collect_dhcp_status(&dhcp_leases);
     let dns_forwarder = collect_dns_status(&dns_stats);
@@ -632,8 +808,14 @@ Cached:            65536 kB
 
         let receivers = ObservabilityReceivers::new(wan_rx, dhcp_rx, dns_rx, sntp_rx, watchdog_rx);
 
-        let status = collect_status_response(&receivers, "lan", "192.168.1.1/24");
+        let cpu = CpuUsageReading {
+            total_percent: 37.5,
+            per_core_percent: vec![50.0, 25.0],
+        };
+        let status = collect_status_response_with_cpu(&receivers, "lan", "192.168.1.1/24", &cpu);
         assert!(status.system.watchdog_active);
+        assert_eq!(status.system.cpu_usage_percent, 37.5);
+        assert_eq!(status.system.cpu_cores_percent, vec![50.0, 25.0]);
         assert_eq!(status.dns_forwarder.queries_total, 100);
         assert_eq!(status.dns_forwarder.cache_hits_total, 75);
         assert_eq!(status.dns_forwarder.cache_hit_ratio, 0.75);
@@ -643,6 +825,8 @@ Cached:            65536 kB
         assert_eq!(status.network.wan.prefix_len, Some(24));
 
         let json = serde_json::to_string_pretty(&status).unwrap();
+        assert!(json.contains("\"cpu_usage_percent\": 37.5"));
+        assert!(json.contains("\"cpu_cores_percent\""));
         assert!(json.contains("\"queries_total\": 100"));
         assert!(json.contains("\"workstation-1\""));
         assert!(json.contains("\"time.google.com\""));
@@ -677,5 +861,167 @@ Cached:            65536 kB
 
         let empty = parse_arp_cache_str("");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_parse_proc_stat_cpu_valid_and_malformed() {
+        let stat = "\
+cpu  100 20 80 700 100 0 0 0 50 10
+cpu1 40 10 30 300 20 0 0 0 15 5
+cpu0 60 10 50 400 80 0 0 0 35 5
+intr 12345
+";
+        // Only first 8 columns summed (guest 50 + guest_nice 10 excluded); cores sorted by index
+        let snapshot = parse_proc_stat_all(stat).expect("valid /proc/stat");
+        assert_eq!(
+            snapshot.total,
+            CpuTimes {
+                total: 1000,
+                idle: 800
+            }
+        );
+        assert_eq!(
+            snapshot.cores,
+            vec![
+                CpuTimes {
+                    total: 600,
+                    idle: 480
+                },
+                CpuTimes {
+                    total: 400,
+                    idle: 320
+                },
+            ]
+        );
+        assert_eq!(parse_proc_stat_cpu(stat), Some(snapshot.total));
+
+        // Minimum 4 columns (user, nice, system, idle)
+        let short = "cpu  10 5 15 70\n";
+        assert_eq!(
+            parse_proc_stat_cpu(short),
+            Some(CpuTimes {
+                total: 100,
+                idle: 70
+            })
+        );
+
+        // Rejects too-few columns, missing aggregate line, or non-numeric tokens
+        assert_eq!(parse_proc_stat_cpu("cpu  10 20 30\n"), None);
+        assert_eq!(parse_proc_stat_cpu("cpu0 10 20 30 40\n"), None);
+        assert_eq!(parse_proc_stat_cpu("cpu  10 bad 30 40\n"), None);
+        assert_eq!(parse_proc_stat_cpu(""), None);
+    }
+
+    #[test]
+    fn test_calculate_cpu_usage_percent_and_sampler() {
+        let t0 = CpuTimes {
+            total: 1000,
+            idle: 800,
+        };
+        let t1 = CpuTimes {
+            total: 1400,
+            idle: 1100,
+        }; // +400 total, +300 idle => 25.0% active
+        let t2 = CpuTimes {
+            total: 1800,
+            idle: 1100,
+        }; // +400 total, +0 idle => 100.0% active
+        let t3 = CpuTimes {
+            total: 2000,
+            idle: 1300,
+        }; // +200 total, +200 idle => 0.0% active
+
+        assert_eq!(calculate_cpu_usage_percent(t0, t1), 25.0);
+        assert_eq!(calculate_cpu_usage_percent(t1, t2), 100.0);
+        assert_eq!(calculate_cpu_usage_percent(t2, t3), 0.0);
+        // Zero-delta and counter-regression guards
+        assert_eq!(calculate_cpu_usage_percent(t1, t1), 0.0);
+        assert_eq!(calculate_cpu_usage_percent(t2, t1), 0.0);
+
+        let snap0 = CpuStatSnapshot {
+            total: t0,
+            cores: vec![
+                CpuTimes {
+                    total: 500,
+                    idle: 400,
+                },
+                CpuTimes {
+                    total: 500,
+                    idle: 400,
+                },
+            ],
+        };
+        let snap1 = CpuStatSnapshot {
+            total: t1,
+            cores: vec![
+                // Core 0: +200 total, +100 idle => 50.0%
+                CpuTimes {
+                    total: 700,
+                    idle: 500,
+                },
+                // Core 1: +200 total, +200 idle => 0.0%
+                CpuTimes {
+                    total: 700,
+                    idle: 600,
+                },
+            ],
+        };
+        let snap2 = CpuStatSnapshot {
+            total: t2,
+            cores: vec![
+                // Core 0: +200 total, +0 idle => 100.0%
+                CpuTimes {
+                    total: 900,
+                    idle: 500,
+                },
+                // Core 1: +200 total, +0 idle => 100.0%
+                CpuTimes {
+                    total: 900,
+                    idle: 600,
+                },
+            ],
+        };
+
+        let mut sampler = CpuUsageSampler::new();
+        // First sample establishes baseline -> 0.0% across total and all cores
+        assert_eq!(
+            sampler.sample_from_snapshot(Some(snap0)),
+            CpuUsageReading {
+                total_percent: 0.0,
+                per_core_percent: vec![0.0, 0.0],
+            }
+        );
+        // Second sample computes independent aggregate & per-core deltas
+        assert_eq!(
+            sampler.sample_from_snapshot(Some(snap1.clone())),
+            CpuUsageReading {
+                total_percent: 25.0,
+                per_core_percent: vec![50.0, 0.0],
+            }
+        );
+        // Same-jiffy duplicate sample preserves previous percentages
+        assert_eq!(
+            sampler.sample_from_snapshot(Some(snap1)),
+            CpuUsageReading {
+                total_percent: 25.0,
+                per_core_percent: vec![50.0, 0.0],
+            }
+        );
+        // Unreadable /proc/stat preserves last values
+        assert_eq!(
+            sampler.sample_from_snapshot(None),
+            CpuUsageReading {
+                total_percent: 25.0,
+                per_core_percent: vec![50.0, 0.0],
+            }
+        );
+        // Full load interval -> 100.0% on all cores
+        assert_eq!(
+            sampler.sample_from_snapshot(Some(snap2)),
+            CpuUsageReading {
+                total_percent: 100.0,
+                per_core_percent: vec![100.0, 100.0],
+            }
+        );
     }
 }

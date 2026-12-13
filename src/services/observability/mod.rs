@@ -6,10 +6,11 @@ pub mod worker;
 pub use html::{DASHBOARD_HTML, DASHBOARD_JS};
 pub use server::{HTTP_PORT, HttpServer, LogFilterParam};
 pub use status::{
-    ArpEntry, DEFAULT_LAN_INTERFACE, DEFAULT_WAN_INTERFACE, DhcpLeasesReceiver, DhcpLeasesSender,
-    DnsStatsReceiver, DnsStatsSender, ObservabilityReceivers, SntpStatus, SntpStatusReceiver,
-    SntpStatusSender, StatusResponse, WatchdogActiveReceiver, WatchdogActiveSender,
-    collect_status_response, null_dhcp_leases_sender, null_dns_stats_sender,
+    ArpEntry, CpuStatSnapshot, CpuTimes, CpuUsageReading, CpuUsageSampler, DEFAULT_LAN_INTERFACE,
+    DEFAULT_WAN_INTERFACE, DhcpLeasesReceiver, DhcpLeasesSender, DnsStatsReceiver, DnsStatsSender,
+    ObservabilityReceivers, SntpStatus, SntpStatusReceiver, SntpStatusSender, StatusResponse,
+    WatchdogActiveReceiver, WatchdogActiveSender, collect_status_response,
+    collect_status_response_with_cpu, null_dhcp_leases_sender, null_dns_stats_sender,
     null_sntp_status_sender, null_watchdog_active_sender,
 };
 pub use worker::run_observability_worker;
@@ -136,8 +137,10 @@ async fn push_status_snapshot(
     receivers: &ObservabilityReceivers,
     lan_interface: &str,
     lan_ip: &str,
+    cpu_sampler: &mut CpuUsageSampler,
 ) -> Result<(), IoError> {
-    let status = collect_status_response(receivers, lan_interface, lan_ip);
+    let cpu_reading = cpu_sampler.sample();
+    let status = collect_status_response_with_cpu(receivers, lan_interface, lan_ip, &cpu_reading);
     ipc.send(&ObservabilityParentToWorkerMsg::StatusSnapshot(Box::new(
         status,
     )))
@@ -179,12 +182,14 @@ async fn run_parent_observability_monitor(
 
     // Subscribe to live logs BEFORE reading the initial ring-buffer snapshot so no line is missed.
     let mut log_rx = subscribe_logs();
+    let mut cpu_sampler = CpuUsageSampler::new();
 
     if let Err(e) = push_status_snapshot(
         &ipc,
         &params.receivers,
         &params.lan_interface,
         &params.lan_ip,
+        &mut cpu_sampler,
     )
     .await
     {
@@ -216,6 +221,7 @@ async fn run_parent_observability_monitor(
                     &params.receivers,
                     &params.lan_interface,
                     &params.lan_ip,
+                    &mut cpu_sampler,
                 )
                 .await
                 {
@@ -225,28 +231,52 @@ async fn run_parent_observability_monitor(
             }
             res = params.receivers.wan_lease.changed() => {
                 if res.is_ok()
-                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                    && push_status_snapshot(
+                        &ipc,
+                        &params.receivers,
+                        &params.lan_interface,
+                        &params.lan_ip,
+                        &mut cpu_sampler,
+                    ).await.is_err()
                 {
                     break;
                 }
             }
             res = params.receivers.dhcp_leases.changed() => {
                 if res.is_ok()
-                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                    && push_status_snapshot(
+                        &ipc,
+                        &params.receivers,
+                        &params.lan_interface,
+                        &params.lan_ip,
+                        &mut cpu_sampler,
+                    ).await.is_err()
                 {
                     break;
                 }
             }
             res = params.receivers.sntp_status.changed() => {
                 if res.is_ok()
-                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                    && push_status_snapshot(
+                        &ipc,
+                        &params.receivers,
+                        &params.lan_interface,
+                        &params.lan_ip,
+                        &mut cpu_sampler,
+                    ).await.is_err()
                 {
                     break;
                 }
             }
             res = params.receivers.watchdog_active.changed() => {
                 if res.is_ok()
-                    && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip).await.is_err()
+                    && push_status_snapshot(
+                        &ipc,
+                        &params.receivers,
+                        &params.lan_interface,
+                        &params.lan_ip,
+                        &mut cpu_sampler,
+                    ).await.is_err()
                 {
                     break;
                 }
@@ -375,14 +405,30 @@ mod tests {
 
         let (_lease_tx, lease_rx) = watch::channel(crate::services::WanLease::default());
         let receivers = ObservabilityReceivers::from_wan_lease(lease_rx);
-        push_status_snapshot(&parent_ipc, &receivers, "lan", "192.168.1.1/24")
-            .await
-            .unwrap();
+        let mut cpu_sampler = CpuUsageSampler::new();
+        push_status_snapshot(
+            &parent_ipc,
+            &receivers,
+            "lan",
+            "192.168.1.1/24",
+            &mut cpu_sampler,
+        )
+        .await
+        .unwrap();
 
         match child_ipc.recv().await.unwrap() {
             Some(ObservabilityParentToWorkerMsg::StatusSnapshot(status)) => {
                 assert_eq!(status.network.lan.ip, "192.168.1.1");
                 assert_eq!(status.network.lan.prefix_len, 24);
+                assert!((0.0..=100.0).contains(&status.system.cpu_usage_percent));
+                assert!(!status.system.cpu_cores_percent.is_empty());
+                assert!(
+                    status
+                        .system
+                        .cpu_cores_percent
+                        .iter()
+                        .all(|p| (0.0..=100.0).contains(p))
+                );
             }
             other => panic!("Unexpected IPC message: {:?}", other),
         }

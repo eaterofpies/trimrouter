@@ -42,7 +42,13 @@ pub const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     .legend-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
     .rx-color { background-color: #38bdf8; }
     .tx-color { background-color: #f59e0b; }
+    .cpu-color { background-color: #10b981; }
     .bandwidth-canvas { width: 100%; height: 70px; display: block; }
+    .cpu-cores-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.5rem; margin-top: 0.6rem; }
+    .core-chart-box { background: var(--terminal-bg); border: 1px solid var(--card-border); border-radius: 0.5rem; padding: 0.45rem 0.5rem; }
+    .core-chart-head { display: flex; justify-content: space-between; align-items: center; font-size: 0.72rem; color: var(--text-muted); margin-bottom: 0.25rem; }
+    .core-chart-val { color: var(--text-main); font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .core-canvas { width: 100%; height: 44px; display: block; }
     table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
     th { text-align: left; padding: 0.6rem 0.75rem; color: var(--text-muted); font-weight: 600; border-bottom: 1px solid var(--card-border); }
     th.sortable { cursor: pointer; user-select: none; }
@@ -82,15 +88,29 @@ pub const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <div class="grid">
     <!-- System Resources -->
     <div class="card">
-      <div class="card-title">System Resources</div>
+      <div class="card-title">
+        <span>System Resources</span>
+        <span id="cpu-badge" class="badge" style="font-size:0.7rem;">CPU --</span>
+      </div>
       <div class="key-value">
         <div class="kv-row"><span class="kv-key">Uptime</span><span class="kv-val" id="sys-uptime">--</span></div>
+        <div class="kv-row"><span class="kv-key">CPU Usage</span><span class="kv-val" id="sys-cpu">--</span></div>
         <div class="kv-row"><span class="kv-key">Load Average</span><span class="kv-val" id="sys-load">--</span></div>
         <div class="kv-row"><span class="kv-key">Total RAM</span><span class="kv-val" id="sys-mem-total">--</span></div>
         <div class="kv-row"><span class="kv-key">Used RAM</span><span class="kv-val" id="sys-mem-used">--</span></div>
         <div class="kv-row"><span class="kv-key">Free RAM</span><span class="kv-val" id="sys-mem-free">--</span></div>
         <div class="kv-row"><span class="kv-key">Log Storage (SD)</span><span class="kv-val" id="sys-storage">--</span></div>
       </div>
+      <div class="chart-box">
+        <div class="chart-head">
+          <span>Live CPU Usage (0-100%)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-dot cpu-color"></span> Total</span>
+          </div>
+        </div>
+        <canvas id="cpu-chart" class="bandwidth-canvas" width="300" height="70"></canvas>
+      </div>
+      <div id="cpu-cores-grid" class="cpu-cores-grid"></div>
     </div>
 
     <!-- WAN Interface -->
@@ -249,6 +269,8 @@ pub const DASHBOARD_JS: &str = r#"(() => {
     return res;
   }
 
+  const cpuHistory = [];
+  let cpuCoreHistories = [];
   const wanHistory = [];
   const lanHistory = [];
   let prevWanTraffic = null;
@@ -487,6 +509,101 @@ pub const DASHBOARD_JS: &str = r#"(() => {
     ctx.stroke();
   }
 
+  function drawCpuChart(canvasId, history) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Draw 50% horizontal reference grid line
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.07)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, h * 0.5);
+    ctx.lineTo(w, h * 0.5);
+    ctx.stroke();
+
+    if (history.length < 2) return;
+
+    const latest = history[history.length - 1];
+    let strokeColor = '#10b981';
+    let fillColor = 'rgba(16, 185, 129, 0.18)';
+    if (latest >= 85) {
+      strokeColor = '#ef4444';
+      fillColor = 'rgba(239, 68, 68, 0.18)';
+    } else if (latest >= 60) {
+      strokeColor = '#f59e0b';
+      fillColor = 'rgba(245, 158, 11, 0.18)';
+    }
+
+    const step = w / (MAX_POINTS - 1);
+    const startX = (MAX_POINTS - history.length) * step;
+
+    ctx.strokeStyle = strokeColor;
+    ctx.fillStyle = fillColor;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(startX, h);
+    for (let i = 0; i < history.length; i++) {
+      const clamped = Math.min(100, Math.max(0, history[i]));
+      const x = startX + i * step;
+      const y = h - (clamped / 100) * (h - 6) - 3;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(startX + (history.length - 1) * step, h);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.beginPath();
+    for (let i = 0; i < history.length; i++) {
+      const clamped = Math.min(100, Math.max(0, history[i]));
+      const x = startX + i * step;
+      const y = h - (clamped / 100) * (h - 6) - 3;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  function ensureCoreCharts(coreCount) {
+    const grid = document.getElementById('cpu-cores-grid');
+    if (!grid) return;
+    if (grid.childElementCount === coreCount && cpuCoreHistories.length === coreCount) {
+      return;
+    }
+    cpuCoreHistories = Array.from({ length: coreCount }, (_, i) => cpuCoreHistories[i] || []);
+    const nodes = [];
+    for (let i = 0; i < coreCount; i++) {
+      const box = document.createElement('div');
+      box.className = 'core-chart-box';
+
+      const head = document.createElement('div');
+      head.className = 'core-chart-head';
+
+      const label = document.createElement('span');
+      label.textContent = 'Core ' + i;
+
+      const val = document.createElement('span');
+      val.className = 'core-chart-val';
+      val.id = 'cpu-core-val-' + i;
+      val.textContent = '--';
+
+      head.append(label, val);
+
+      const canvas = document.createElement('canvas');
+      canvas.id = 'cpu-core-chart-' + i;
+      canvas.className = 'core-canvas';
+      canvas.width = 160;
+      canvas.height = 44;
+
+      box.append(head, canvas);
+      nodes.push(box);
+    }
+    grid.replaceChildren(...nodes);
+  }
+
   async function fetchStatus() {
     try {
       const res = await fetch('/api/status');
@@ -507,6 +624,26 @@ pub const DASHBOARD_JS: &str = r#"(() => {
         );
       }
       document.getElementById('sys-uptime').textContent = formatUptime(data.system.uptime_seconds);
+      const rawCpu = Number(data.system.cpu_usage_percent);
+      const cpuPercent = Number.isFinite(rawCpu) ? Math.min(100, Math.max(0, rawCpu)) : 0;
+      const cpuText = cpuPercent.toFixed(1) + '%';
+      document.getElementById('sys-cpu').textContent = cpuText;
+      document.getElementById('cpu-badge').textContent = 'CPU ' + cpuText;
+      cpuHistory.push(cpuPercent);
+      if (cpuHistory.length > MAX_POINTS) cpuHistory.shift();
+      drawCpuChart('cpu-chart', cpuHistory);
+
+      const cores = Array.isArray(data.system.cpu_cores_percent) ? data.system.cpu_cores_percent : [];
+      ensureCoreCharts(cores.length);
+      for (let i = 0; i < cores.length; i++) {
+        const rawCore = Number(cores[i]);
+        const corePct = Number.isFinite(rawCore) ? Math.min(100, Math.max(0, rawCore)) : 0;
+        const valEl = document.getElementById('cpu-core-val-' + i);
+        if (valEl) valEl.textContent = corePct.toFixed(1) + '%';
+        cpuCoreHistories[i].push(corePct);
+        if (cpuCoreHistories[i].length > MAX_POINTS) cpuCoreHistories[i].shift();
+        drawCpuChart('cpu-core-chart-' + i, cpuCoreHistories[i]);
+      }
       document.getElementById('sys-load').textContent = data.system.load_average.map(n => n.toFixed(2)).join(', ');
 
       // Memory

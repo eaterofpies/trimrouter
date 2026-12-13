@@ -68,7 +68,7 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
   * Hardware MAC address displays for both WAN and LAN interfaces.
   * Transparent memory utilization metrics (Total RAM, Used RAM, Free / Available RAM) and SD card log partition space.
   * Live log terminal panel backed by `/api/logs/stream` with pause, auto-scroll, and level filtering (`INFO`, `WARN`, `ERROR`).
-  * Auto-refreshing system resource cards (uptime, CPU load, memory, storage, traffic).
+  * Auto-refreshing system resource cards (uptime, real-time aggregate and per-core CPU usage percentages with live sparkline charts, CPU load averages, memory, storage, traffic).
 
 ---
 
@@ -76,7 +76,7 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
 
 * **Purpose**: Provides a structured JSON payload representing the complete operational state of the router for scripts, CLI tools (`curl`), or custom integrations.
 * **Payload Schema**: The schema is defined by the `StatusResponse` structure in [`src/services/observability/status.rs`](../src/services/observability/status.rs) and encompasses:
-  * **`system`** (`SystemStatus`): Application version, Git commit SHA, system uptime, memory metrics (total/used/free), log storage space, CPU load averages (1m, 5m, 15m), and hardware watchdog active status.
+  * **`system`** (`SystemStatus`): Application version, Git commit SHA, system uptime, memory metrics (total/used/free), log storage space, real-time aggregate and per-core CPU usage percentages (`cpu_usage_percent` and `cpu_cores_percent`, sampled from `/proc/stat` deltas), CPU load averages (1m, 5m, 15m), and hardware watchdog active status.
   * **`network`** (`NetworkStatus`): Interface configuration, hardware MACs, IP addresses, netmasks, gateways, DNS servers, traffic counters (RX/TX bytes and packets), subnet mode for `lan` (`primary` vs. `backup`), and live kernel `arp_cache` entries across WAN and LAN interfaces.
   * **`dhcp_server`** (`DhcpServerStatus`): Total active leases count and active lease entries (`DhcpLeaseEntry`) including assigned IP, MAC, client hostname, remaining lease time, and static reservation indicator (`is_static`).
   * **`dns_forwarder`** (`DnsForwarderStatus`): Query counters, cache hit totals, cache hit ratio, in-memory cached entries count, and rate-limit drop metrics.
