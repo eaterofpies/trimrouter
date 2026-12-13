@@ -6,7 +6,7 @@ use crate::services::dns_forwarder::{
 };
 use crate::services::ipc::{DnsParentToWorkerMsg, DnsStatsInfo, DnsWorkerToParentMsg, IpcEndpoint};
 use crate::services::utils::{
-    DNS_FORWARDER_GID, DNS_FORWARDER_UID, DNS_PORT, async_tcp_listener, async_udp_socket,
+    DNS_FORWARDER_GID, DNS_FORWARDER_UID, async_tcp_listener, async_udp_socket,
     run_sandboxed_worker,
 };
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
@@ -46,6 +46,7 @@ const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONCURRENT_TCP_CLIENTS: usize = 64;
 const TCP_QUERY_CHANNEL_CAPACITY: usize = 128;
+const UPSTREAM_IPC_CHANNEL_CAPACITY: usize = 256;
 const MAX_PENDING_TCP_FALLBACKS: usize = 64;
 const TCP_FALLBACK_DEADLINE_GRACE: Duration = Duration::from_secs(1);
 const MAX_JOINED_CLIENTS_PER_QUERY: usize = 64;
@@ -65,19 +66,35 @@ struct PendingTcpFallback {
     deadline: Instant,
 }
 
-struct TcpFallbackState {
-    pending: HashMap<u64, PendingTcpFallback>,
+struct UpstreamRelayState {
+    pending_tcp: HashMap<u64, PendingTcpFallback>,
     next_request_id: u64,
     tx: MpscSender<DnsWorkerToParentMsg>,
 }
 
-impl TcpFallbackState {
+impl UpstreamRelayState {
     fn new(tx: MpscSender<DnsWorkerToParentMsg>) -> Self {
         Self {
-            pending: HashMap::new(),
+            pending_tcp: HashMap::new(),
             next_request_id: 1,
             tx,
         }
+    }
+
+    fn allocate_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        id
+    }
+
+    fn send_udp_query(&mut self, server: Ipv4Addr, query: Vec<u8>) -> Option<u64> {
+        let request_id = self.allocate_request_id();
+        let msg = DnsWorkerToParentMsg::UpstreamUdpQuery {
+            request_id,
+            server,
+            query,
+        };
+        self.tx.try_send(msg).ok().map(|()| request_id)
     }
 }
 
@@ -138,13 +155,13 @@ struct PendingQuery {
     query_payload: Vec<u8>,
     upstream_servers: Vec<Ipv4Addr>,
     current_server_idx: usize,
+    active_request_id: u64,
     deadline: Instant,
 }
 
 pub fn run_dns_forwarder_worker(
     ipc_fd: OwnedFd,
     dns_socket_fd: OwnedFd,
-    upstream_socket_fd: OwnedFd,
     dns_tcp_listener_fd: OwnedFd,
 ) -> Result<(), IoError> {
     run_sandboxed_worker(
@@ -154,9 +171,8 @@ pub fn run_dns_forwarder_worker(
         ipc_fd,
         |ipc: IpcEndpoint<DnsParentToWorkerMsg>| async move {
             let dns_socket = async_udp_socket(dns_socket_fd)?;
-            let upstream_socket = async_udp_socket(upstream_socket_fd)?;
             let dns_tcp_listener = async_tcp_listener(dns_tcp_listener_fd)?;
-            run_forwarder_loop(dns_socket, upstream_socket, dns_tcp_listener, ipc).await;
+            run_forwarder_loop(dns_socket, dns_tcp_listener, ipc).await;
             Ok(())
         },
     )
@@ -164,7 +180,6 @@ pub fn run_dns_forwarder_worker(
 
 async fn run_forwarder_loop(
     dns_socket: UdpSocket,
-    upstream_socket: UdpSocket,
     dns_tcp_listener: TcpListener,
     ipc: IpcEndpoint<DnsParentToWorkerMsg>,
 ) {
@@ -174,14 +189,13 @@ async fn run_forwarder_loop(
     let mut local_hosts = HashMap::<String, Ipv4Addr>::new();
     let mut local_ips = HashMap::<Ipv4Addr, String>::new();
     let mut client_buf = [0u8; RECV_BUF_SIZE];
-    let mut upstream_buf = [0u8; RECV_BUF_SIZE];
     let mut cleanup_timer = tokio::time::interval(CLEANUP_INTERVAL);
     let mut rate_limiter = DnsRateLimiter::default();
     let (tcp_query_tx, mut tcp_query_rx) =
         mpsc_channel::<TcpQueryRequest>(TCP_QUERY_CHANNEL_CAPACITY);
-    let (tcp_req_tx, mut tcp_req_rx) =
-        mpsc_channel::<DnsWorkerToParentMsg>(MAX_PENDING_TCP_FALLBACKS);
-    let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+    let (upstream_req_tx, mut upstream_req_rx) =
+        mpsc_channel::<DnsWorkerToParentMsg>(UPSTREAM_IPC_CHANNEL_CAPACITY);
+    let mut upstream_relay = UpstreamRelayState::new(upstream_req_tx);
     let tcp_client_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
     let mut tcp_accept_backoff_until: Option<Instant> = None;
 
@@ -218,8 +232,8 @@ async fn run_forwarder_loop(
                 }
                 evict_expired_cache(&mut cache);
                 rate_limiter.retain_recent();
-                check_pending_timeouts(&mut pending_queries, &upstream_socket).await;
-                expire_pending_tcp_fallbacks(&mut tcp_fallback.pending, &dns_socket).await;
+                check_pending_timeouts(&mut pending_queries, &mut upstream_relay);
+                expire_pending_tcp_fallbacks(&mut upstream_relay.pending_tcp, &dns_socket).await;
             }
             ipc_msg = ipc.recv() => {
                 match ipc_msg {
@@ -232,11 +246,27 @@ async fn run_forwarder_loop(
                     Ok(Some(DnsParentToWorkerMsg::DeregisterLocalHost { name })) => {
                         deregister_local_host(&mut local_hosts, &mut local_ips, &name);
                     }
+                    Ok(Some(DnsParentToWorkerMsg::UpstreamUdpReply {
+                        request_id,
+                        from_server,
+                        reply,
+                    })) => {
+                        handle_upstream_reply(
+                            request_id,
+                            from_server,
+                            &reply,
+                            &dns_socket,
+                            &mut cache,
+                            &mut pending_queries,
+                            &mut upstream_relay,
+                        )
+                        .await;
+                    }
                     Ok(Some(DnsParentToWorkerMsg::UpstreamTcpReply { request_id, reply })) => {
                         handle_upstream_tcp_reply(
                             request_id,
                             reply,
-                            &mut tcp_fallback.pending,
+                            &mut upstream_relay.pending_tcp,
                             &dns_socket,
                             &mut cache,
                         )
@@ -248,18 +278,15 @@ async fn run_forwarder_loop(
                     }
                 }
             }
-            Some(tcp_query_msg) = tcp_req_rx.recv() => {
-                if let Err(e) = ipc.send(&tcp_query_msg).await {
-                    debug!("[dns-forwarder-worker] Failed to send UpstreamTcpQuery to parent: {}", e);
+            Some(upstream_req) = upstream_req_rx.recv() => {
+                if let Err(e) = ipc.send(&upstream_req).await {
+                    debug!("[dns-forwarder-worker] Failed to send upstream query to parent: {}", e);
                 }
             }
             client_recv = dns_socket.recv_from(&mut client_buf) => {
                 if let Ok((len, src)) = client_recv {
                     let ctx = ForwarderContext {
-                        sockets: ForwarderSockets {
-                            dns: &dns_socket,
-                            upstream: &upstream_socket,
-                        },
+                        dns_socket: &dns_socket,
                         local_table: LocalDnsTable {
                             hosts: &local_hosts,
                             ips: &local_ips,
@@ -272,6 +299,7 @@ async fn run_forwarder_loop(
                         &ctx,
                         &mut cache,
                         &mut pending_queries,
+                        &mut upstream_relay,
                         &mut rate_limiter,
                         &mut dns_stats,
                     ).await;
@@ -301,10 +329,7 @@ async fn run_forwarder_loop(
             }
             Some(tcp_req) = tcp_query_rx.recv() => {
                 let ctx = ForwarderContext {
-                    sockets: ForwarderSockets {
-                        dns: &dns_socket,
-                        upstream: &upstream_socket,
-                    },
+                    dns_socket: &dns_socket,
                     local_table: LocalDnsTable {
                         hosts: &local_hosts,
                         ips: &local_ips,
@@ -320,30 +345,13 @@ async fn run_forwarder_loop(
                     &ctx,
                     &mut cache,
                     &mut pending_queries,
+                    &mut upstream_relay,
                     &mut rate_limiter,
                     &mut dns_stats,
                 ).await;
             }
-            upstream_recv = upstream_socket.recv_from(&mut upstream_buf) => {
-                if let Ok((len, from_addr)) = upstream_recv {
-                    handle_upstream_reply(
-                        &upstream_buf[..len],
-                        from_addr,
-                        &dns_socket,
-                        &upstream_socket,
-                        &mut cache,
-                        &mut pending_queries,
-                        &mut tcp_fallback,
-                    ).await;
-                }
-            }
         }
     }
-}
-
-struct ForwarderSockets<'a> {
-    dns: &'a UdpSocket,
-    upstream: &'a UdpSocket,
 }
 
 struct LocalDnsTable<'a> {
@@ -352,7 +360,7 @@ struct LocalDnsTable<'a> {
 }
 
 struct ForwarderContext<'a> {
-    sockets: ForwarderSockets<'a>,
+    dns_socket: &'a UdpSocket,
     local_table: LocalDnsTable<'a>,
     configured_servers: &'a [Ipv4Addr],
 }
@@ -402,12 +410,14 @@ async fn write_tcp_dns_reply<W: AsyncWriteExt + Unpin>(
     write_tcp_dns_message(writer, reply).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_query(
     query: &[u8],
     origin: ClientOrigin,
     ctx: &ForwarderContext<'_>,
     cache: &mut HashMap<Vec<u8>, CacheEntry>,
     pending: &mut HashMap<u16, PendingQuery>,
+    upstream_relay: &mut UpstreamRelayState,
     rate_limiter: &mut DnsRateLimiter,
     stats: &mut DnsStatsInfo,
 ) {
@@ -433,7 +443,7 @@ async fn handle_incoming_query(
     if let Some(local_resp) =
         try_resolve_local_query(query, ctx.local_table.hosts, ctx.local_table.ips)
     {
-        origin.send_reply(local_resp, ctx.sockets.dns, None).await;
+        origin.send_reply(local_resp, ctx.dns_socket, None).await;
         return;
     }
 
@@ -447,7 +457,7 @@ async fn handle_incoming_query(
         response[1] = query[1];
         let max_payload = extract_client_max_payload(query);
         origin
-            .send_reply(response, ctx.sockets.dns, Some(max_payload))
+            .send_reply(response, ctx.dns_socket, Some(max_payload))
             .await;
         return;
     }
@@ -462,11 +472,10 @@ async fn handle_incoming_query(
         query,
         origin,
         cache_key,
-        ctx.sockets.upstream,
+        upstream_relay,
         pending,
         ctx.configured_servers,
-    )
-    .await;
+    );
 }
 
 fn try_join_in_flight_query(
@@ -494,11 +503,11 @@ fn try_join_in_flight_query(
     true
 }
 
-async fn forward_new_client_query(
+fn forward_new_client_query(
     query: &[u8],
     client_origin: ClientOrigin,
     cache_key: Vec<u8>,
-    upstream_socket: &UdpSocket,
+    upstream_relay: &mut UpstreamRelayState,
     pending: &mut HashMap<u16, PendingQuery>,
     configured_servers: &[Ipv4Addr],
 ) {
@@ -519,8 +528,7 @@ async fn forward_new_client_query(
     forwarded[0] = xid_bytes[0];
     forwarded[1] = xid_bytes[1];
 
-    let dest = SocketAddr::new(IpAddr::V4(target_server), DNS_PORT);
-    if upstream_socket.send_to(&forwarded, dest).await.is_ok() {
+    if let Some(active_request_id) = upstream_relay.send_udp_query(target_server, forwarded) {
         pending.insert(
             upstream_xid,
             PendingQuery {
@@ -533,6 +541,7 @@ async fn forward_new_client_query(
                 query_payload: query.to_vec(),
                 upstream_servers,
                 current_server_idx: 0,
+                active_request_id,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -540,13 +549,13 @@ async fn forward_new_client_query(
 }
 
 async fn handle_upstream_reply(
+    request_id: u64,
+    from_server: Ipv4Addr,
     reply: &[u8],
-    from_addr: SocketAddr,
     dns_socket: &UdpSocket,
-    upstream_socket: &UdpSocket,
     cache: &mut HashMap<Vec<u8>, CacheEntry>,
     pending: &mut HashMap<u16, PendingQuery>,
-    tcp_fallback: &mut TcpFallbackState,
+    upstream_relay: &mut UpstreamRelayState,
 ) {
     if reply.len() < DNS_HEADER_SIZE {
         return;
@@ -557,11 +566,10 @@ async fn handle_upstream_reply(
     };
 
     let expected_ip = query_meta.upstream_servers[query_meta.current_server_idx];
-    let expected_addr = SocketAddr::new(IpAddr::V4(expected_ip), DNS_PORT);
-    if from_addr != expected_addr {
+    if query_meta.active_request_id != request_id || from_server != expected_ip {
         warn!(
-            "[dns-forwarder] WARNING: Received DNS spoof attempt! Address {} mismatch for xid {} (expected {})",
-            from_addr, upstream_xid, expected_addr
+            "[dns-forwarder] WARNING: Rejecting mismatched upstream reply (server {} req {} vs expected {} req {}) for xid {}",
+            from_server, request_id, expected_ip, query_meta.active_request_id, upstream_xid
         );
         return;
     }
@@ -569,7 +577,7 @@ async fn handle_upstream_reply(
     let Some(msg) = validate_upstream_reply(reply, upstream_xid, &query_meta.cache_key) else {
         warn!(
             "[dns-forwarder] WARNING: Rejecting invalid or mismatched DNS reply from {} for xid {}",
-            from_addr, upstream_xid
+            from_server, upstream_xid
         );
         return;
     };
@@ -582,7 +590,7 @@ async fn handle_upstream_reply(
             query_meta,
             upstream_xid,
             reply.to_vec(),
-            tcp_fallback,
+            upstream_relay,
             dns_socket,
         )
         .await;
@@ -591,7 +599,7 @@ async fn handle_upstream_reply(
 
     if (msg.response_code == ResponseCode::ServFail || msg.response_code == ResponseCode::Refused)
         && let Some(query) = pending.get_mut(&upstream_xid)
-        && try_failover_upstream_query(query, upstream_xid, upstream_socket).await
+        && try_failover_upstream_query(query, upstream_xid, upstream_relay)
     {
         debug!(
             "[dns-forwarder] Upstream {} returned {:?}, failing over to next resolver",
@@ -608,10 +616,10 @@ async fn handle_upstream_reply(
     fanout_client_replies(query_meta.clients, reply, dns_socket).await;
 }
 
-async fn try_failover_upstream_query(
+fn try_failover_upstream_query(
     query: &mut PendingQuery,
     upstream_xid: u16,
-    upstream_socket: &UdpSocket,
+    upstream_relay: &mut UpstreamRelayState,
 ) -> bool {
     if query.current_server_idx + 1 >= query.upstream_servers.len() {
         return false;
@@ -627,8 +635,9 @@ async fn try_failover_upstream_query(
         forwarded[1] = xid_bytes[1];
     }
 
-    let dest = SocketAddr::new(IpAddr::V4(target_server), DNS_PORT);
-    let _ = upstream_socket.send_to(&forwarded, dest).await;
+    if let Some(request_id) = upstream_relay.send_udp_query(target_server, forwarded) {
+        query.active_request_id = request_id;
+    }
     true
 }
 
@@ -650,10 +659,10 @@ async fn request_upstream_tcp_fallback(
     query_meta: PendingQuery,
     upstream_xid: u16,
     fallback_reply: Vec<u8>,
-    tcp_fallback: &mut TcpFallbackState,
+    upstream_relay: &mut UpstreamRelayState,
     dns_socket: &UdpSocket,
 ) {
-    if tcp_fallback.pending.len() >= MAX_PENDING_TCP_FALLBACKS {
+    if upstream_relay.pending_tcp.len() >= MAX_PENDING_TCP_FALLBACKS {
         fanout_client_replies(query_meta.clients, &fallback_reply, dns_socket).await;
         return;
     }
@@ -666,20 +675,19 @@ async fn request_upstream_tcp_fallback(
         forwarded[1] = xid_bytes[1];
     }
 
-    let request_id = tcp_fallback.next_request_id;
-    tcp_fallback.next_request_id = tcp_fallback.next_request_id.wrapping_add(1);
+    let request_id = upstream_relay.allocate_request_id();
 
     let msg = DnsWorkerToParentMsg::UpstreamTcpQuery {
         request_id,
         server: target,
         query: forwarded,
     };
-    if tcp_fallback.tx.try_send(msg).is_err() {
+    if upstream_relay.tx.try_send(msg).is_err() {
         fanout_client_replies(query_meta.clients, &fallback_reply, dns_socket).await;
         return;
     }
 
-    tcp_fallback.pending.insert(
+    upstream_relay.pending_tcp.insert(
         request_id,
         PendingTcpFallback {
             upstream_xid,
@@ -743,9 +751,9 @@ async fn expire_pending_tcp_fallbacks(
     }
 }
 
-async fn check_pending_timeouts(
+fn check_pending_timeouts(
     pending: &mut HashMap<u16, PendingQuery>,
-    upstream_socket: &UdpSocket,
+    upstream_relay: &mut UpstreamRelayState,
 ) {
     let now = Instant::now();
     let mut retry_list = Vec::new();
@@ -763,7 +771,7 @@ async fn check_pending_timeouts(
 
     for xid in retry_list {
         if let Some(query) = pending.get_mut(&xid) {
-            try_failover_upstream_query(query, xid, upstream_socket).await;
+            try_failover_upstream_query(query, xid, upstream_relay);
         }
     }
 }
@@ -2104,13 +2112,9 @@ mod tests {
         };
 
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
         let ctx = ForwarderContext {
-            sockets: ForwarderSockets {
-                dns: &dummy_dns,
-                upstream: &dummy_upstream,
-            },
+            dns_socket: &dummy_dns,
             local_table: LocalDnsTable {
                 hosts: &local_hosts,
                 ips: &local_ips,
@@ -2119,6 +2123,8 @@ mod tests {
         };
         let mut cache = HashMap::new();
         let mut pending = HashMap::new();
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
 
         handle_incoming_query(
@@ -2130,6 +2136,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2155,13 +2162,9 @@ mod tests {
         let local_hosts = HashMap::new();
         let local_ips = HashMap::new();
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
         let ctx = ForwarderContext {
-            sockets: ForwarderSockets {
-                dns: &dummy_dns,
-                upstream: &dummy_upstream,
-            },
+            dns_socket: &dummy_dns,
             local_table: LocalDnsTable {
                 hosts: &local_hosts,
                 ips: &local_ips,
@@ -2208,6 +2211,8 @@ mod tests {
             reply_tx,
         };
         let mut pending = HashMap::new();
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
 
         handle_incoming_query(
@@ -2219,6 +2224,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2234,12 +2240,13 @@ mod tests {
     async fn test_handle_tcp_query_upstream_reply_routing() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_server = Ipv4Addr::new(8, 8, 8, 8);
-        let from_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
+        let client_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 54321);
 
         let (reply_tx, reply_rx) = oneshot_channel();
         let mut pending = HashMap::new();
         let upstream_xid = 0xbeef;
         let client_xid = 0x1234;
+        let active_request_id = 77;
 
         let qname = Name::from_ascii("example.com.").unwrap();
         let cache_key = b"example.com.:A:IN".to_vec();
@@ -2249,7 +2256,7 @@ mod tests {
             PendingQuery {
                 clients: vec![PendingClient {
                     origin: ClientOrigin::Tcp {
-                        peer_addr: from_addr,
+                        peer_addr: client_peer,
                         reply_tx,
                     },
                     client_xid,
@@ -2259,6 +2266,7 @@ mod tests {
                 query_payload: vec![],
                 upstream_servers: vec![upstream_server],
                 current_server_idx: 0,
+                active_request_id,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -2282,17 +2290,16 @@ mod tests {
         upstream_resp.emit(&mut resp_enc).unwrap();
 
         let mut cache = HashMap::new();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         handle_upstream_reply(
+            active_request_id,
+            upstream_server,
             &resp_bytes,
-            from_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
 
@@ -2309,15 +2316,11 @@ mod tests {
     #[tokio::test]
     async fn test_in_flight_query_deduplication_and_multi_client_fanout() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
         let local_hosts = HashMap::new();
         let local_ips = HashMap::new();
         let ctx = ForwarderContext {
-            sockets: ForwarderSockets {
-                dns: &dummy_dns,
-                upstream: &dummy_upstream,
-            },
+            dns_socket: &dummy_dns,
             local_table: LocalDnsTable {
                 hosts: &local_hosts,
                 ips: &local_ips,
@@ -2327,6 +2330,8 @@ mod tests {
 
         let mut cache = HashMap::new();
         let mut pending = HashMap::new();
+        let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
 
         let qname = Name::from_ascii("dedup.test.").unwrap();
@@ -2344,6 +2349,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2357,6 +2363,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2375,6 +2382,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2383,21 +2391,28 @@ mod tests {
 
         let (upstream_xid, in_flight) = pending.iter().next().unwrap();
         let upstream_xid = *upstream_xid;
+        let active_request_id = in_flight.active_request_id;
         assert_eq!(in_flight.clients.len(), 3, "All 3 clients must be joined");
+        assert!(matches!(
+            upstream_rx.try_recv().unwrap(),
+            DnsWorkerToParentMsg::UpstreamUdpQuery { request_id, server, .. }
+                if request_id == active_request_id && server == upstream_servers[0]
+        ));
+        assert!(
+            upstream_rx.try_recv().is_err(),
+            "Coalesced queries must only send one upstream UDP request"
+        );
 
         // Send upstream reply
         let resp_bytes = build_test_response(upstream_xid, qname, Ipv4Addr::new(4, 3, 2, 1));
-        let from_addr = SocketAddr::new(IpAddr::V4(upstream_servers[0]), DNS_PORT);
-        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         handle_upstream_reply(
+            active_request_id,
+            upstream_servers[0],
             &resp_bytes,
-            from_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
 
@@ -2433,6 +2448,7 @@ mod tests {
                 query_payload: vec![],
                 upstream_servers: vec![Ipv4Addr::new(8, 8, 8, 8)],
                 current_server_idx: 0,
+                active_request_id: 1,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -2499,14 +2515,10 @@ mod tests {
         });
 
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
         tokio::spawn(async move {
             let ctx = ForwarderContext {
-                sockets: ForwarderSockets {
-                    dns: &dummy_dns,
-                    upstream: &dummy_upstream,
-                },
+                dns_socket: &dummy_dns,
                 local_table: LocalDnsTable {
                     hosts: &local_hosts,
                     ips: &local_ips,
@@ -2515,6 +2527,8 @@ mod tests {
             };
             let mut cache = HashMap::new();
             let mut pending = HashMap::new();
+            let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+            let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
             let mut rate_limiter = DnsRateLimiter::default();
             while let Some(req) = tcp_query_rx.recv().await {
                 handle_incoming_query(
@@ -2526,6 +2540,7 @@ mod tests {
                     &ctx,
                     &mut cache,
                     &mut pending,
+                    &mut upstream_relay,
                     &mut rate_limiter,
                     &mut DnsStatsInfo::default(),
                 )
@@ -2575,15 +2590,11 @@ mod tests {
     #[tokio::test]
     async fn test_in_flight_fanout_heterogeneous_edns_truncation() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
         let local_hosts = HashMap::new();
         let local_ips = HashMap::new();
         let ctx = ForwarderContext {
-            sockets: ForwarderSockets {
-                dns: &dummy_dns,
-                upstream: &dummy_upstream,
-            },
+            dns_socket: &dummy_dns,
             local_table: LocalDnsTable {
                 hosts: &local_hosts,
                 ips: &local_ips,
@@ -2593,6 +2604,8 @@ mod tests {
 
         let mut cache = HashMap::new();
         let mut pending = HashMap::new();
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
         let qname = Name::from_ascii("large.example.com.").unwrap();
 
@@ -2617,6 +2630,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2631,12 +2645,14 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
         .await;
 
-        let (&upstream_xid, _) = pending.iter().next().unwrap();
+        let (&upstream_xid, in_flight) = pending.iter().next().unwrap();
+        let active_request_id = in_flight.active_request_id;
 
         let mut large_resp = Message::new(
             upstream_xid,
@@ -2659,17 +2675,14 @@ mod tests {
         large_resp.emit(&mut enc).unwrap();
         assert!(large_resp_bytes.len() > 512);
 
-        let from_addr = SocketAddr::new(IpAddr::V4(upstream_servers[0]), DNS_PORT);
-        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
         handle_upstream_reply(
+            active_request_id,
+            upstream_servers[0],
             &large_resp_bytes,
-            from_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
 
@@ -2682,15 +2695,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handle_upstream_reply_spoofed_source_ip_and_port_rejected() {
+    async fn test_handle_upstream_reply_spoofed_source_ip_and_request_id_rejected() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let upstream_server = Ipv4Addr::new(8, 8, 8, 8);
-        let legitimate_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
+        let active_request_id = 42;
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0xbeef;
         let client_xid = 0x1234;
@@ -2715,6 +2727,7 @@ mod tests {
                 query_payload: vec![],
                 upstream_servers: vec![upstream_server],
                 current_server_idx: 0,
+                active_request_id,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -2723,16 +2736,15 @@ mod tests {
             build_test_response(upstream_xid, qname.clone(), Ipv4Addr::new(6, 6, 6, 6));
         let mut cache = HashMap::new();
 
-        // 1. Spoofed IP (1.1.1.1:53) rejected
-        let spoofed_ip_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT);
+        // 1. Spoofed server IP (1.1.1.1) rejected
         handle_upstream_reply(
+            active_request_id,
+            Ipv4Addr::new(1, 1, 1, 1),
             &resp_bytes,
-            spoofed_ip_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
         assert!(cache.is_empty(), "Spoofed IP packet must not be cached");
@@ -2746,34 +2758,36 @@ mod tests {
             "Client must not receive spoofed reply"
         );
 
-        // 2. Spoofed port (8.8.8.8:5353) rejected
-        let spoofed_port_addr = SocketAddr::new(IpAddr::V4(upstream_server), 5353);
+        // 2. Stale/mismatched request_id rejected
         handle_upstream_reply(
+            active_request_id + 1,
+            upstream_server,
             &resp_bytes,
-            spoofed_port_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
-        assert!(cache.is_empty(), "Spoofed port packet must not be cached");
+        assert!(
+            cache.is_empty(),
+            "Mismatched request_id reply must not be cached"
+        );
         assert_eq!(
             pending.len(),
             1,
-            "Query must remain pending after spoofed port"
+            "Query must remain pending after mismatched request_id"
         );
 
         // 3. Legitimate response accepted
         handle_upstream_reply(
+            active_request_id,
+            upstream_server,
             &resp_bytes,
-            legitimate_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
         assert_eq!(cache.len(), 1, "Legitimate packet is cached");
@@ -2787,15 +2801,11 @@ mod tests {
     #[tokio::test]
     async fn test_in_flight_dedup_cross_type_isolation() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
         let local_hosts = HashMap::new();
         let local_ips = HashMap::new();
         let ctx = ForwarderContext {
-            sockets: ForwarderSockets {
-                dns: &dummy_dns,
-                upstream: &dummy_upstream,
-            },
+            dns_socket: &dummy_dns,
             local_table: LocalDnsTable {
                 hosts: &local_hosts,
                 ips: &local_ips,
@@ -2805,6 +2815,8 @@ mod tests {
 
         let mut cache = HashMap::new();
         let mut pending = HashMap::new();
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::default();
         let qname = Name::from_ascii("isolation.test.").unwrap();
 
@@ -2837,6 +2849,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2851,6 +2864,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut DnsStatsInfo::default(),
         )
@@ -2978,14 +2992,13 @@ mod tests {
     #[tokio::test]
     async fn test_upstream_failover_on_servfail_advances_to_secondary() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let server1 = Ipv4Addr::new(8, 8, 8, 8);
         let server2 = Ipv4Addr::new(8, 8, 4, 4);
         let upstream_servers = vec![server1, server2];
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+        let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0x5555;
         let client_xid = 0x1111;
@@ -3010,6 +3023,7 @@ mod tests {
                 query_payload: build_test_query(client_xid, qname.clone()),
                 upstream_servers: upstream_servers.clone(),
                 current_server_idx: 0,
+                active_request_id: 10,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -3031,36 +3045,41 @@ mod tests {
         let mut enc = BinEncoder::new(&mut servfail_bytes);
         servfail_msg.emit(&mut enc).unwrap();
 
-        let server1_addr = SocketAddr::new(IpAddr::V4(server1), DNS_PORT);
         handle_upstream_reply(
+            10,
+            server1,
             &servfail_bytes,
-            server1_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
 
-        // Query must still be pending and advanced to server 2
+        // Query must still be pending, advanced to server 2, and dispatched a new UDP query
         assert_eq!(pending.len(), 1);
         let query = pending.get(&upstream_xid).unwrap();
         assert_eq!(query.current_server_idx, 1);
+        let second_req_id = query.active_request_id;
+        assert_ne!(second_req_id, 10);
+        assert!(matches!(
+            upstream_rx.try_recv().unwrap(),
+            DnsWorkerToParentMsg::UpstreamUdpQuery { request_id, server, .. }
+                if request_id == second_req_id && server == server2
+        ));
         assert!(reply_rx.try_recv().is_err(), "No reply sent to client yet");
 
         // 2. Server 2 returns valid NoError response
         let success_bytes =
             build_test_response(upstream_xid, qname.clone(), Ipv4Addr::new(9, 9, 9, 9));
-        let server2_addr = SocketAddr::new(IpAddr::V4(server2), DNS_PORT);
         handle_upstream_reply(
+            second_req_id,
+            server2,
             &success_bytes,
-            server2_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
 
@@ -3077,14 +3096,13 @@ mod tests {
     #[tokio::test]
     async fn test_upstream_failover_all_servers_servfail_delivers_error() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let server1 = Ipv4Addr::new(8, 8, 8, 8);
         let server2 = Ipv4Addr::new(8, 8, 4, 4);
         let upstream_servers = vec![server1, server2];
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_req_tx, _tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0x6666;
         let client_xid = 0x2222;
@@ -3109,6 +3127,7 @@ mod tests {
                 query_payload: build_test_query(client_xid, qname.clone()),
                 upstream_servers: upstream_servers.clone(),
                 current_server_idx: 1, // Already on last server
+                active_request_id: 20,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -3128,15 +3147,14 @@ mod tests {
         let mut enc = BinEncoder::new(&mut servfail_bytes);
         servfail_msg.emit(&mut enc).unwrap();
 
-        let server2_addr = SocketAddr::new(IpAddr::V4(server2), DNS_PORT);
         handle_upstream_reply(
+            20,
+            server2,
             &servfail_bytes,
-            server2_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
 
@@ -3266,13 +3284,12 @@ mod tests {
     #[tokio::test]
     async fn test_handle_upstream_reply_rejects_mismatched_question_and_query_type() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let upstream_server = Ipv4Addr::new(8, 8, 8, 8);
-        let legitimate_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
+        let active_request_id = 30;
 
         let (reply_tx, mut reply_rx) = oneshot_channel();
-        let (tcp_req_tx, mut tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+        let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut pending = HashMap::new();
         let upstream_xid = 0x4242;
         let client_xid = 0x1337;
@@ -3297,6 +3314,7 @@ mod tests {
                 query_payload: build_test_query(client_xid, qname.clone()),
                 upstream_servers: vec![upstream_server],
                 current_server_idx: 0,
+                active_request_id,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -3309,13 +3327,13 @@ mod tests {
             Ipv4Addr::new(6, 6, 6, 6),
         );
         handle_upstream_reply(
+            active_request_id,
+            upstream_server,
             &wrong_qname,
-            legitimate_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
         assert!(cache.is_empty());
@@ -3325,13 +3343,13 @@ mod tests {
         // 2. MessageType::Query (QR=0) with matching XID & question must be rejected
         let qr_zero = build_test_query(upstream_xid, qname.clone());
         handle_upstream_reply(
+            active_request_id,
+            upstream_server,
             &qr_zero,
-            legitimate_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
         assert!(cache.is_empty());
@@ -3349,28 +3367,28 @@ mod tests {
         let mut enc = BinEncoder::new(&mut bad_tc_bytes);
         bad_tc.emit(&mut enc).unwrap();
         handle_upstream_reply(
+            active_request_id,
+            upstream_server,
             &bad_tc_bytes,
-            legitimate_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
         assert_eq!(pending.len(), 1);
-        assert!(tcp_req_rx.try_recv().is_err());
+        assert!(upstream_rx.try_recv().is_err());
 
         // 4. Legitimate matching response still succeeds
         let valid_resp = build_test_response(upstream_xid, qname, Ipv4Addr::new(1, 2, 3, 4));
         handle_upstream_reply(
+            active_request_id,
+            upstream_server,
             &valid_resp,
-            legitimate_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
         assert!(pending.is_empty());
@@ -3443,13 +3461,12 @@ mod tests {
     #[tokio::test]
     async fn test_truncated_udp_reply_dispatches_parent_ipc_tcp_query_and_expires() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let upstream_server = Ipv4Addr::new(1, 1, 1, 1);
-        let upstream_addr = SocketAddr::new(IpAddr::V4(upstream_server), DNS_PORT);
+        let active_request_id = 40;
 
         let (reply_tx, reply_rx) = oneshot_channel();
-        let (tcp_req_tx, mut tcp_req_rx) = mpsc_channel(32);
-        let mut tcp_fallback = TcpFallbackState::new(tcp_req_tx);
+        let (upstream_tx, mut upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut pending = HashMap::new();
         let mut cache = HashMap::new();
 
@@ -3476,6 +3493,7 @@ mod tests {
                 query_payload,
                 upstream_servers: vec![upstream_server],
                 current_server_idx: 0,
+                active_request_id,
                 deadline: Instant::now() + UPSTREAM_TIMEOUT,
             },
         );
@@ -3488,13 +3506,13 @@ mod tests {
         trunc_msg.emit(&mut enc).unwrap();
 
         handle_upstream_reply(
+            active_request_id,
+            upstream_server,
             &trunc_bytes,
-            upstream_addr,
             &dummy_dns,
-            &dummy_upstream,
             &mut cache,
             &mut pending,
-            &mut tcp_fallback,
+            &mut upstream_relay,
         )
         .await;
 
@@ -3502,9 +3520,9 @@ mod tests {
             pending.is_empty(),
             "UDP pending entry moved to TCP fallback"
         );
-        assert_eq!(tcp_fallback.pending.len(), 1);
+        assert_eq!(upstream_relay.pending_tcp.len(), 1);
 
-        let ipc_req = tcp_req_rx.try_recv().expect("Dispatched IPC TCP query");
+        let ipc_req = upstream_rx.try_recv().expect("Dispatched IPC TCP query");
         match ipc_req {
             DnsWorkerToParentMsg::UpstreamTcpQuery {
                 request_id,
@@ -3519,11 +3537,11 @@ mod tests {
         }
 
         // Simulate deadline expiry without parent reply: client must receive truncated fallback
-        tcp_fallback.pending.get_mut(&1).unwrap().deadline =
+        upstream_relay.pending_tcp.get_mut(&1).unwrap().deadline =
             Instant::now() - Duration::from_secs(1);
-        expire_pending_tcp_fallbacks(&mut tcp_fallback.pending, &dummy_dns).await;
+        expire_pending_tcp_fallbacks(&mut upstream_relay.pending_tcp, &dummy_dns).await;
 
-        assert!(tcp_fallback.pending.is_empty());
+        assert!(upstream_relay.pending_tcp.is_empty());
         let delivered = reply_rx
             .await
             .expect("Expired fallback delivers truncated reply");
@@ -3657,7 +3675,6 @@ mod tests {
     #[tokio::test]
     async fn test_rate_limiter_runs_before_cache_and_local_lookup() {
         let dummy_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut local_hosts = HashMap::new();
         let mut local_ips = HashMap::new();
         register_local_host(
@@ -3668,10 +3685,7 @@ mod tests {
         );
         let upstream_servers = vec![Ipv4Addr::new(8, 8, 8, 8)];
         let ctx = ForwarderContext {
-            sockets: ForwarderSockets {
-                dns: &dummy_dns,
-                upstream: &dummy_upstream,
-            },
+            dns_socket: &dummy_dns,
             local_table: LocalDnsTable {
                 hosts: &local_hosts,
                 ips: &local_ips,
@@ -3689,6 +3703,8 @@ mod tests {
 
         let mut cache = HashMap::new();
         let mut pending = HashMap::new();
+        let (upstream_tx, _upstream_rx) = mpsc_channel(32);
+        let mut upstream_relay = UpstreamRelayState::new(upstream_tx);
         let mut rate_limiter = DnsRateLimiter::new(1.0, 1.0);
         let mut stats = DnsStatsInfo::default();
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)), 50000);
@@ -3703,6 +3719,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut stats,
         )
@@ -3719,6 +3736,7 @@ mod tests {
             &ctx,
             &mut cache,
             &mut pending,
+            &mut upstream_relay,
             &mut rate_limiter,
             &mut stats,
         )

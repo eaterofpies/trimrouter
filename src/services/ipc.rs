@@ -98,6 +98,11 @@ pub enum DnsParentToWorkerMsg {
     DeregisterLocalHost {
         name: String,
     },
+    UpstreamUdpReply {
+        request_id: u64,
+        from_server: Ipv4Addr,
+        reply: Vec<u8>,
+    },
     UpstreamTcpReply {
         request_id: u64,
         reply: Result<Vec<u8>, String>,
@@ -108,6 +113,11 @@ pub enum DnsParentToWorkerMsg {
 pub enum DnsWorkerToParentMsg {
     Heartbeat {
         stats: DnsStatsInfo,
+    },
+    UpstreamUdpQuery {
+        request_id: u64,
+        server: Ipv4Addr,
+        query: Vec<u8>,
     },
     UpstreamTcpQuery {
         request_id: u64,
@@ -299,6 +309,25 @@ mod tests {
         parent_dns_ipc.send(&tcp_reply_msg).await.unwrap();
         let received_reply = child_dns_ipc.recv().await.unwrap().unwrap();
         assert_eq!(received_reply, tcp_reply_msg);
+
+        // 4c. Upstream UDP DNS relay IPC roundtrip
+        let udp_query_msg = DnsWorkerToParentMsg::UpstreamUdpQuery {
+            request_id: 43,
+            server: Ipv4Addr::new(1, 1, 1, 1),
+            query: vec![0xBB; 36],
+        };
+        child_dns_ipc.send(&udp_query_msg).await.unwrap();
+        let received_udp_query = parent_dns_ipc.recv().await.unwrap().unwrap();
+        assert_eq!(received_udp_query, udp_query_msg);
+
+        let udp_reply_msg = DnsParentToWorkerMsg::UpstreamUdpReply {
+            request_id: 43,
+            from_server: Ipv4Addr::new(1, 1, 1, 1),
+            reply: vec![0xCC; 64],
+        };
+        parent_dns_ipc.send(&udp_reply_msg).await.unwrap();
+        let received_udp_reply = child_dns_ipc.recv().await.unwrap().unwrap();
+        assert_eq!(received_udp_reply, udp_reply_msg);
 
         // 5. SntpClientToParentMsg::SetSystemTime
         let (parent_sntp_ipc, child_sntp_fd) =
