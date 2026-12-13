@@ -169,6 +169,16 @@ async fn run_parent_dns_monitor(
         }
     }
 
+    // 2b. Signal startup sync complete so the worker begins serving traffic with full config
+    if let Err(e) = ipc.send(&DnsParentToWorkerMsg::InitComplete).await {
+        error!(
+            "[dns-forwarder-parent] Failed to send InitComplete to worker: {}",
+            e
+        );
+        terminate_worker(params.child_pid).await;
+        return;
+    }
+
     // 3. Reactive supervisor loop
     let udp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_UDP_QUERIES));
     let tcp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_TCP_QUERIES));
