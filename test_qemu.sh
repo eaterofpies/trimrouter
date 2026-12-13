@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # =========================================================================
 # QEMU Interactive Test Runner (Supports all architectures)
@@ -8,7 +8,7 @@ set -e
 ARCH=${ARCH:-x86_64}
 
 # Ensure the VM image is compiled
-make target/${ARCH}/trimrouter.img ARCH=${ARCH}
+make "target/${ARCH}/trimrouter.img" "ARCH=${ARCH}"
 
 KERNEL="target/${ARCH}/test_boot/vmlinuz"
 INITRAMFS="target/${ARCH}/initramfs.cpio.gz"
@@ -56,7 +56,7 @@ elif [ "$ARCH" = "arm64" ]; then
       -netdev user,id=wan0 \
       -device virtio-net-pci,netdev=lan0,mac=52:54:00:12:34:57 \
       -netdev user,id=lan0,net=192.168.1.0/24,hostfwd=tcp:127.0.0.1:8080-192.168.1.1:80 \
-      -append "console=ttyAMA0,115200 root=/dev/ram0 rdinit=/init quiet net.ifnames=0" \
+      -append "console=ttyAMA0,115200 root=/dev/ram0 rdinit=/init quiet net.ifnames=0 ipv6.disable=1" \
       -nographic
 else
     echo "[qemu] ERROR: Unsupported architecture: $ARCH"
