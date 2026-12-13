@@ -1,9 +1,11 @@
 use std::fs;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use trimrouter::services::Service;
-use trimrouter::services::observability::{ObservabilityReceivers, ObservabilityService};
+use trimrouter::services::observability::{
+    ObservabilityReceivers, ObservabilityService, StatusResponse,
+};
 use trimrouter::services::utils::WanLeaseReceiver;
 
 const MAX_EXPECTED_OBS_WORKER_FDS: usize = 11;
@@ -142,44 +144,61 @@ pub async fn test_observability_subsystem(lease_rx: WanLeaseReceiver) -> Result<
     }
 
     // 1. Connect and test GET /
-    let mut stream = TcpStream::connect(("192.168.1.1", test_port))
-        .await
-        .map_err(|e| format!("Failed to connect to observability server: {}", e))?;
-
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: router.lan\r\n\r\n")
-        .await
-        .map_err(|e| format!("Failed to write GET / request: {}", e))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| format!("Failed to read response line: {}", e))?;
-
-    if !status_line.contains("200 OK") {
+    let html_resp = http_get_full(test_port, "/", "router.lan").await?;
+    if !html_resp.starts_with("HTTP/1.1 200 OK")
+        || !html_resp.contains("id=\"sys-cpu\"")
+        || !html_resp.contains("id=\"cpu-cores-grid\"")
+    {
         let _ = svc.stop().await;
-        return Err(format!("Expected 200 OK for GET /, got: {}", status_line));
+        return Err(format!(
+            "Expected 200 OK with CPU usage and per-core grid for GET /, got: {}",
+            html_resp.lines().next().unwrap_or("")
+        ));
     }
 
     // 1b. Connect and test GET /dashboard.js
     let js_resp = http_get_full(test_port, "/dashboard.js", "192.168.1.1:8088").await?;
-    if !js_resp.starts_with("HTTP/1.1 200 OK") {
+    if !js_resp.starts_with("HTTP/1.1 200 OK")
+        || !js_resp.contains("cpu_usage_percent")
+        || !js_resp.contains("cpu_cores_percent")
+    {
         let _ = svc.stop().await;
         return Err(format!(
-            "Expected 200 OK for GET /dashboard.js, got: {}",
+            "Expected 200 OK with per-core CPU usage renderer for GET /dashboard.js, got: {}",
             js_resp.lines().next().unwrap_or("")
         ));
     }
 
     // 2. Connect and test GET /api/status (verifies parent-pushed snapshot payload)
     let api_resp = http_get_full(test_port, "/api/status", "router.lan").await?;
-    if !api_resp.starts_with("HTTP/1.1 200 OK") || !api_resp.contains("\"192.168.1.1\"") {
+    let Some((_, api_body)) = api_resp.split_once("\r\n\r\n") else {
         let _ = svc.stop().await;
         return Err(format!(
-            "Expected 200 OK with LAN IP in /api/status, got: {}",
+            "Malformed HTTP response from /api/status: {}",
             api_resp
+        ));
+    };
+    let status: StatusResponse = match serde_json::from_str(api_body) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let _ = svc.stop().await;
+            return Err(format!("Invalid JSON in /api/status: {} ({})", e, api_body));
+        }
+    };
+    if !api_resp.starts_with("HTTP/1.1 200 OK")
+        || status.network.lan.ip != "192.168.1.1"
+        || !(0.0..=100.0).contains(&status.system.cpu_usage_percent)
+        || status.system.cpu_cores_percent.is_empty()
+        || !status
+            .system
+            .cpu_cores_percent
+            .iter()
+            .all(|p| (0.0..=100.0).contains(p))
+    {
+        let _ = svc.stop().await;
+        return Err(format!(
+            "Unexpected /api/status payload (lan_ip={}, cpu={}, cores={:?})",
+            status.network.lan.ip, status.system.cpu_usage_percent, status.system.cpu_cores_percent
         ));
     }
 
