@@ -7,7 +7,12 @@ use rtnetlink::packet_route::address::AddressAttribute;
 use rtnetlink::packet_route::link::LinkFlags;
 use rtnetlink::{Error as NetlinkError, Handle, LinkUnspec};
 use std::fs;
+use std::io::Error as IoError;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use tokio::runtime::Id as RuntimeId;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 
 pub const WAN_INTERFACE: &str = "wan";
 pub const LAN_INTERFACE: &str = "lan";
@@ -15,6 +20,47 @@ const PROC_IP_FORWARD_PATH: &str = "/proc/sys/net/ipv4/ip_forward";
 const PROC_RP_FILTER_ALL_PATH: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 const PROC_RP_FILTER_DEFAULT_PATH: &str = "/proc/sys/net/ipv4/conf/default/rp_filter";
 const STRICT_RP_FILTER_VALUE: &str = "1";
+
+struct SharedRtnetlink {
+    runtime_id: RuntimeId,
+    handle: Arc<AsyncMutex<Handle>>,
+    connection_task: JoinHandle<()>,
+}
+
+static SHARED_RTNETLINK: Mutex<Vec<SharedRtnetlink>> = Mutex::new(Vec::new());
+
+/// Acquires exclusive access to a lazily initialized shared `rtnetlink::Handle` scoped to the
+/// current Tokio runtime.
+///
+/// Reuses a single netlink socket and driver task across callers on the same runtime while
+/// serializing requests with an async mutex so concurrent Linux `NLM_F_DUMP` queries cannot
+/// collide with `EBUSY` (`os error 16`) on the shared socket.
+pub async fn shared_rtnetlink_handle() -> Result<OwnedMutexGuard<Handle>, IoError> {
+    let runtime_id = tokio::runtime::Handle::current().id();
+    let shared_handle = {
+        let mut guard = SHARED_RTNETLINK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        guard.retain(|shared| !shared.connection_task.is_finished());
+
+        if let Some(shared) = guard.iter().find(|s| s.runtime_id == runtime_id) {
+            Arc::clone(&shared.handle)
+        } else {
+            let (connection, handle, _) = rtnetlink::new_connection()?;
+            let connection_task = tokio::spawn(connection);
+            let shared_handle = Arc::new(AsyncMutex::new(handle));
+            guard.push(SharedRtnetlink {
+                runtime_id,
+                handle: Arc::clone(&shared_handle),
+                connection_task,
+            });
+            shared_handle
+        }
+    };
+
+    Ok(shared_handle.lock_owned().await)
+}
 
 pub fn enable_strict_reverse_path_filtering() -> Result<(), RouterError> {
     debug!("[network] Enabling strict Reverse Path Filtering (rp_filter)...");
@@ -41,9 +87,8 @@ pub async fn configure_network_init() -> Result<(), RouterError> {
     // 2. Enable strict Reverse Path Filtering (RFC 3704 / BCP 38)
     enable_strict_reverse_path_filtering()?;
 
-    // 3. Open rtnetlink connection
-    let (connection, handle, _) = rtnetlink::new_connection()?;
-    tokio::spawn(connection);
+    // 3. Acquire shared rtnetlink handle
+    let handle = shared_rtnetlink_handle().await?;
 
     // 4. Configure Loopback ('lo') (Link UP only, kernel auto-assigns 127.0.0.1/8)
     debug!("[network] Configuring loopback interface (lo)...");
@@ -96,8 +141,7 @@ async fn configure_interface(
 }
 
 pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, RouterError> {
-    let (connection, handle, _) = rtnetlink::new_connection()?;
-    tokio::spawn(connection);
+    let handle = shared_rtnetlink_handle().await?;
 
     let mut links = handle.link().get().match_name(name.to_string()).execute();
     let Some(link) = links.try_next().await? else {
@@ -112,6 +156,7 @@ pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, R
 
     // Flush stale IPv4 addresses and check if the expected one is already set
     let mut already_configured = false;
+    let mut stale_addrs = Vec::new();
     let mut addrs = handle.address().get().execute();
     while let Some(addr_msg) = addrs.try_next().await? {
         if addr_msg.header.index == index && matches!(addr_msg.header.family, AddressFamily::Inet) {
@@ -126,13 +171,17 @@ pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, R
             if is_match {
                 already_configured = true;
             } else {
-                if let Err(e) = handle.address().del(addr_msg).execute().await {
-                    debug!(
-                        "[network] Failed to delete stale IP from interface {}: {}",
-                        name, e
-                    );
-                }
+                stale_addrs.push(addr_msg);
             }
+        }
+    }
+
+    for addr_msg in stale_addrs {
+        if let Err(e) = handle.address().del(addr_msg).execute().await {
+            debug!(
+                "[network] Failed to delete stale IP from interface {}: {}",
+                name, e
+            );
         }
     }
 
@@ -153,8 +202,7 @@ pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, R
 }
 
 pub async fn ensure_interface_up(name: &str) -> Result<bool, RouterError> {
-    let (connection, handle, _) = rtnetlink::new_connection()?;
-    tokio::spawn(connection);
+    let handle = shared_rtnetlink_handle().await?;
 
     let mut links = handle.link().get().match_name(name.to_string()).execute();
     let Some(link) = links.try_next().await? else {
@@ -178,8 +226,7 @@ pub async fn ensure_interface_up(name: &str) -> Result<bool, RouterError> {
 }
 
 pub async fn get_interface_index(name: &str) -> Option<u32> {
-    let (connection, handle, _) = rtnetlink::new_connection().ok()?;
-    tokio::spawn(connection);
+    let handle = shared_rtnetlink_handle().await.ok()?;
 
     let mut links = handle.link().get().match_name(name.to_string()).execute();
     let link = links.try_next().await.ok()??;
@@ -187,20 +234,131 @@ pub async fn get_interface_index(name: &str) -> Option<u32> {
 }
 
 pub async fn flush_ipv4_addresses(name: &str, index: u32) -> Result<(), RouterError> {
-    let (connection, handle, _) = rtnetlink::new_connection()?;
-    tokio::spawn(connection);
+    let handle = shared_rtnetlink_handle().await?;
 
+    let mut to_delete = Vec::new();
     let mut addrs = handle.address().get().execute();
     while let Some(addr_msg) = addrs.try_next().await? {
         if addr_msg.header.index == index && matches!(addr_msg.header.family, AddressFamily::Inet) {
-            debug!(
-                "[network] Deleting address on interface {} (prefix_len={}) during cleanup",
-                name, addr_msg.header.prefix_len
-            );
-            if let Err(e) = handle.address().del(addr_msg).execute().await {
-                warn!("[network] Failed to delete address on {}: {}", name, e);
-            }
+            to_delete.push(addr_msg);
+        }
+    }
+
+    for addr_msg in to_delete {
+        debug!(
+            "[network] Deleting address on interface {} (prefix_len={}) during cleanup",
+            name, addr_msg.header.prefix_len
+        );
+        if let Err(e) = handle.address().del(addr_msg).execute().await {
+            warn!("[network] Failed to delete address on {}: {}", name, e);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn current_shared_task_id() -> Option<tokio::task::Id> {
+        let runtime_id = tokio::runtime::Handle::current().id();
+        let guard = SHARED_RTNETLINK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .find(|s| s.runtime_id == runtime_id)
+            .map(|s| s.connection_task.id())
+    }
+
+    #[tokio::test]
+    async fn test_shared_rtnetlink_handle_reuses_driver_task_and_serializes_concurrent_dumps() {
+        let idx1 = {
+            let h1 = shared_rtnetlink_handle().await.expect("first handle");
+            let lo1 = h1
+                .link()
+                .get()
+                .match_name("lo".to_string())
+                .execute()
+                .try_next()
+                .await
+                .expect("query lo via h1")
+                .expect("lo exists");
+            lo1.header.index
+        };
+        let task_id_1 = current_shared_task_id().expect("task id 1");
+
+        // Run two concurrent RTM_GETADDR dumps to verify serialization avoids kernel EBUSY.
+        let dump = || async {
+            let h = shared_rtnetlink_handle().await.expect("dump handle");
+            let mut addrs = h.address().get().execute();
+            let mut count = 0usize;
+            while addrs
+                .try_next()
+                .await
+                .expect("dump addr without EBUSY")
+                .is_some()
+            {
+                count += 1;
+            }
+            count
+        };
+        let (c1, c2) = tokio::join!(dump(), dump());
+        let task_id_2 = current_shared_task_id().expect("task id 2");
+
+        assert_eq!(
+            task_id_1, task_id_2,
+            "repeated calls on the same runtime must reuse the shared rtnetlink driver task"
+        );
+        assert!(c1 > 0 && c2 > 0);
+        assert_eq!(get_interface_index("lo").await, Some(idx1));
+    }
+
+    #[test]
+    fn test_shared_rtnetlink_handle_recreates_across_runtimes() {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build rt1");
+        let (idx1, task_id_1) = rt1.block_on(async {
+            let h = shared_rtnetlink_handle().await.expect("rt1 handle");
+            let tid = current_shared_task_id().expect("rt1 task id");
+            let lo = h
+                .link()
+                .get()
+                .match_name("lo".to_string())
+                .execute()
+                .try_next()
+                .await
+                .expect("rt1 query")
+                .expect("lo exists");
+            (lo.header.index, tid)
+        });
+        drop(rt1);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build rt2");
+        let (idx2, task_id_2) = rt2.block_on(async {
+            let h = shared_rtnetlink_handle().await.expect("rt2 handle");
+            let tid = current_shared_task_id().expect("rt2 task id");
+            let lo = h
+                .link()
+                .get()
+                .match_name("lo".to_string())
+                .execute()
+                .try_next()
+                .await
+                .expect("rt2 query")
+                .expect("lo exists");
+            (lo.header.index, tid)
+        });
+
+        assert_ne!(
+            task_id_1, task_id_2,
+            "new runtime must establish a new driver task"
+        );
+        assert_eq!(idx1, idx2);
+    }
 }

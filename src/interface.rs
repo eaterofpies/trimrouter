@@ -537,15 +537,14 @@ async fn handle_del_link(
     }
 }
 
-fn create_rtnetlink_handle() -> Result<rtnetlink::Handle, RouterError> {
-    let (connection, handle, _) = rtnetlink::new_connection()?;
-    tokio::spawn(connection);
-    Ok(handle)
+async fn acquire_rtnetlink_handle()
+-> Result<tokio::sync::OwnedMutexGuard<rtnetlink::Handle>, RouterError> {
+    Ok(network::shared_rtnetlink_handle().await?)
 }
 
 /// Finds the kernel interface index and current name matching the target MAC address.
 pub async fn find_interface_by_mac(target_mac: MacAddr) -> Option<(u32, String)> {
-    let handle = create_rtnetlink_handle().ok()?;
+    let handle = acquire_rtnetlink_handle().await.ok()?;
 
     let mut links = handle.link().get().execute();
     while let Ok(Some(link)) = links.try_next().await {
@@ -564,19 +563,26 @@ async fn free_colliding_interface_name(
     target_name: &str,
     target_index: u32,
 ) -> Result<(), RouterError> {
-    let handle = create_rtnetlink_handle()?;
-    let mut links = handle.link().get().execute();
-    while let Ok(Some(link)) = links.try_next().await {
-        let index = link.header.index;
-        let (name, _) = parse_link_attributes(link.attributes);
-        if index != target_index && name.as_deref() == Some(target_name) {
-            let temp_name = format!("{}_old_{}", target_name, index);
-            warn!(
-                "[interface] Interface name collision: renaming existing interface {} (index {}) to {} to free up the name",
-                target_name, index, temp_name
-            );
-            rename_interface_by_index(index, &temp_name).await?;
+    let handle = acquire_rtnetlink_handle().await?;
+    let mut colliding = Vec::new();
+    {
+        let mut links = handle.link().get().execute();
+        while let Ok(Some(link)) = links.try_next().await {
+            let index = link.header.index;
+            let (name, _) = parse_link_attributes(link.attributes);
+            if index != target_index && name.as_deref() == Some(target_name) {
+                let temp_name = format!("{}_old_{}", target_name, index);
+                colliding.push((index, temp_name));
+            }
         }
+    }
+
+    for (index, temp_name) in colliding {
+        warn!(
+            "[interface] Interface name collision: renaming existing interface {} (index {}) to {} to free up the name",
+            target_name, index, temp_name
+        );
+        rename_interface_with_handle(&handle, index, &temp_name).await?;
     }
     Ok(())
 }
@@ -609,8 +615,15 @@ pub async fn rename_and_up_interface(
 
 /// Utility function to rename an interface by kernel index via netlink.
 async fn rename_interface_by_index(index: u32, new_name: &str) -> Result<(), RouterError> {
-    let handle = create_rtnetlink_handle()?;
+    let handle = acquire_rtnetlink_handle().await?;
+    rename_interface_with_handle(&handle, index, new_name).await
+}
 
+async fn rename_interface_with_handle(
+    handle: &rtnetlink::Handle,
+    index: u32,
+    new_name: &str,
+) -> Result<(), RouterError> {
     let msg_down = LinkUnspec::new_with_index(index).down().build();
     handle.link().change(msg_down).execute().await?;
 
