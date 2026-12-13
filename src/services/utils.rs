@@ -169,9 +169,9 @@ fn find_mac_address_attribute(attributes: Vec<LinkAttribute>) -> Option<MacAddr>
 }
 
 pub async fn get_interface_mac(ifname: &str) -> Result<MacAddr, String> {
-    let (connection, handle, _) = rtnetlink::new_connection()
+    let handle = crate::network::shared_rtnetlink_handle()
+        .await
         .map_err(|e| format!("Failed to open netlink connection: {}", e))?;
-    tokio::spawn(connection);
 
     let mut links = handle.link().get().match_name(ifname.to_string()).execute();
     let link = match links.try_next().await {
@@ -429,6 +429,57 @@ impl RawPacketSocket {
                 Err(err) => return Err(err),
             }
         }
+    }
+}
+
+const RAW_RECV_ERROR_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const RAW_RECV_ERROR_MAX_BACKOFF: Duration = Duration::from_millis(500);
+const RAW_RECV_ERROR_MAX_SHIFT: u32 = 4;
+
+/// Tracks bounded exponential backoff after persistent `RawPacketSocket::recv()` errors
+/// (e.g. `ENETDOWN` / `ENODEV`) so parent `tokio::select!` loops avoid CPU spinning while
+/// keeping IPC and shutdown handling responsive.
+#[derive(Debug, Default)]
+pub struct RawSocketErrorBackoff {
+    consecutive_errors: u32,
+    backoff_until: Option<tokio::time::Instant>,
+}
+
+impl RawSocketErrorBackoff {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.backoff_until.is_some()
+    }
+
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.backoff_until
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_errors = 0;
+        self.backoff_until = None;
+    }
+
+    pub fn record_error(&mut self) -> Duration {
+        let delay = self.next_delay();
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        self.backoff_until = Some(tokio::time::Instant::now() + delay);
+        delay
+    }
+
+    pub fn clear_deadline(&mut self) {
+        self.backoff_until = None;
+    }
+
+    fn next_delay(&self) -> Duration {
+        let shift = self.consecutive_errors.min(RAW_RECV_ERROR_MAX_SHIFT);
+        let multiplier = 1u32 << shift;
+        RAW_RECV_ERROR_INITIAL_BACKOFF
+            .saturating_mul(multiplier)
+            .min(RAW_RECV_ERROR_MAX_BACKOFF)
     }
 }
 
@@ -1348,5 +1399,30 @@ mod tests {
         let mut bad_udp_large = valid.clone();
         bad_udp_large[38..40].copy_from_slice(&9999u16.to_be_bytes());
         assert!(parse_dhcp_payload(&bad_udp_large, dhcproto::v4::SERVER_PORT).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_raw_socket_error_backoff_progression_and_reset() {
+        let mut backoff = RawSocketErrorBackoff::new();
+        assert!(!backoff.is_paused());
+        assert!(backoff.deadline().is_none());
+
+        assert_eq!(backoff.record_error(), Duration::from_millis(50));
+        assert!(backoff.is_paused());
+        assert!(backoff.deadline().is_some());
+
+        // Clearing the expired deadline resumes recv without resetting error streak.
+        backoff.clear_deadline();
+        assert!(!backoff.is_paused());
+        assert_eq!(backoff.record_error(), Duration::from_millis(100));
+        assert_eq!(backoff.record_error(), Duration::from_millis(200));
+        assert_eq!(backoff.record_error(), Duration::from_millis(400));
+        assert_eq!(backoff.record_error(), Duration::from_millis(500));
+        assert_eq!(backoff.record_error(), Duration::from_millis(500));
+
+        // A successful recv resets the streak back to the initial delay.
+        backoff.record_success();
+        assert!(!backoff.is_paused());
+        assert_eq!(backoff.record_error(), Duration::from_millis(50));
     }
 }

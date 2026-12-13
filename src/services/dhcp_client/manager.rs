@@ -5,9 +5,9 @@ use crate::services::DHCP_CLIENT_SERVICE_NAME;
 use crate::services::ipc::{DhcpClientParentToWorkerMsg, DhcpClientToParentMsg, IpcEndpoint};
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{
-    CleanOption, RawPacketSocket, WanLease, WanLeaseSender, get_interface_mac,
-    is_valid_upstream_resolver, mask_to_prefix_len, prefix_len_to_mask, setup_worker_sockets,
-    terminate_worker,
+    CleanOption, RawPacketSocket, RawSocketErrorBackoff, WanLease, WanLeaseSender,
+    get_interface_mac, is_valid_upstream_resolver, mask_to_prefix_len, prefix_len_to_mask,
+    setup_worker_sockets, terminate_worker,
 };
 use dhcproto::v4::CLIENT_PORT;
 use dhcproto::{Encodable, Encoder};
@@ -316,11 +316,22 @@ async fn run_parent_dhcp_monitor(
     };
 
     let mut raw_buf = [0u8; 2048];
+    let mut raw_recv_backoff = RawSocketErrorBackoff::new();
     loop {
+        let raw_recv_enabled = !raw_recv_backoff.is_paused();
+        let raw_backoff_deadline = raw_recv_backoff.deadline();
         tokio::select! {
-            read_res = raw_sock.recv(&mut raw_buf) => {
+            _ = async {
+                if let Some(deadline) = raw_backoff_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if raw_backoff_deadline.is_some() => {
+                raw_recv_backoff.clear_deadline();
+            }
+            read_res = raw_sock.recv(&mut raw_buf), if raw_recv_enabled => {
                 match read_res {
                     Ok(n) => {
+                        raw_recv_backoff.record_success();
                         let frame = raw_buf[..n].to_vec();
                         let msg = DhcpClientParentToWorkerMsg::RawPacket { frame };
                         if let Err(e) = ipc.send(&msg).await {
@@ -329,7 +340,11 @@ async fn run_parent_dhcp_monitor(
                         }
                     }
                     Err(e) => {
-                        warn!("[dhcp-client-parent] Socket read error: {}. Continuing.", e);
+                        let delay = raw_recv_backoff.record_error();
+                        warn!(
+                            "[dhcp-client-parent] Socket read error: {}. Backing off for {:?}.",
+                            e, delay
+                        );
                     }
                 }
             }
@@ -454,8 +469,7 @@ pub async fn configure_wan(
         .await
         .map_err(|e| DhcpError::Protocol(e.to_string()))?;
 
-    let (connection, handle, _) = rtnetlink::new_connection()?;
-    tokio::spawn(connection);
+    let handle = crate::network::shared_rtnetlink_handle().await?;
 
     let message = rtnetlink::LinkUnspec::new_with_index(index).up().build();
     handle.link().change(message).execute().await?;

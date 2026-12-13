@@ -9,8 +9,8 @@ use crate::services::ipc::{
 use crate::services::observability::DhcpLeasesSender;
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{
-    ROUTER_HOSTNAME, RawPacketSocket, get_interface_mac, sanitize_hostname, setup_worker_sockets,
-    terminate_worker,
+    ROUTER_HOSTNAME, RawPacketSocket, RawSocketErrorBackoff, get_interface_mac, sanitize_hostname,
+    setup_worker_sockets, terminate_worker,
 };
 use dhcproto::v4::{MessageType, SERVER_PORT};
 use futures_util::StreamExt;
@@ -537,12 +537,23 @@ async fn run_parent_dhcp_server_monitor(
     );
 
     let mut raw_buf = [0u8; 2048];
+    let mut raw_recv_backoff = RawSocketErrorBackoff::new();
     loop {
+        let raw_recv_enabled = !raw_recv_backoff.is_paused();
+        let raw_backoff_deadline = raw_recv_backoff.deadline();
         tokio::select! {
             _ = params.shutdown_rx.changed() => break,
-            read_res = raw_sock.recv(&mut raw_buf) => {
+            _ = async {
+                if let Some(deadline) = raw_backoff_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if raw_backoff_deadline.is_some() => {
+                raw_recv_backoff.clear_deadline();
+            }
+            read_res = raw_sock.recv(&mut raw_buf), if raw_recv_enabled => {
                 match read_res {
                     Ok(n) => {
+                        raw_recv_backoff.record_success();
                         let frame = raw_buf[..n].to_vec();
                         let msg = DhcpServerParentToWorkerMsg::RawPacket { frame };
                         if let Err(e) = ipc.send(&msg).await {
@@ -551,7 +562,11 @@ async fn run_parent_dhcp_server_monitor(
                         }
                     }
                     Err(e) => {
-                        warn!("[dhcp-server-parent] Socket read error: {}. Continuing.", e);
+                        let delay = raw_recv_backoff.record_error();
+                        warn!(
+                            "[dhcp-server-parent] Socket read error: {}. Backing off for {:?}.",
+                            e, delay
+                        );
                     }
                 }
             }
