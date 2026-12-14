@@ -5,7 +5,8 @@ use dhcproto::{Decodable, Decoder};
 use futures_util::TryStreamExt;
 use libc::{SO_ATTACH_FILTER, SOL_SOCKET, sock_filter, sock_fprog, socklen_t};
 use log::{debug, info, warn};
-use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::unistd::{Gid, Uid, chdir, chroot, setgroups, setresgid, setresuid};
 use pktbaffle::{LinkType, Program, Target, compile};
 use pnet::packet::Packet;
 use pnet::packet::ethernet::{EtherTypes, EthernetPacket};
@@ -652,19 +653,8 @@ pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), std::io::Error> {
     perms.set_mode(0o555);
     fs::set_permissions(CHROOT_JAIL_PATH, perms)?;
 
-    let chroot_path = std::ffi::CString::new(CHROOT_JAIL_PATH).map_err(std::io::Error::other)?;
-    // SAFETY: `chroot_path` is a valid NUL-terminated C string pointing to a verified directory.
-    let res = unsafe { libc::chroot(chroot_path.as_ptr()) };
-    if res != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    let chdir_path = std::ffi::CString::new("/").map_err(std::io::Error::other)?;
-    // SAFETY: `chdir_path` is a valid NUL-terminated C string (`"/"`).
-    let res = unsafe { libc::chdir(chdir_path.as_ptr()) };
-    if res != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    chroot(CHROOT_JAIL_PATH).map_err(std::io::Error::from)?;
+    chdir("/").map_err(std::io::Error::from)?;
 
     caps::clear(None, caps::CapSet::Bounding).map_err(std::io::Error::other)?;
     caps::clear(None, caps::CapSet::Ambient).map_err(std::io::Error::other)?;
@@ -742,18 +732,10 @@ pub fn setup_worker_sockets<InMsg: for<'a> Deserialize<'a>>(
 /// Enables `O_NONBLOCK` using `fcntl(F_GETFL/F_SETFL)` instead of `std::net::*::set_nonblocking`,
 /// which uses `ioctl(FIONBIO)` on Linux—allowing `SYS_ioctl` to stay blocked in worker seccomp.
 fn set_fd_nonblocking_fcntl(fd: &OwnedFd) -> Result<(), std::io::Error> {
-    let raw_fd = fd.as_raw_fd();
-    // SAFETY: `fd` is a valid open `OwnedFd` and `F_GETFL`/`F_SETFL` take no pointers.
-    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if (flags & libc::O_NONBLOCK) == 0 {
-        // SAFETY: `fd` is a valid open `OwnedFd` and `flags | O_NONBLOCK` is a valid flag mask.
-        let res = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-        if res < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+    let raw_flags = fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?;
+    let flags = OFlag::from_bits_retain(raw_flags);
+    if !flags.contains(OFlag::O_NONBLOCK) {
+        fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
     }
     Ok(())
 }
