@@ -221,6 +221,20 @@ impl DhcpClientInternal {
         ))
     }
 
+    async fn wait_bound_interval(&self, duration: Duration) -> Result<(), DhcpError> {
+        tokio::select! {
+            _ = sleep(duration) => Ok(()),
+            msg = self.ipc.recv() => match msg {
+                Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { .. })) => Ok(()),
+                Ok(None) | Err(_) => {
+                    info!("[dhcp-client-worker] Parent closed IPC. Shutting down.");
+                    self.deconfigure().await;
+                    Err(DhcpError::Protocol("IPC closed by parent".to_string()))
+                }
+            },
+        }
+    }
+
     async fn bound_phase(&self, mut ack: DhcpAck) -> Result<(), DhcpError> {
         self.apply_lease_config(ack.ip, ack.mask, ack.gateway, &ack.dns_servers)
             .await?;
@@ -242,23 +256,10 @@ impl DhcpClientInternal {
                     BOUND_HEARTBEAT_INTERVAL_SECS,
                     (t1_secs - elapsed) as u64,
                 ));
-                tokio::select! {
-                    _ = sleep(sleep_duration) => {}
-                    msg = self.ipc.recv() => {
-                        match msg {
-                            Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { .. })) => {}
-                            Ok(None) | Err(_) => {
-                                info!("[dhcp-client-worker] Parent closed IPC. Shutting down.");
-                                self.deconfigure().await;
-                                return Err(DhcpError::Protocol("IPC closed by parent".to_string()));
-                            }
-                        }
-                    }
-                }
+                self.wait_bound_interval(sleep_duration).await?;
                 continue;
             }
 
-            // Perform lease renewal phase
             match self
                 .renew_lease(ack.ip, t2_secs, ack.lease_secs, ack.server_ip, bound_at)
                 .await

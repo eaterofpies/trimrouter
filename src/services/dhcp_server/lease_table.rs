@@ -648,6 +648,16 @@ async fn run_lease_actor_loop(mut rx: mpsc::Receiver<LeaseCommand>) {
     }
 }
 
+fn resolve_existing_client_ip(leases: &LeaseTable, client_mac: MacAddr) -> Option<Ipv4Addr> {
+    let now = Instant::now();
+    if let Some(static_lease) = leases.static_leases.get(&client_mac) {
+        return (!leases.is_conflict_active(static_lease.ip)).then_some(static_lease.ip);
+    }
+    leases
+        .get(&client_mac)
+        .and_then(|l| (l.expiry > now && !leases.is_conflict_active(l.ip)).then_some(l.ip))
+}
+
 fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
     match cmd {
         LeaseCommand::SetStaticLeases {
@@ -661,15 +671,7 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
             client_mac,
             reply_tx,
         } => {
-            let now = Instant::now();
-            let ip = if let Some(static_lease) = leases.static_leases.get(&client_mac) {
-                (!leases.is_conflict_active(static_lease.ip)).then_some(static_lease.ip)
-            } else {
-                leases.get(&client_mac).and_then(|l| {
-                    (l.expiry > now && !leases.is_conflict_active(l.ip)).then_some(l.ip)
-                })
-            };
-            let _ = reply_tx.send(ip);
+            let _ = reply_tx.send(resolve_existing_client_ip(leases, client_mac));
         }
         LeaseCommand::AllocateCandidate {
             client_mac,
@@ -677,8 +679,7 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
             server_ip,
             reply_tx,
         } => {
-            let ip = leases.allocate_candidate(client_mac, net, server_ip);
-            let _ = reply_tx.send(ip);
+            let _ = reply_tx.send(leases.allocate_candidate(client_mac, net, server_ip));
         }
         LeaseCommand::ConfirmLease {
             client_mac,
@@ -695,6 +696,12 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
                 },
             );
         }
+        other => handle_lease_validation_and_maintenance(other, leases),
+    }
+}
+
+fn handle_lease_validation_and_maintenance(cmd: LeaseCommand, leases: &mut LeaseTable) {
+    match cmd {
         LeaseCommand::ValidateRequestIp {
             client_mac,
             requested_ip,
@@ -702,8 +709,8 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
             net,
             reply_tx,
         } => {
-            let result = leases.validate_request_ip(client_mac, requested_ip, server_ip, net);
-            let _ = reply_tx.send(result);
+            let _ =
+                reply_tx.send(leases.validate_request_ip(client_mac, requested_ip, server_ip, net));
         }
         LeaseCommand::ValidateAndConfirmRequest {
             client_mac,
@@ -714,23 +721,27 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
             requested_hostname,
             reply_tx,
         } => {
-            let result = leases.validate_and_confirm(
+            let _ = reply_tx.send(leases.validate_and_confirm(
                 client_mac,
                 requested_ip,
                 server_ip,
                 net,
                 duration,
                 requested_hostname,
-            );
-            let _ = reply_tx.send(result);
+            ));
         }
+        other => handle_lease_maintenance_command(other, leases),
+    }
+}
+
+fn handle_lease_maintenance_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
+    match cmd {
         LeaseCommand::CheckConflict {
             target_ip,
             client_mac,
             reply_tx,
         } => {
-            let is_conflict = leases.is_ip_taken_by_other(target_ip, client_mac);
-            let _ = reply_tx.send(is_conflict);
+            let _ = reply_tx.send(leases.is_ip_taken_by_other(target_ip, client_mac));
         }
         LeaseCommand::RecordConflict { ip, duration } => {
             leases.record_conflict(ip, duration);
@@ -739,20 +750,18 @@ fn handle_lease_command(cmd: LeaseCommand, leases: &mut LeaseTable) {
             client_mac,
             reply_tx,
         } => {
-            let removed = leases.remove(&client_mac).map(|l| (l.ip, l.hostname));
-            let _ = reply_tx.send(removed);
+            let _ = reply_tx.send(leases.remove(&client_mac).map(|l| (l.ip, l.hostname)));
         }
         LeaseCommand::EvictExpired { reply_tx } => {
-            let expired = leases.evict_expired();
-            let _ = reply_tx.send(expired);
+            let _ = reply_tx.send(leases.evict_expired());
         }
         LeaseCommand::AddNeighbor { mac, ip } => {
             leases.update_from_neighbor(mac, ip);
         }
         LeaseCommand::GetActiveLeases { reply_tx } => {
-            let active = leases.get_active_leases();
-            let _ = reply_tx.send(active);
+            let _ = reply_tx.send(leases.get_active_leases());
         }
+        _ => unreachable!("handled in handle_lease_command"),
     }
 }
 

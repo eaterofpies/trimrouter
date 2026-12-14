@@ -143,39 +143,28 @@ async fn configure_interface(
     Ok(())
 }
 
-pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, RouterError> {
-    let handle = shared_rtnetlink_handle().await?;
-
-    let mut links = handle.link().get().match_name(name.to_string()).execute();
-    let Some(link) = links.try_next().await? else {
-        return Ok(false); // Link does not exist yet (e.g. unplugged)
-    };
-    let index = link.header.index;
-
-    // Parse target IP/subnet
-    let expected_net = ip_cidr.parse::<Ipv4Net>()?;
-    let expected_ip = IpAddr::V4(expected_net.addr());
-    let expected_prefix = expected_net.prefix_len();
-
-    // Flush stale IPv4 addresses and check if the expected one is already set
+async fn flush_stale_ipv4_addrs(
+    handle: &Handle,
+    name: &str,
+    index: u32,
+    expected_ip: IpAddr,
+    expected_prefix: u8,
+) -> Result<bool, RouterError> {
     let mut already_configured = false;
     let mut stale_addrs = Vec::new();
     let mut addrs = handle.address().get().execute();
     while let Some(addr_msg) = addrs.try_next().await? {
-        if addr_msg.header.index == index && matches!(addr_msg.header.family, AddressFamily::Inet) {
-            let is_match = addr_msg.attributes.iter().any(|attr| {
-                if let AddressAttribute::Local(ip) = attr {
-                    *ip == expected_ip && addr_msg.header.prefix_len == expected_prefix
-                } else {
-                    false
-                }
-            });
-
-            if is_match {
-                already_configured = true;
-            } else {
-                stale_addrs.push(addr_msg);
-            }
+        if addr_msg.header.index != index || !matches!(addr_msg.header.family, AddressFamily::Inet)
+        {
+            continue;
+        }
+        let is_match = addr_msg.attributes.iter().any(|attr| {
+            matches!(attr, AddressAttribute::Local(ip) if *ip == expected_ip && addr_msg.header.prefix_len == expected_prefix)
+        });
+        if is_match {
+            already_configured = true;
+        } else {
+            stale_addrs.push(addr_msg);
         }
     }
 
@@ -187,7 +176,24 @@ pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, R
             );
         }
     }
+    Ok(already_configured)
+}
 
+pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, RouterError> {
+    let handle = shared_rtnetlink_handle().await?;
+
+    let mut links = handle.link().get().match_name(name.to_string()).execute();
+    let Some(link) = links.try_next().await? else {
+        return Ok(false); // Link does not exist yet (e.g. unplugged)
+    };
+    let index = link.header.index;
+
+    let expected_net = ip_cidr.parse::<Ipv4Net>()?;
+    let expected_ip = IpAddr::V4(expected_net.addr());
+    let expected_prefix = expected_net.prefix_len();
+
+    let already_configured =
+        flush_stale_ipv4_addrs(&handle, name, index, expected_ip, expected_prefix).await?;
     if !already_configured {
         match handle
             .address()

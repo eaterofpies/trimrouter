@@ -108,6 +108,75 @@ async fn sync_initial_static_leases(
     }
 }
 
+async fn send_worker_heartbeat_and_evictions(
+    leases: &LeaseHandle,
+    ipc: &IpcEndpoint<DhcpServerParentToWorkerMsg>,
+) {
+    let active_leases = leases.get_active_leases().await;
+    if let Err(e) = ipc
+        .send(&DhcpServerWorkerToParentMsg::Heartbeat {
+            leases: active_leases,
+        })
+        .await
+    {
+        debug!(
+            "[dhcp-server-worker] Failed to send heartbeat to parent: {}",
+            e
+        );
+    }
+    for name in leases.evict_expired().await {
+        let msg = DhcpServerWorkerToParentMsg::DeregisterLocalHost { name };
+        if let Err(e) = ipc.send(&msg).await {
+            debug!(
+                "[dhcp-server-worker] Failed to send DeregisterLocalHost: {}",
+                e
+            );
+        }
+    }
+}
+
+async fn handle_server_parent_msg(
+    msg: DhcpServerParentToWorkerMsg,
+    config: &Arc<ServerConfig>,
+    leases: &LeaseHandle,
+    event_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
+    packet_semaphore: &Arc<Semaphore>,
+) {
+    match msg {
+        DhcpServerParentToWorkerMsg::RawPacket { frame } => {
+            let Ok(permit) = packet_semaphore.clone().try_acquire_owned() else {
+                debug!(
+                    "[dhcp-server-worker] Concurrent DHCP packet limit ({}) reached; dropping frame",
+                    MAX_CONCURRENT_DHCP_PACKETS
+                );
+                return;
+            };
+            let config_clone = Arc::clone(config);
+            let leases_clone = leases.clone();
+            let event_tx_clone = event_tx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                process_incoming_packet(frame, config_clone, leases_clone, event_tx_clone).await;
+            });
+        }
+        DhcpServerParentToWorkerMsg::AddNeighbor {
+            ip_address,
+            mac_address,
+        } => {
+            if config.net.contains(&ip_address) && ip_address != config.server_ip {
+                leases.add_neighbor(mac_address, ip_address).await;
+            }
+        }
+        DhcpServerParentToWorkerMsg::SetStaticLeases {
+            leases: static_leases,
+        } => {
+            leases
+                .set_static_leases(static_leases.into_iter().collect())
+                .await;
+        }
+    }
+}
+
 async fn run_server_loop(
     config: Arc<ServerConfig>,
     leases: LeaseHandle,
@@ -120,78 +189,45 @@ async fn run_server_loop(
     loop {
         tokio::select! {
             _ = heartbeat_timer.tick() => {
-                let active_leases = leases.get_active_leases().await;
-                if let Err(e) = ipc.send(
-                    &DhcpServerWorkerToParentMsg::Heartbeat {
-                        leases: active_leases,
-                    },
-                )
-                .await
-                {
-                    debug!("[dhcp-server-worker] Failed to send heartbeat to parent: {}", e);
-                }
-                let expired_hostnames = leases.evict_expired().await;
-                for name in expired_hostnames {
-                    let msg = DhcpServerWorkerToParentMsg::DeregisterLocalHost { name };
-                    if let Err(e) = ipc.send(&msg).await {
-                        debug!("[dhcp-server-worker] Failed to send DeregisterLocalHost: {}", e);
-                    }
-                }
+                send_worker_heartbeat_and_evictions(&leases, &ipc).await;
             }
             Some(msg) = event_rx.recv() => {
                 if let Err(e) = ipc.send(&msg).await {
                     debug!("[dhcp-server-worker] Failed to send IPC msg to parent: {}", e);
                 }
             }
-            ipc_msg = ipc.recv() => {
-                match ipc_msg {
-                    Ok(Some(DhcpServerParentToWorkerMsg::RawPacket { frame })) => {
-                        let Ok(permit) = packet_semaphore.clone().try_acquire_owned() else {
-                            debug!(
-                                "[dhcp-server-worker] Concurrent DHCP packet limit ({}) reached; dropping frame",
-                                MAX_CONCURRENT_DHCP_PACKETS
-                            );
-                            continue;
-                        };
-                        let config_clone = Arc::clone(&config);
-                        let leases_clone = leases.clone();
-                        let event_tx_clone = event_tx.clone();
-
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            process_incoming_packet(
-                                frame,
-                                config_clone,
-                                leases_clone,
-                                event_tx_clone,
-                            )
-                            .await;
-                        });
-                    }
-                    Ok(Some(DhcpServerParentToWorkerMsg::AddNeighbor {
-                        ip_address,
-                        mac_address,
-                    })) => {
-                        if config.net.contains(&ip_address) && ip_address != config.server_ip {
-                            leases.add_neighbor(mac_address, ip_address).await;
-                        }
-                    }
-                    Ok(Some(DhcpServerParentToWorkerMsg::SetStaticLeases {
-                        leases: static_leases,
-                    })) => {
-                        leases
-                            .set_static_leases(static_leases.into_iter().collect())
-                            .await;
-                    }
-                    Ok(None) | Err(_) => {
-                        info!("[dhcp-server-worker] Parent closed IPC or error. Shutting down.");
-                        break;
-                    }
+            ipc_msg = ipc.recv() => match ipc_msg {
+                Ok(Some(msg)) => {
+                    handle_server_parent_msg(msg, &config, &leases, &event_tx, &packet_semaphore)
+                        .await;
                 }
-            }
+                Ok(None) | Err(_) => {
+                    info!("[dhcp-server-worker] Parent closed IPC or error. Shutting down.");
+                    break;
+                }
+            },
         }
     }
     Ok(())
+}
+
+async fn handle_dhcp_release(
+    client_mac: MacAddr,
+    leases: &LeaseHandle,
+    ipc_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
+) {
+    let Some((ip, maybe_name)) = leases.release(client_mac).await else {
+        return;
+    };
+    info!(
+        "[dhcp-server] Received DHCPRELEASE from client MAC: {}. Released lease for IP: {}.",
+        client_mac, ip
+    );
+    if let Some(name) = maybe_name {
+        let _ = ipc_tx
+            .send(DhcpServerWorkerToParentMsg::DeregisterLocalHost { name })
+            .await;
+    }
 }
 
 async fn process_incoming_packet(
@@ -200,24 +236,17 @@ async fn process_incoming_packet(
     leases: LeaseHandle,
     ipc_tx: tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
 ) {
-    let dhcp = match parse_dhcp_payload(&buf, dhcproto::v4::SERVER_PORT) {
-        Some(d) => d,
-        None => return,
+    let Some(dhcp) = parse_dhcp_payload(&buf, dhcproto::v4::SERVER_PORT) else {
+        return;
     };
-
     if dhcp.opcode() != dhcproto::v4::Opcode::BootRequest {
         return;
     }
-
-    let client_mac = match extract_client_mac(&dhcp) {
-        Some(mac) => mac,
-        None => return,
+    let Some(client_mac) = extract_client_mac(&dhcp) else {
+        return;
     };
-
-    // Server-side anti-spoofing MAC check
-    let eth = match EthernetPacket::new(&buf) {
-        Some(e) => e,
-        None => return,
+    let Some(eth) = EthernetPacket::new(&buf) else {
+        return;
     };
     let src_mac = eth.get_source();
     if is_spoofed_l2_packet(src_mac, client_mac, dhcp.giaddr()) {
@@ -227,13 +256,11 @@ async fn process_incoming_packet(
         );
         return;
     }
-
-    let msg_type = match dhcp.opts().get(OptionCode::MessageType) {
-        Some(DhcpOption::MessageType(mtype)) => *mtype,
-        _ => return,
+    let Some(DhcpOption::MessageType(msg_type)) = dhcp.opts().get(OptionCode::MessageType) else {
+        return;
     };
 
-    match msg_type {
+    match *msg_type {
         MessageType::Discover => {
             handle_dhcp_discover(&config, &dhcp, client_mac, leases, &ipc_tx).await;
         }
@@ -243,19 +270,7 @@ async fn process_incoming_packet(
         MessageType::Decline => {
             handle_dhcp_decline(&config, &dhcp, client_mac, leases, &ipc_tx).await;
         }
-        MessageType::Release => {
-            if let Some((ip, maybe_name)) = leases.release(client_mac).await {
-                info!(
-                    "[dhcp-server] Received DHCPRELEASE from client MAC: {}. Released lease for IP: {}.",
-                    client_mac, ip
-                );
-                if let Some(name) = maybe_name {
-                    let _ = ipc_tx
-                        .send(DhcpServerWorkerToParentMsg::DeregisterLocalHost { name })
-                        .await;
-                }
-            }
-        }
+        MessageType::Release => handle_dhcp_release(client_mac, &leases, &ipc_tx).await,
         _ => {}
     }
 }
@@ -498,61 +513,63 @@ async fn verify_arp_conflict(
     false
 }
 
-async fn handle_dhcp_request(
-    config: &ServerConfig,
-    dhcp: &Message,
-    client_mac: MacAddr,
-    leases: LeaseHandle,
+async fn send_dhcp_nak(
     event_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
+    client_mac: MacAddr,
+    xid: u32,
 ) {
-    debug!(
-        "[dhcp-server] Received DHCPREQUEST from client MAC: {}",
-        client_mac
-    );
+    let _ = event_tx
+        .send(DhcpServerWorkerToParentMsg::SendNak { client_mac, xid })
+        .await;
+}
 
-    if !should_process_request_server_id(dhcp, config.server_ip) {
-        debug!(
-            "[dhcp-server] DHCPREQUEST ServerIdentifier does not match server IP {}. Ignoring.",
-            config.server_ip
+async fn sync_confirmed_lease_hostnames(
+    event_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
+    client_mac: MacAddr,
+    leased_ip: Ipv4Addr,
+    old_hostname: Option<String>,
+    new_hostname: Option<String>,
+) {
+    if let Some(old_name) = old_hostname {
+        info!(
+            "[dhcp-server] Deregistering previous local hostname '{}' for client MAC: {}",
+            old_name, client_mac
         );
-        return;
+        let _ = event_tx
+            .send(DhcpServerWorkerToParentMsg::DeregisterLocalHost { name: old_name })
+            .await;
     }
+    if let Some(name) = new_hostname {
+        info!(
+            "[dhcp-server] Registered local hostname '{}' for IP {} (MAC: {})",
+            name, leased_ip, client_mac
+        );
+        let _ = event_tx
+            .send(DhcpServerWorkerToParentMsg::RegisterLocalHost {
+                name,
+                ip: leased_ip,
+            })
+            .await;
+    }
+}
 
-    let requested_ip_opt = match dhcp.opts().get(OptionCode::RequestedIpAddress) {
+fn extract_requested_ip(dhcp: &Message) -> Option<Ipv4Addr> {
+    match dhcp.opts().get(OptionCode::RequestedIpAddress) {
         Some(DhcpOption::RequestedIpAddress(ip)) => Some(*ip),
         _ if !dhcp.ciaddr().is_unspecified() => Some(dhcp.ciaddr()),
         _ => None,
-    };
-
-    let requested_hostname = extract_sanitized_hostname(dhcp);
-
-    let Some(target_ip) = leases
-        .validate_request_ip(client_mac, requested_ip_opt, config.server_ip, config.net)
-        .await
-    else {
-        warn!(
-            "[dhcp-server] WARNING: Client {} requested invalid or conflicting IP {}. Sending NAK.",
-            client_mac,
-            CleanOption(&requested_ip_opt)
-        );
-        let msg = DhcpServerWorkerToParentMsg::SendNak {
-            client_mac,
-            xid: dhcp.xid(),
-        };
-        let _ = event_tx.send(msg).await;
-        return;
-    };
-
-    if verify_arp_conflict(event_tx, target_ip, client_mac, &leases).await {
-        leases.release(client_mac).await;
-        let msg = DhcpServerWorkerToParentMsg::SendNak {
-            client_mac,
-            xid: dhcp.xid(),
-        };
-        let _ = event_tx.send(msg).await;
-        return;
     }
+}
 
+async fn confirm_and_ack_dhcp_request(
+    config: &ServerConfig,
+    dhcp: &Message,
+    client_mac: MacAddr,
+    target_ip: Ipv4Addr,
+    leases: &LeaseHandle,
+    event_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
+) {
+    let requested_hostname = extract_sanitized_hostname(dhcp);
     let Some(confirmation) = leases
         .validate_and_confirm_request(
             client_mac,
@@ -568,47 +585,70 @@ async fn handle_dhcp_request(
             "[dhcp-server] WARNING: Client {} lost lease race for IP {}. Sending NAK.",
             client_mac, target_ip
         );
-        let msg = DhcpServerWorkerToParentMsg::SendNak {
-            client_mac,
-            xid: dhcp.xid(),
-        };
-        let _ = event_tx.send(msg).await;
+        send_dhcp_nak(event_tx, client_mac, dhcp.xid()).await;
         return;
     };
 
     let leased_ip = confirmation.ip;
+    let _ = event_tx
+        .send(DhcpServerWorkerToParentMsg::SendAck {
+            client_mac,
+            xid: dhcp.xid(),
+            leased_ip,
+            broadcast: dhcp.flags().broadcast(),
+        })
+        .await;
 
-    let broadcast = dhcp.flags().broadcast();
-    let msg = DhcpServerWorkerToParentMsg::SendAck {
+    sync_confirmed_lease_hostnames(
+        event_tx,
         client_mac,
-        xid: dhcp.xid(),
         leased_ip,
-        broadcast,
+        confirmation.old_hostname_to_deregister,
+        confirmation.hostname,
+    )
+    .await;
+}
+
+async fn handle_dhcp_request(
+    config: &ServerConfig,
+    dhcp: &Message,
+    client_mac: MacAddr,
+    leases: LeaseHandle,
+    event_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
+) {
+    debug!(
+        "[dhcp-server] Received DHCPREQUEST from client MAC: {}",
+        client_mac
+    );
+    if !should_process_request_server_id(dhcp, config.server_ip) {
+        debug!(
+            "[dhcp-server] DHCPREQUEST ServerIdentifier does not match server IP {}. Ignoring.",
+            config.server_ip
+        );
+        return;
+    }
+
+    let requested_ip_opt = extract_requested_ip(dhcp);
+    let Some(target_ip) = leases
+        .validate_request_ip(client_mac, requested_ip_opt, config.server_ip, config.net)
+        .await
+    else {
+        warn!(
+            "[dhcp-server] WARNING: Client {} requested invalid or conflicting IP {}. Sending NAK.",
+            client_mac,
+            CleanOption(&requested_ip_opt)
+        );
+        send_dhcp_nak(event_tx, client_mac, dhcp.xid()).await;
+        return;
     };
-    let _ = event_tx.send(msg).await;
 
-    if let Some(old_name) = confirmation.old_hostname_to_deregister {
-        info!(
-            "[dhcp-server] Deregistering previous local hostname '{}' for client MAC: {}",
-            old_name, client_mac
-        );
-        let _ = event_tx
-            .send(DhcpServerWorkerToParentMsg::DeregisterLocalHost { name: old_name })
-            .await;
+    if verify_arp_conflict(event_tx, target_ip, client_mac, &leases).await {
+        leases.release(client_mac).await;
+        send_dhcp_nak(event_tx, client_mac, dhcp.xid()).await;
+        return;
     }
 
-    if let Some(name) = confirmation.hostname {
-        info!(
-            "[dhcp-server] Registered local hostname '{}' for IP {} (MAC: {})",
-            name, leased_ip, client_mac
-        );
-        let _ = event_tx
-            .send(DhcpServerWorkerToParentMsg::RegisterLocalHost {
-                name,
-                ip: leased_ip,
-            })
-            .await;
-    }
+    confirm_and_ack_dhcp_request(config, dhcp, client_mac, target_ip, &leases, event_tx).await;
 }
 
 fn extract_sanitized_hostname(dhcp: &Message) -> Option<String> {
