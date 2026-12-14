@@ -42,8 +42,10 @@ echo "[build] Staging kernel modules for ${ARCH} (${KVER})..."
 rm -rf "$STAGED_MODULES"
 mkdir -p "${STAGED_MODULES}/lib/modules/${KVER}"
 
-echo "[build] Generating kernel dependency database for ${KVER}..."
-depmod -b "${CURDIR}/${TEST_BOOT}" "$KVER"
+if [ ! -f "${TEST_BOOT}/lib/modules/${KVER}/modules.dep" ]; then
+    echo "[build] ERROR: Missing '${TEST_BOOT}/lib/modules/${KVER}/modules.dep' (extract_kernel.sh must run depmod first)."
+    exit 1
+fi
 
 stage_module_with_deps() {
     local mod_name=$1
