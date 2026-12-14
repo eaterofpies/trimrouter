@@ -160,26 +160,30 @@ impl LanRunner {
         }
     }
 
+    async fn start_initial_services(&mut self) -> bool {
+        if let Err(e) = network::configure_interface_ip(&self.lan_interface, &self.current_ip).await
+        {
+            error!("[lan-manager] Failed to configure initial LAN IP: {}", e);
+            return false;
+        }
+        if let Err(e) = self.dhcp_server.start().await {
+            error!("[lan-manager] Failed to start LAN DHCP server: {}", e);
+            return false;
+        }
+        if let Err(e) = self.observability_service.start().await {
+            error!("[lan-manager] Failed to start Observability service: {}", e);
+        }
+        true
+    }
+
     async fn run(&mut self, mut shutdown_rx: Receiver<bool>) {
         send_service_heartbeat(self.heartbeat_tx.as_ref(), MonitoredService::LanManager);
         info!(
             "[lan-manager] Starting LAN manager service on {}...",
             self.lan_interface
         );
-
-        if let Err(e) = network::configure_interface_ip(&self.lan_interface, &self.current_ip).await
-        {
-            error!("[lan-manager] Failed to configure initial LAN IP: {}", e);
+        if !self.start_initial_services().await {
             return;
-        }
-
-        if let Err(e) = self.dhcp_server.start().await {
-            error!("[lan-manager] Failed to start LAN DHCP server: {}", e);
-            return;
-        }
-
-        if let Err(e) = self.observability_service.start().await {
-            error!("[lan-manager] Failed to start Observability service: {}", e);
         }
 
         let (connection, _handle, mut messages) = match rtnetlink::new_multicast_connection(&[
@@ -379,32 +383,25 @@ impl LanRunner {
         }
     }
 
+    fn current_wan_subnet(&self) -> Option<Ipv4Net> {
+        let (wan_ip, wan_mask) = {
+            let lease = self.receivers.wan_lease.borrow();
+            lease.ip.zip(lease.mask)?
+        };
+        let wan_prefix = mask_to_prefix_len(wan_mask).ok()?;
+        is_valid_subnet_prefix(wan_prefix)
+            .then(|| Ipv4Net::new(wan_ip, wan_prefix).ok())
+            .flatten()
+    }
+
     /// Checks for IP subnet collisions between the active WAN lease and current LAN subnet.
     ///
     /// If an overlap is detected (e.g., both WAN and LAN are on 192.168.1.0/24), this function
     /// resolves the conflict by migrating the LAN interface and its DHCP server to `backup_ip`.
     async fn check_and_resolve(&mut self) {
-        let wan_opt = {
-            let lease = self.receivers.wan_lease.borrow();
-            lease.ip.zip(lease.mask)
-        };
-
-        let Some((wan_ip, wan_mask)) = wan_opt else {
+        let Some(wan_net) = self.current_wan_subnet() else {
             return;
         };
-
-        let Ok(wan_prefix) = mask_to_prefix_len(wan_mask) else {
-            return;
-        };
-
-        if !is_valid_subnet_prefix(wan_prefix) {
-            return;
-        }
-
-        let Ok(wan_net) = Ipv4Net::new(wan_ip, wan_prefix) else {
-            return;
-        };
-
         let Ok(current_net) = self.current_ip.parse::<Ipv4Net>() else {
             error!(
                 "[lan-manager] Invalid current IP format: {}",
@@ -412,7 +409,6 @@ impl LanRunner {
             );
             return;
         };
-
         if !is_subnet_overlap(&wan_net, &current_net) {
             return;
         }
@@ -421,7 +417,6 @@ impl LanRunner {
             "[lan-manager] CONFLICT DETECTED: WAN subnet ({}) overlaps with LAN subnet ({}).",
             wan_net, current_net
         );
-
         if self.current_ip == self.backup_ip {
             error!(
                 "[lan-manager] Already operating on backup subnet {}. Cannot shift further.",
@@ -429,12 +424,10 @@ impl LanRunner {
             );
             return;
         }
-
         let Ok(backup_net) = self.backup_ip.parse::<Ipv4Net>() else {
             error!("[lan-manager] Invalid backup IP format: {}", self.backup_ip);
             return;
         };
-
         if is_subnet_overlap(&wan_net, &backup_net) {
             error!(
                 "[lan-manager] ERROR: Backup subnet ({}) also conflicts with WAN ({}).",

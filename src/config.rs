@@ -213,6 +213,25 @@ fn parse_mac_addresses(net: &NetworkSection) -> Result<(MacAddr, MacAddr), Route
     Ok((wan_mac, lan_mac))
 }
 
+fn validate_lan_base_ip(
+    base_ip: Ipv4Addr,
+    field_name: &str,
+    input: &str,
+) -> Result<(), RouterError> {
+    if base_ip.is_loopback()
+        || base_ip.is_multicast()
+        || base_ip.is_link_local()
+        || base_ip.is_broadcast()
+        || base_ip.octets()[0] == 0
+    {
+        return Err(RouterError::Generic(format!(
+            "{} '{}' uses a reserved non-LAN address range (loopback/multicast/link-local/unspecified)",
+            field_name, input
+        )));
+    }
+    Ok(())
+}
+
 fn parse_lan_network(
     raw_str: Option<&str>,
     prefix_len: u8,
@@ -237,18 +256,7 @@ fn parse_lan_network(
     let base_ip = Ipv4Addr::from_str(input).map_err(|e| {
         RouterError::Generic(format!("Invalid {} IP in '{}': {}", field_name, input, e))
     })?;
-
-    if base_ip.is_loopback()
-        || base_ip.is_multicast()
-        || base_ip.is_link_local()
-        || base_ip.is_broadcast()
-        || base_ip.octets()[0] == 0
-    {
-        return Err(RouterError::Generic(format!(
-            "{} '{}' uses a reserved non-LAN address range (loopback/multicast/link-local/unspecified)",
-            field_name, input
-        )));
-    }
+    validate_lan_base_ip(base_ip, field_name, input)?;
 
     let net = ipnet::Ipv4Net::new(base_ip, prefix_len).map_err(|e| {
         RouterError::Generic(format!(
@@ -414,92 +422,107 @@ fn parse_dns_servers(
     Ok(parsed_ips)
 }
 
+fn parse_reservation_hostname(
+    res: &DhcpReservationToml,
+    seen_hostnames: &mut HashSet<String>,
+) -> Result<Option<String>, RouterError> {
+    let Some(ref raw_host) = res.hostname else {
+        return Ok(None);
+    };
+    let sanitized = sanitize_hostname(raw_host).ok_or_else(|| {
+        RouterError::Generic(format!(
+            "DHCP reservation MAC '{}' hostname '{}' is not a valid RFC 1123 hostname",
+            res.mac, raw_host
+        ))
+    })?;
+    if sanitized == ROUTER_HOSTNAME {
+        return Err(RouterError::Generic(format!(
+            "DHCP reservation MAC '{}' hostname '{}' is reserved for the router",
+            res.mac, sanitized
+        )));
+    }
+    if !seen_hostnames.insert(sanitized.clone()) {
+        return Err(RouterError::Generic(format!(
+            "Duplicate hostname '{}' in DHCP reservations",
+            sanitized
+        )));
+    }
+    Ok(Some(sanitized))
+}
+
+fn parse_single_dhcp_reservation(
+    res: &DhcpReservationToml,
+    lan_net: &ipnet::Ipv4Net,
+    backup_net: &ipnet::Ipv4Net,
+    seen_macs: &mut HashSet<MacAddr>,
+    seen_ips: &mut HashSet<Ipv4Addr>,
+    seen_hostnames: &mut HashSet<String>,
+) -> Result<StaticLease, RouterError> {
+    let mac = MacAddr::from_str(&res.mac).map_err(|_| {
+        RouterError::Generic(format!(
+            "DHCP reservation MAC '{}' must be a valid MAC address",
+            res.mac
+        ))
+    })?;
+    if !is_valid_unicast_mac(&mac) {
+        return Err(RouterError::Generic(format!(
+            "DHCP reservation MAC '{}' must be a valid non-zero, non-multicast unicast MAC address",
+            mac
+        )));
+    }
+    let ip_str = res.ip.as_deref().ok_or_else(|| {
+        RouterError::Generic(format!(
+            "DHCP reservation for MAC '{}' is missing 'ip'",
+            res.mac
+        ))
+    })?;
+    let ip = Ipv4Addr::from_str(ip_str.trim()).map_err(|e| {
+        RouterError::Generic(format!(
+            "DHCP reservation MAC '{}' IP '{}' must be a valid IPv4 address: {}",
+            res.mac, ip_str, e
+        ))
+    })?;
+    validate_target_ip(ip, lan_net, backup_net, "DHCP reservation")?;
+    let hostname = parse_reservation_hostname(res, seen_hostnames)?;
+
+    if !seen_macs.insert(mac) {
+        return Err(RouterError::Generic(format!(
+            "Duplicate MAC address '{}' in DHCP reservations",
+            mac
+        )));
+    }
+    if !seen_ips.insert(ip) {
+        return Err(RouterError::Generic(format!(
+            "Duplicate IP address '{}' in DHCP reservations",
+            ip
+        )));
+    }
+    Ok(StaticLease { mac, ip, hostname })
+}
+
 fn parse_dhcp_reservations(
     dhcp: Option<&DhcpSection>,
     lan_net: &ipnet::Ipv4Net,
     backup_net: &ipnet::Ipv4Net,
 ) -> Result<Vec<StaticLease>, RouterError> {
     let mut static_leases = Vec::new();
+    let Some(reservations) = dhcp.and_then(|d| d.reservations.as_ref()) else {
+        return Ok(static_leases);
+    };
+
     let mut seen_macs = HashSet::new();
     let mut seen_ips = HashSet::new();
     let mut seen_hostnames = HashSet::new();
-
-    let Some(dhcp_sec) = dhcp else {
-        return Ok(static_leases);
-    };
-    let Some(ref reservations) = dhcp_sec.reservations else {
-        return Ok(static_leases);
-    };
-
     for res in reservations {
-        let mac = MacAddr::from_str(&res.mac).map_err(|_| {
-            RouterError::Generic(format!(
-                "DHCP reservation MAC '{}' must be a valid MAC address",
-                res.mac
-            ))
-        })?;
-        if !is_valid_unicast_mac(&mac) {
-            return Err(RouterError::Generic(format!(
-                "DHCP reservation MAC '{}' must be a valid non-zero, non-multicast unicast MAC address",
-                mac
-            )));
-        }
-
-        let ip_str = res.ip.as_deref().ok_or_else(|| {
-            RouterError::Generic(format!(
-                "DHCP reservation for MAC '{}' is missing 'ip'",
-                res.mac
-            ))
-        })?;
-        let ip = Ipv4Addr::from_str(ip_str.trim()).map_err(|e| {
-            RouterError::Generic(format!(
-                "DHCP reservation MAC '{}' IP '{}' must be a valid IPv4 address: {}",
-                res.mac, ip_str, e
-            ))
-        })?;
-        validate_target_ip(ip, lan_net, backup_net, "DHCP reservation")?;
-
-        let hostname = if let Some(ref raw_host) = res.hostname {
-            let sanitized = sanitize_hostname(raw_host).ok_or_else(|| {
-                RouterError::Generic(format!(
-                    "DHCP reservation MAC '{}' hostname '{}' is not a valid RFC 1123 hostname",
-                    res.mac, raw_host
-                ))
-            })?;
-            if sanitized == ROUTER_HOSTNAME {
-                return Err(RouterError::Generic(format!(
-                    "DHCP reservation MAC '{}' hostname '{}' is reserved for the router",
-                    res.mac, sanitized
-                )));
-            }
-            if !seen_hostnames.insert(sanitized.clone()) {
-                return Err(RouterError::Generic(format!(
-                    "Duplicate hostname '{}' in DHCP reservations",
-                    sanitized
-                )));
-            }
-            Some(sanitized)
-        } else {
-            None
-        };
-
-        if !seen_macs.insert(mac) {
-            return Err(RouterError::Generic(format!(
-                "Duplicate MAC address '{}' in DHCP reservations",
-                mac
-            )));
-        }
-
-        if !seen_ips.insert(ip) {
-            return Err(RouterError::Generic(format!(
-                "Duplicate IP address '{}' in DHCP reservations",
-                ip
-            )));
-        }
-
-        static_leases.push(StaticLease { mac, ip, hostname });
+        static_leases.push(parse_single_dhcp_reservation(
+            res,
+            lan_net,
+            backup_net,
+            &mut seen_macs,
+            &mut seen_ips,
+            &mut seen_hostnames,
+        )?);
     }
-
     Ok(static_leases)
 }
 

@@ -149,40 +149,56 @@ fn validate_deregister_local_host(name: &str, static_leases: &[StaticLease]) -> 
     Some(valid_name)
 }
 
-async fn handle_send_lease_reply(
-    raw_sock: &RawPacketSocket,
+fn validate_lease_reply_target(
     config: &ServerNetworkConfig,
-    msg_type: MessageType,
+    label: &str,
     client_mac: MacAddr,
-    xid: u32,
     target_ip: Ipv4Addr,
-    broadcast: bool,
-) {
-    let label = match msg_type {
-        MessageType::Offer => "SendOffer",
-        MessageType::Ack => "SendAck",
-        _ => "SendReply",
-    };
+) -> bool {
     if !is_valid_unicast_client_mac(client_mac) {
         warn!(
             "[dhcp-server-parent] Rejected invalid client MAC {} in {}",
             client_mac, label
         );
-        return;
+        return false;
     }
     if !is_valid_lan_client_ip(target_ip, &config.lan_net, config.server_ip) {
         warn!(
             "[dhcp-server-parent] Rejected invalid IP {} outside usable LAN host range in {}",
             target_ip, label
         );
+        return false;
+    }
+    true
+}
+
+struct LeaseReplyArgs {
+    msg_type: MessageType,
+    client_mac: MacAddr,
+    xid: u32,
+    target_ip: Ipv4Addr,
+    broadcast: bool,
+}
+
+async fn handle_send_lease_reply(
+    raw_sock: &RawPacketSocket,
+    config: &ServerNetworkConfig,
+    reply: LeaseReplyArgs,
+) {
+    let label = match reply.msg_type {
+        MessageType::Offer => "SendOffer",
+        MessageType::Ack => "SendAck",
+        _ => "SendReply",
+    };
+    if !validate_lease_reply_target(config, label, reply.client_mac, reply.target_ip) {
         return;
     }
     let payload = match super::worker::build_dhcp_reply_payload(
-        msg_type,
-        client_mac,
-        xid,
-        broadcast,
-        target_ip,
+        reply.msg_type,
+        reply.client_mac,
+        reply.xid,
+        reply.broadcast,
+        reply.target_ip,
         config.server_ip,
         config.subnet_mask,
     ) {
@@ -195,7 +211,7 @@ async fn handle_send_lease_reply(
             return;
         }
     };
-    let (dest_mac, dest_ip) = get_dest_mac_ip(broadcast, client_mac, target_ip);
+    let (dest_mac, dest_ip) = get_dest_mac_ip(reply.broadcast, reply.client_mac, reply.target_ip);
     match build_raw_packet(
         config.server_mac,
         dest_mac,
@@ -343,6 +359,101 @@ async fn sync_initial_lan_neighbors(
     }
 }
 
+async fn handle_register_local_host_ipc(
+    params: &DhcpMonitorParams,
+    lan_net: &Ipv4Net,
+    server_ip: Ipv4Addr,
+    name: &str,
+    ip: Ipv4Addr,
+) {
+    let Some((valid_name, valid_ip)) =
+        validate_register_local_host(name, ip, lan_net, server_ip, &params.static_leases)
+    else {
+        warn!(
+            "[dhcp-server-parent] Rejected invalid RegisterLocalHost ('{}' -> {}) from worker",
+            name, ip
+        );
+        return;
+    };
+    if let Some(ref tx) = params.local_hosts_tx {
+        let _ = tx
+            .send(LocalHostEvent::Register {
+                name: valid_name,
+                ip: valid_ip,
+            })
+            .await;
+    }
+}
+
+async fn handle_deregister_local_host_ipc(params: &DhcpMonitorParams, name: &str) {
+    let Some(valid_name) = validate_deregister_local_host(name, &params.static_leases) else {
+        warn!(
+            "[dhcp-server-parent] Rejected invalid DeregisterLocalHost ('{}') from worker",
+            name
+        );
+        return;
+    };
+    if let Some(ref tx) = params.local_hosts_tx {
+        let _ = tx
+            .send(LocalHostEvent::Deregister { name: valid_name })
+            .await;
+    }
+}
+
+async fn handle_worker_packet_ipc_msg(
+    msg: DhcpServerWorkerToParentMsg,
+    config: &ServerNetworkConfig,
+    raw_sock: &RawPacketSocket,
+    probe_sock: Option<&TokioUdpSocket>,
+) {
+    match msg {
+        DhcpServerWorkerToParentMsg::SendOffer {
+            client_mac,
+            xid,
+            offered_ip,
+            broadcast,
+        } => {
+            let reply = LeaseReplyArgs {
+                msg_type: MessageType::Offer,
+                client_mac,
+                xid,
+                target_ip: offered_ip,
+                broadcast,
+            };
+            handle_send_lease_reply(raw_sock, config, reply).await;
+        }
+        DhcpServerWorkerToParentMsg::SendAck {
+            client_mac,
+            xid,
+            leased_ip,
+            broadcast,
+        } => {
+            let reply = LeaseReplyArgs {
+                msg_type: MessageType::Ack,
+                client_mac,
+                xid,
+                target_ip: leased_ip,
+                broadcast,
+            };
+            handle_send_lease_reply(raw_sock, config, reply).await;
+        }
+        DhcpServerWorkerToParentMsg::SendNak { client_mac, xid } => {
+            handle_send_nak(
+                raw_sock,
+                config.server_mac,
+                config.server_ip,
+                client_mac,
+                xid,
+            )
+            .await;
+        }
+        DhcpServerWorkerToParentMsg::ProbeArpConflict { target_ip } => {
+            handle_probe_arp(probe_sock, config.server_ip, &config.lan_net, target_ip).await;
+        }
+        _ => unreachable!("handled in handle_worker_ipc_msg"),
+    }
+}
+
 async fn handle_worker_ipc_msg(
     msg: DhcpServerWorkerToParentMsg,
     params: &DhcpMonitorParams,
@@ -352,11 +463,10 @@ async fn handle_worker_ipc_msg(
     lan_net: &Ipv4Net,
 ) {
     let server_ip = lan_net.addr();
-    let subnet_mask = lan_net.netmask();
     let config = ServerNetworkConfig {
         server_mac,
         server_ip,
-        subnet_mask,
+        subnet_mask: lan_net.netmask(),
         lan_net: *lan_net,
     };
     match msg {
@@ -365,87 +475,82 @@ async fn handle_worker_ipc_msg(
             let _ = params.leases_tx.send(leases);
         }
         DhcpServerWorkerToParentMsg::RegisterLocalHost { name, ip } => {
-            let Some((valid_name, valid_ip)) =
-                validate_register_local_host(&name, ip, lan_net, server_ip, &params.static_leases)
-            else {
-                warn!(
-                    "[dhcp-server-parent] Rejected invalid RegisterLocalHost ('{}' -> {}) from worker",
-                    name, ip
-                );
-                return;
-            };
-            if let Some(ref tx) = params.local_hosts_tx {
-                let _ = tx
-                    .send(LocalHostEvent::Register {
-                        name: valid_name,
-                        ip: valid_ip,
-                    })
-                    .await;
-            }
+            handle_register_local_host_ipc(params, lan_net, server_ip, &name, ip).await;
         }
         DhcpServerWorkerToParentMsg::DeregisterLocalHost { name } => {
-            let Some(valid_name) = validate_deregister_local_host(&name, &params.static_leases)
-            else {
-                warn!(
-                    "[dhcp-server-parent] Rejected invalid DeregisterLocalHost ('{}') from worker",
-                    name
-                );
-                return;
-            };
-            if let Some(ref tx) = params.local_hosts_tx {
-                let _ = tx
-                    .send(LocalHostEvent::Deregister { name: valid_name })
-                    .await;
-            }
+            handle_deregister_local_host_ipc(params, &name).await;
         }
-        DhcpServerWorkerToParentMsg::SendOffer {
-            client_mac,
-            xid,
-            offered_ip,
-            broadcast,
-        } => {
-            handle_send_lease_reply(
-                raw_sock,
-                &config,
-                MessageType::Offer,
-                client_mac,
-                xid,
-                offered_ip,
-                broadcast,
-            )
-            .await;
-        }
-        DhcpServerWorkerToParentMsg::SendAck {
-            client_mac,
-            xid,
-            leased_ip,
-            broadcast,
-        } => {
-            handle_send_lease_reply(
-                raw_sock,
-                &config,
-                MessageType::Ack,
-                client_mac,
-                xid,
-                leased_ip,
-                broadcast,
-            )
-            .await;
-        }
-        DhcpServerWorkerToParentMsg::SendNak { client_mac, xid } => {
-            handle_send_nak(raw_sock, server_mac, server_ip, client_mac, xid).await;
-        }
-        DhcpServerWorkerToParentMsg::ProbeArpConflict { target_ip } => {
-            handle_probe_arp(probe_sock, server_ip, lan_net, target_ip).await;
-        }
+        other => handle_worker_packet_ipc_msg(other, &config, raw_sock, probe_sock).await,
     }
 }
 
-async fn run_parent_dhcp_server_monitor(
-    ipc: IpcEndpoint<DhcpServerWorkerToParentMsg>,
-    raw_sock: RawPacketSocket,
-    mut params: DhcpMonitorParams,
-) {
+async fn forward_raw_server_read(
+    read_res: std::io::Result<usize>,
+    raw_buf: &[u8],
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    backoff: &mut RawSocketErrorBackoff,
+) -> bool {
+    match read_res {
+        Ok(n) => {
+            backoff.record_success();
+            let msg = DhcpServerParentToWorkerMsg::RawPacket {
+                frame: raw_buf[..n].to_vec(),
+            };
+            if let Err(e) = ipc.send(&msg).await {
+                error!("[dhcp-server-parent] Failed to forward raw packet: {}", e);
+                return false;
+            }
+        }
+        Err(e) => {
+            let delay = backoff.record_error();
+            warn!(
+                "[dhcp-server-parent] Socket read error: {}. Backing off for {:?}.",
+                e, delay
+            );
+        }
+    }
+    true
+}
+
+async fn forward_neighbor_update(
+    payload: &NetlinkPayload<RouteNetlinkMessage>,
+    lan_ifindex: Option<u32>,
+    lan_net: &Ipv4Net,
+    lan_gateway_ip: Ipv4Addr,
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+) -> bool {
+    let Some((ip, mac)) =
+        parse_neighbor_update(payload, lan_ifindex, Some(lan_net), Some(lan_gateway_ip))
+    else {
+        return true;
+    };
+    let ipc_msg = DhcpServerParentToWorkerMsg::AddNeighbor {
+        ip_address: ip,
+        mac_address: mac,
+    };
+    if let Err(e) = ipc.send(&ipc_msg).await {
+        error!(
+            "[dhcp-server-parent] Failed to send neighbor update over IPC: {}",
+            e
+        );
+        return false;
+    }
+    true
+}
+
+struct DhcpServerMonitorRuntime {
+    lan_net: Ipv4Net,
+    lan_gateway_ip: Ipv4Addr,
+    server_mac: MacAddr,
+    lan_ifindex: Option<u32>,
+    probe_sock: Option<TokioUdpSocket>,
+}
+
+async fn init_dhcp_server_monitor(
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    params: &DhcpMonitorParams,
+    handle: &Handle,
+) -> Option<DhcpServerMonitorRuntime> {
     let msg = DhcpServerParentToWorkerMsg::SetStaticLeases {
         leases: params.static_leases.clone(),
     };
@@ -461,131 +566,121 @@ async fn run_parent_dhcp_server_monitor(
             "[dhcp-server-parent] Invalid LAN IP configuration: {}",
             params.lan_ip
         );
-        terminate_worker(params.child_pid).await;
-        return;
+        return None;
     };
     let lan_gateway_ip = lan_net.addr();
-
-    let server_mac = match get_interface_mac(&params.lan_interface).await {
-        Ok(m) => m,
-        Err(e) => {
+    let Ok(server_mac) = get_interface_mac(&params.lan_interface)
+        .await
+        .inspect_err(|e| {
             error!(
                 "[dhcp-server-parent] Failed to get LAN interface MAC: {}",
                 e
-            );
-            terminate_worker(params.child_pid).await;
-            return;
-        }
+            )
+        })
+    else {
+        return None;
     };
 
-    let (connection, handle, mut messages) =
-        match rtnetlink::new_multicast_connection(&[MulticastGroup::Neigh]) {
-            Ok(res) => res,
-            Err(e) => {
-                error!(
-                    "[dhcp-server-parent] Failed to start Netlink ARP listener: {}",
-                    e
-                );
-                terminate_worker(params.child_pid).await;
-                return;
-            }
-        };
-    tokio::spawn(connection);
-
     let lan_ifindex = read_lan_ifindex(&params.lan_interface);
-    sync_initial_lan_neighbors(&handle, &ipc, lan_ifindex, &lan_net, lan_gateway_ip).await;
-
-    let probe_sock = match create_arp_probe_socket(&params.lan_interface, lan_gateway_ip) {
-        Ok(sock) => Some(sock),
-        Err(e) => {
+    sync_initial_lan_neighbors(handle, ipc, lan_ifindex, &lan_net, lan_gateway_ip).await;
+    let probe_sock = create_arp_probe_socket(&params.lan_interface, lan_gateway_ip)
+        .inspect_err(|e| {
             warn!(
                 "[dhcp-server-parent] Failed to bind kernel ARP probe socket on {} ({}): {}",
                 params.lan_interface, lan_gateway_ip, e
             );
-            None
-        }
-    };
+        })
+        .ok();
 
+    Some(DhcpServerMonitorRuntime {
+        lan_net,
+        lan_gateway_ip,
+        server_mac,
+        lan_ifindex,
+        probe_sock,
+    })
+}
+
+async fn handle_server_ipc_event(
+    ipc_msg: std::io::Result<Option<DhcpServerWorkerToParentMsg>>,
+    params: &DhcpMonitorParams,
+    raw_sock: &RawPacketSocket,
+    rt: &DhcpServerMonitorRuntime,
+) -> bool {
+    match ipc_msg {
+        Ok(Some(msg)) => {
+            handle_worker_ipc_msg(
+                msg,
+                params,
+                raw_sock,
+                rt.probe_sock.as_ref(),
+                rt.server_mac,
+                &rt.lan_net,
+            )
+            .await;
+            true
+        }
+        Ok(None) => {
+            info!("[dhcp-server-parent] Worker closed IPC. Shutting down.");
+            false
+        }
+        Err(e) => {
+            error!("[dhcp-server-parent] IPC recv error: {}", e);
+            false
+        }
+    }
+}
+
+async fn sleep_optional_deadline(deadline: Option<tokio::time::Instant>) {
+    if let Some(until) = deadline {
+        tokio::time::sleep_until(until).await;
+    }
+}
+
+async fn run_parent_dhcp_server_monitor(
+    ipc: IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    raw_sock: RawPacketSocket,
+    mut params: DhcpMonitorParams,
+) {
+    let Ok((connection, handle, mut messages)) =
+        rtnetlink::new_multicast_connection(&[MulticastGroup::Neigh]).inspect_err(|e| {
+            error!(
+                "[dhcp-server-parent] Failed to start Netlink ARP listener: {}",
+                e
+            );
+        })
+    else {
+        terminate_worker(params.child_pid).await;
+        return;
+    };
+    tokio::spawn(connection);
+
+    let Some(rt) = init_dhcp_server_monitor(&ipc, &params, &handle).await else {
+        terminate_worker(params.child_pid).await;
+        return;
+    };
     info!(
         "[dhcp-server-parent] Supervising DHCP server worker (PID {})",
         params.child_pid
     );
 
     let mut raw_buf = [0u8; 2048];
-    let mut raw_recv_backoff = RawSocketErrorBackoff::new();
+    let mut backoff = RawSocketErrorBackoff::new();
     loop {
-        let raw_recv_enabled = !raw_recv_backoff.is_paused();
-        let raw_backoff_deadline = raw_recv_backoff.deadline();
+        let raw_enabled = !backoff.is_paused();
+        let deadline = backoff.deadline();
         tokio::select! {
             _ = params.shutdown_rx.changed() => break,
-            _ = async {
-                if let Some(deadline) = raw_backoff_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if raw_backoff_deadline.is_some() => {
-                raw_recv_backoff.clear_deadline();
-            }
-            read_res = raw_sock.recv(&mut raw_buf), if raw_recv_enabled => {
-                match read_res {
-                    Ok(n) => {
-                        raw_recv_backoff.record_success();
-                        let frame = raw_buf[..n].to_vec();
-                        let msg = DhcpServerParentToWorkerMsg::RawPacket { frame };
-                        if let Err(e) = ipc.send(&msg).await {
-                            error!("[dhcp-server-parent] Failed to forward raw packet: {}", e);
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let delay = raw_recv_backoff.record_error();
-                        warn!(
-                            "[dhcp-server-parent] Socket read error: {}. Backing off for {:?}.",
-                            e, delay
-                        );
-                    }
-                }
+            _ = sleep_optional_deadline(deadline), if deadline.is_some() => backoff.clear_deadline(),
+            res = raw_sock.recv(&mut raw_buf), if raw_enabled => {
+                if !forward_raw_server_read(res, &raw_buf, &ipc, &mut backoff).await { break; }
             }
             ipc_msg = ipc.recv() => {
-                match ipc_msg {
-                    Ok(Some(msg)) => {
-                        handle_worker_ipc_msg(
-                            msg,
-                            &params,
-                            &raw_sock,
-                            probe_sock.as_ref(),
-                            server_mac,
-                            &lan_net,
-                        )
-                        .await;
-                    }
-                    Ok(None) => {
-                        info!("[dhcp-server-parent] Worker closed IPC. Shutting down.");
-                        break;
-                    }
-                    Err(e) => {
-                        error!("[dhcp-server-parent] IPC recv error: {}", e);
-                        break;
-                    }
-                }
+                if !handle_server_ipc_event(ipc_msg, &params, &raw_sock, &rt).await { break; }
             }
-            Some((message, _addr)) = messages.next() => {
-                if let Some((ip, mac)) = parse_neighbor_update(
-                    &message.payload,
-                    lan_ifindex,
-                    Some(&lan_net),
-                    Some(lan_gateway_ip),
-                ) {
-                    let ipc_msg = DhcpServerParentToWorkerMsg::AddNeighbor {
-                        ip_address: ip,
-                        mac_address: mac,
-                    };
-                    if let Err(e) = ipc.send(&ipc_msg).await {
-                        error!(
-                            "[dhcp-server-parent] Failed to send neighbor update over IPC: {}",
-                            e
-                        );
-                        break;
-                    }
+            Some((msg, _)) = messages.next() => {
+                if !forward_neighbor_update(&msg.payload, rt.lan_ifindex, &rt.lan_net, rt.lan_gateway_ip, &ipc).await {
+                    break;
                 }
             }
         }

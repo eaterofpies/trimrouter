@@ -223,6 +223,35 @@ async fn handle_send_request(
     }
 }
 
+async fn handle_apply_wan_lease_ipc(
+    lease_tx: &WanLeaseSender,
+    wan_interface: &str,
+    ip_address: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Ipv4Addr,
+    dns_servers: Vec<Ipv4Addr>,
+) {
+    match validate_wan_lease_ipc(ip_address, prefix_len, gateway, dns_servers) {
+        Ok((valid_ip, mask, valid_gw, sanitized_dns)) => {
+            apply_parent_lease(
+                lease_tx,
+                wan_interface,
+                valid_ip,
+                mask,
+                valid_gw,
+                sanitized_dns,
+            )
+            .await;
+        }
+        Err(reason) => {
+            warn!(
+                "[dhcp-client-parent] Rejected invalid ApplyWanLease from worker: {}",
+                reason
+            );
+        }
+    }
+}
+
 async fn handle_client_ipc_msg(
     msg: DhcpClientToParentMsg,
     raw_sock: &RawPacketSocket,
@@ -231,9 +260,9 @@ async fn handle_client_ipc_msg(
     lease_tx: &WanLeaseSender,
     heartbeat_tx: Option<&HeartbeatSender>,
 ) {
+    send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
     match msg {
         DhcpClientToParentMsg::SendDiscover { xid } => {
-            send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
             handle_send_discover(raw_sock, wan_mac, xid).await;
         }
         DhcpClientToParentMsg::SendRequest {
@@ -242,7 +271,6 @@ async fn handle_client_ipc_msg(
             server_ip,
             ciaddr,
         } => {
-            send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
             handle_send_request(
                 raw_sock,
                 wan_interface,
@@ -260,35 +288,49 @@ async fn handle_client_ipc_msg(
             gateway,
             dns_servers,
         } => {
-            send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
-            match validate_wan_lease_ipc(ip_address, prefix_len, gateway, dns_servers) {
-                Ok((valid_ip, mask, valid_gw, sanitized_dns)) => {
-                    apply_parent_lease(
-                        lease_tx,
-                        wan_interface,
-                        valid_ip,
-                        mask,
-                        valid_gw,
-                        sanitized_dns,
-                    )
-                    .await;
-                }
-                Err(reason) => {
-                    warn!(
-                        "[dhcp-client-parent] Rejected invalid ApplyWanLease from worker: {}",
-                        reason
-                    );
-                }
-            }
+            handle_apply_wan_lease_ipc(
+                lease_tx,
+                wan_interface,
+                ip_address,
+                prefix_len,
+                gateway,
+                dns_servers,
+            )
+            .await;
         }
-        DhcpClientToParentMsg::Heartbeat => {
-            send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
-        }
+        DhcpClientToParentMsg::Heartbeat => {}
         DhcpClientToParentMsg::ClearWanLease => {
-            send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
             clear_parent_lease(lease_tx, wan_interface).await;
         }
     }
+}
+
+async fn forward_raw_client_read(
+    read_res: std::io::Result<usize>,
+    raw_buf: &[u8],
+    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
+    backoff: &mut RawSocketErrorBackoff,
+) -> bool {
+    match read_res {
+        Ok(n) => {
+            backoff.record_success();
+            let msg = DhcpClientParentToWorkerMsg::RawPacket {
+                frame: raw_buf[..n].to_vec(),
+            };
+            if let Err(e) = ipc.send(&msg).await {
+                error!("[dhcp-client-parent] Failed to forward raw packet: {}", e);
+                return false;
+            }
+        }
+        Err(e) => {
+            let delay = backoff.record_error();
+            warn!(
+                "[dhcp-client-parent] Socket read error: {}. Backing off for {:?}.",
+                e, delay
+            );
+        }
+    }
+    true
 }
 
 async fn run_parent_dhcp_monitor(
@@ -303,16 +345,14 @@ async fn run_parent_dhcp_monitor(
         "[dhcp-client-parent] Supervising DHCP client worker (PID {})",
         child_pid
     );
-    let wan_mac = match get_interface_mac(&wan_interface).await {
-        Ok(m) => m,
-        Err(e) => {
-            error!(
-                "[dhcp-client-parent] Failed to get WAN interface MAC: {}",
-                e
-            );
-            terminate_worker(child_pid).await;
-            return;
-        }
+    let Ok(wan_mac) = get_interface_mac(&wan_interface).await.inspect_err(|e| {
+        error!(
+            "[dhcp-client-parent] Failed to get WAN interface MAC: {}",
+            e
+        );
+    }) else {
+        terminate_worker(child_pid).await;
+        return;
     };
 
     let mut raw_buf = [0u8; 2048];
@@ -325,50 +365,25 @@ async fn run_parent_dhcp_monitor(
                 if let Some(deadline) = raw_backoff_deadline {
                     tokio::time::sleep_until(deadline).await;
                 }
-            }, if raw_backoff_deadline.is_some() => {
-                raw_recv_backoff.clear_deadline();
-            }
+            }, if raw_backoff_deadline.is_some() => raw_recv_backoff.clear_deadline(),
             read_res = raw_sock.recv(&mut raw_buf), if raw_recv_enabled => {
-                match read_res {
-                    Ok(n) => {
-                        raw_recv_backoff.record_success();
-                        let frame = raw_buf[..n].to_vec();
-                        let msg = DhcpClientParentToWorkerMsg::RawPacket { frame };
-                        if let Err(e) = ipc.send(&msg).await {
-                            error!("[dhcp-client-parent] Failed to forward raw packet: {}", e);
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let delay = raw_recv_backoff.record_error();
-                        warn!(
-                            "[dhcp-client-parent] Socket read error: {}. Backing off for {:?}.",
-                            e, delay
-                        );
-                    }
+                if !forward_raw_client_read(read_res, &raw_buf, &ipc, &mut raw_recv_backoff).await {
+                    break;
                 }
             }
-            ipc_msg = ipc.recv() => {
-                match ipc_msg {
-                    Ok(Some(msg)) => {
-                        handle_client_ipc_msg(
-                            msg,
-                            &raw_sock,
-                            wan_mac,
-                            &wan_interface,
-                            &lease_tx,
-                            heartbeat_tx.as_ref(),
-                        )
-                        .await;
-                    }
-                    Ok(None) => {
-                        info!("[dhcp-client-parent] Worker IPC socket closed.");
-                        break;
-                    }
-                    Err(e) => {
-                        error!("[dhcp-client-parent] IPC recv error: {}", e);
-                        break;
-                    }
+            ipc_msg = ipc.recv() => match ipc_msg {
+                Ok(Some(msg)) => {
+                    handle_client_ipc_msg(
+                        msg, &raw_sock, wan_mac, &wan_interface, &lease_tx, heartbeat_tx.as_ref(),
+                    ).await;
+                }
+                Ok(None) => {
+                    info!("[dhcp-client-parent] Worker IPC socket closed.");
+                    break;
+                }
+                Err(e) => {
+                    error!("[dhcp-client-parent] IPC recv error: {}", e);
+                    break;
                 }
             }
         }

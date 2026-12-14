@@ -263,6 +263,26 @@ fn start_system_services(
     watchdog_handle
 }
 
+fn seed_initial_local_hosts(
+    config: &RouterConfig,
+    local_hosts_tx: &tokio::sync::mpsc::Sender<services::LocalHostEvent>,
+) {
+    if let Ok(lan_net) = config.lan_ip.parse::<ipnet::Ipv4Net>() {
+        let _ = local_hosts_tx.try_send(services::LocalHostEvent::Register {
+            name: ROUTER_HOSTNAME.to_string(),
+            ip: lan_net.addr(),
+        });
+    }
+    for lease in &config.static_leases {
+        if let Some(ref name) = lease.hostname {
+            let _ = local_hosts_tx.try_send(services::LocalHostEvent::Register {
+                name: name.clone(),
+                ip: lease.ip,
+            });
+        }
+    }
+}
+
 async fn configure_networking_and_services(
     sys: Arc<RealSystem>,
     config: RouterConfig,
@@ -285,22 +305,7 @@ async fn configure_networking_and_services(
     );
     let (local_hosts_tx, local_hosts_rx) =
         tokio::sync::mpsc::channel::<services::LocalHostEvent>(LOCAL_HOSTS_CHANNEL_CAPACITY);
-
-    if let Ok(lan_net) = config.lan_ip.parse::<ipnet::Ipv4Net>() {
-        let _ = local_hosts_tx.try_send(services::LocalHostEvent::Register {
-            name: ROUTER_HOSTNAME.to_string(),
-            ip: lan_net.addr(),
-        });
-    }
-
-    for lease in &config.static_leases {
-        if let Some(ref name) = lease.hostname {
-            let _ = local_hosts_tx.try_send(services::LocalHostEvent::Register {
-                name: name.clone(),
-                ip: lease.ip,
-            });
-        }
-    }
+    seed_initial_local_hosts(&config, &local_hosts_tx);
 
     let mut dns_forwarder = services::DnsForwarder::new(
         lease_rx.clone(),
@@ -329,7 +334,6 @@ async fn configure_networking_and_services(
     ));
 
     info!("[init] System startup completed successfully. Entering main event loop.");
-
     dns_forwarder
 }
 

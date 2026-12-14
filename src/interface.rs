@@ -290,6 +290,32 @@ async fn activate_startup_interfaces(
     }
 }
 
+async fn handle_netlink_payload(
+    payload: NetlinkPayload<RouteNetlinkMessage>,
+    interfaces: &mut [ManagedInterface],
+    detected_indices: &mut HashSet<u32>,
+    link_states: &mut HashMap<u32, (String, MacAddr, bool)>,
+    heartbeat_tx: Option<&HeartbeatSender>,
+) {
+    let NetlinkPayload::InnerMessage(rtnl_msg) = payload else {
+        return;
+    };
+    if let Err(e) = process_netlink_message(
+        rtnl_msg,
+        interfaces,
+        detected_indices,
+        link_states,
+        heartbeat_tx,
+    )
+    .await
+    {
+        error!(
+            "[interface] Interface monitoring or configuration error: {}",
+            e
+        );
+    }
+}
+
 pub async fn monitor_interfaces(
     mut interfaces: Vec<ManagedInterface>,
     heartbeat_tx: Option<HeartbeatSender>,
@@ -311,7 +337,6 @@ pub async fn monitor_interfaces(
 
     let mut link_states = initial_link_scan(&handle).await;
     let mut detected_indices = HashSet::new();
-
     activate_startup_interfaces(
         &mut interfaces,
         &mut detected_indices,
@@ -328,22 +353,14 @@ pub async fn monitor_interfaces(
             msg = messages.next() => {
                 let Some((message, _addr)) = msg else { break; };
                 send_service_heartbeat(heartbeat_tx.as_ref(), MonitoredService::InterfaceMonitor);
-                if let NetlinkPayload::InnerMessage(rtnl_msg) = message.payload {
-                    let res = process_netlink_message(
-                        rtnl_msg,
-                        &mut interfaces,
-                        &mut detected_indices,
-                        &mut link_states,
-                        heartbeat_tx.as_ref(),
-                    )
-                    .await;
-                    if let Err(e) = res {
-                        error!(
-                            "[interface] Interface monitoring or configuration error: {}",
-                            e
-                        );
-                    }
-                }
+                handle_netlink_payload(
+                    message.payload,
+                    &mut interfaces,
+                    &mut detected_indices,
+                    &mut link_states,
+                    heartbeat_tx.as_ref(),
+                )
+                .await;
             }
         }
     }
