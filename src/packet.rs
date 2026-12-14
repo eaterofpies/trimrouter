@@ -1,9 +1,14 @@
+use crate::error::RouterError;
 use pnet::packet::MutablePacket;
 use pnet::packet::ethernet::MutableEthernetPacket;
 use pnet::packet::ipv4::MutableIpv4Packet;
 use pnet::packet::udp::MutableUdpPacket;
 use pnet::util::MacAddr;
 use std::net::Ipv4Addr;
+
+const IPV4_VERSION: u8 = 4;
+const IPV4_WORD_BYTES: usize = 4;
+const IPV4_DEFAULT_TTL: u8 = 64;
 
 struct RawPacketEndpoints {
     src_mac: MacAddr,
@@ -28,10 +33,10 @@ fn write_packet_headers(
     eth.set_ethertype(pnet::packet::ethernet::EtherTypes::Ipv4);
 
     let mut ip = MutableIpv4Packet::new(eth.payload_mut())?;
-    ip.set_version(4);
-    ip.set_header_length((ip_header_len / 4) as u8);
+    ip.set_version(IPV4_VERSION);
+    ip.set_header_length((ip_header_len / IPV4_WORD_BYTES) as u8);
     ip.set_total_length((ip_header_len + udp_header_len + payload.len()) as u16);
-    ip.set_ttl(64);
+    ip.set_ttl(IPV4_DEFAULT_TTL);
     ip.set_next_level_protocol(pnet::packet::ip::IpNextHeaderProtocols::Udp);
     ip.set_source(endpoints.src_ip);
     ip.set_destination(endpoints.dest_ip);
@@ -59,8 +64,6 @@ fn set_ip_checksum(buf: &mut [u8]) -> Option<()> {
 /// To bypass this and communicate with the server before an IP is assigned, we must construct
 /// raw Ethernet, IPv4, and UDP headers in-place and write them directly into a raw packet socket
 /// targeting Layer 2 MAC addresses.
-use crate::error::RouterError;
-
 pub const MAX_RAW_PACKET_PAYLOAD: usize = 65507; // 65535 - 20 (IP header) - 8 (UDP header)
 
 pub fn build_raw_packet(
@@ -109,6 +112,7 @@ pub fn build_raw_packet(
 #[allow(unused_imports)]
 mod tests {
     use super::*;
+    use dhcproto::v4::{CLIENT_PORT, SERVER_PORT};
     use pnet::packet::Packet;
     use pnet::packet::ethernet::{EtherTypes, EthernetPacket};
     use pnet::packet::ip::IpNextHeaderProtocols;
@@ -118,11 +122,11 @@ mod tests {
     #[test]
     fn test_build_raw_packet_structure_and_checksum() {
         let src_mac = MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55);
-        let dest_mac = MacAddr::new(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
-        let src_ip = Ipv4Addr::new(0, 0, 0, 0);
-        let dest_ip = Ipv4Addr::new(255, 255, 255, 255);
-        let src_port = 68;
-        let dest_port = 67;
+        let dest_mac = MacAddr::broadcast();
+        let src_ip = Ipv4Addr::UNSPECIFIED;
+        let dest_ip = Ipv4Addr::BROADCAST;
+        let src_port = CLIENT_PORT;
+        let dest_port = SERVER_PORT;
         let payload = b"DHCPDISCOVER_TEST_PAYLOAD";
 
         let raw = build_raw_packet(
@@ -169,7 +173,15 @@ mod tests {
         let dest_ip = Ipv4Addr::new(192, 168, 1, 2);
         let huge_payload = vec![0xAA; MAX_RAW_PACKET_PAYLOAD + 1];
 
-        let res = build_raw_packet(src_mac, dest_mac, src_ip, dest_ip, 68, 67, &huge_payload);
+        let res = build_raw_packet(
+            src_mac,
+            dest_mac,
+            src_ip,
+            dest_ip,
+            CLIENT_PORT,
+            SERVER_PORT,
+            &huge_payload,
+        );
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("exceeds maximum"));
     }
@@ -177,13 +189,26 @@ mod tests {
     #[test]
     fn test_build_raw_packet_empty_payload() {
         let src_mac = MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55);
-        let dest_mac = MacAddr::new(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+        let dest_mac = MacAddr::broadcast();
         let src_ip = Ipv4Addr::new(192, 168, 1, 1);
         let dest_ip = Ipv4Addr::new(192, 168, 1, 2);
         let empty_payload = b"";
 
-        let raw = build_raw_packet(src_mac, dest_mac, src_ip, dest_ip, 68, 67, empty_payload)
-            .expect("valid empty payload packet");
-        assert_eq!(raw.len(), 14 + 20 + 8);
+        let raw = build_raw_packet(
+            src_mac,
+            dest_mac,
+            src_ip,
+            dest_ip,
+            CLIENT_PORT,
+            SERVER_PORT,
+            empty_payload,
+        )
+        .expect("valid empty payload packet");
+        assert_eq!(
+            raw.len(),
+            MutableEthernetPacket::minimum_packet_size()
+                + MutableIpv4Packet::minimum_packet_size()
+                + MutableUdpPacket::minimum_packet_size()
+        );
     }
 }

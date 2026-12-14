@@ -20,6 +20,7 @@ const PROC_IP_FORWARD_PATH: &str = "/proc/sys/net/ipv4/ip_forward";
 const PROC_RP_FILTER_ALL_PATH: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 const PROC_RP_FILTER_DEFAULT_PATH: &str = "/proc/sys/net/ipv4/conf/default/rp_filter";
 const STRICT_RP_FILTER_VALUE: &str = "1";
+const NETLINK_EEXIST: i32 = -libc::EEXIST;
 
 struct SharedRtnetlink {
     runtime_id: RuntimeId,
@@ -125,7 +126,9 @@ async fn configure_interface(
         // Attempt to assign the address. If it's already assigned (EEXIST), ignore the error.
         match handle.address().add(index, ip, prefix).execute().await {
             Ok(_) => info!("[network] Successfully assigned {} to {}", net, name),
-            Err(NetlinkError::NetlinkError(msg)) if msg.code.map(|c| c.get()) == Some(-17) => {
+            Err(NetlinkError::NetlinkError(msg))
+                if msg.code.map(|c| c.get()) == Some(NETLINK_EEXIST) =>
+            {
                 // Address already exists (EEXIST), ignore silently
             }
             Err(e) => {
@@ -193,7 +196,8 @@ pub async fn configure_interface_ip(name: &str, ip_cidr: &str) -> Result<bool, R
             .await
         {
             Ok(_) => info!("[network] Successfully assigned {} to {}", ip_cidr, name),
-            Err(NetlinkError::NetlinkError(msg)) if msg.code.map(|c| c.get()) == Some(-17) => {}
+            Err(NetlinkError::NetlinkError(msg))
+                if msg.code.map(|c| c.get()) == Some(NETLINK_EEXIST) => {}
             Err(e) => return Err(e.into()),
         }
     }

@@ -375,7 +375,9 @@ pub fn get_available_space_bytes(dir_path: &Path) -> io::Result<u64> {
 pub fn get_partition_space(dir_path: &Path) -> io::Result<(u64, u64)> {
     let c_path = CString::new(dir_path.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `libc::statvfs` is a plain C struct where an all-zero representation is valid.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a NUL-terminated C string and `stat` is a valid writable pointer.
     let res = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
     if res != 0 {
         return Err(io::Error::last_os_error());
