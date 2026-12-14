@@ -256,7 +256,7 @@ async fn main() {
     }
 
     // Verify system.log persists in FAT32 Partition 2 on the host disk image
-    let target_arch = std::env::var("ARCH").unwrap_or_else(|_| "x86_64".to_string());
+    let target_arch = std::env::var("TEST_ARCH").unwrap_or_else(|_| "x86_64".to_string());
     let image_path = PathBuf::from(format!("target/{}/trimrouter-test.img", target_arch));
     if let Err(e) = verify_host_image_log_partition(&image_path) {
         println!(
@@ -492,7 +492,10 @@ async fn startup_stage() -> TestEnv {
         args.extend(["-bios".to_string(), ovmf_path.to_string_lossy().to_string()]);
     } else {
         let console = "ttyAMA0";
-        let append_arg = format!("console={} loglevel=3 panic=1 net.ifnames=0", console);
+        let append_arg = format!(
+            "console={} loglevel=3 panic=1 net.ifnames=0 ipv6.disable=1",
+            console
+        );
         let kernel = format!("target/{test_arch}/test_boot/vmlinuz");
         let initrd = format!("target/{test_arch}/initramfs-test.cpio.gz");
         args.extend([
