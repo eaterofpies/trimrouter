@@ -22,6 +22,7 @@ use crate::services::ipc::{
 };
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::terminate_worker;
+use futures_util::future::pending;
 use log::{debug, error, info, warn};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::Error as IoError;
@@ -171,12 +172,19 @@ struct ObservabilityMonitorParams {
     shutdown_rx: Receiver<bool>,
 }
 
-async fn wait_any_status_change(receivers: &mut ObservabilityReceivers) -> bool {
+async fn wait_watch_change<T>(rx: &mut Receiver<T>) {
+    if rx.changed().await.is_err() {
+        pending::<()>().await;
+    }
+}
+
+async fn wait_any_status_change(receivers: &mut ObservabilityReceivers) {
     tokio::select! {
-        res = receivers.wan_lease.changed() => res.is_ok(),
-        res = receivers.dhcp_leases.changed() => res.is_ok(),
-        res = receivers.sntp_status.changed() => res.is_ok(),
-        res = receivers.watchdog_active.changed() => res.is_ok(),
+        () = wait_watch_change(&mut receivers.wan_lease) => {}
+        () = wait_watch_change(&mut receivers.dhcp_leases) => {}
+        () = wait_watch_change(&mut receivers.dns_stats) => {}
+        () = wait_watch_change(&mut receivers.sntp_status) => {}
+        () = wait_watch_change(&mut receivers.watchdog_active) => {}
     }
 }
 
@@ -258,8 +266,8 @@ async fn run_parent_observability_monitor(
                     break;
                 }
             }
-            changed = wait_any_status_change(&mut params.receivers) => {
-                if changed && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip, &mut cpu_sampler).await.is_err() {
+            () = wait_any_status_change(&mut params.receivers) => {
+                if push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip, &mut cpu_sampler).await.is_err() {
                     break;
                 }
             }
@@ -346,7 +354,10 @@ impl Service for ObservabilityService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::WanLease;
+    use crate::services::ipc::DnsStatsInfo;
     use tokio::sync::watch;
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn test_observability_service_initial_pid_and_setup_attempt() {
@@ -425,5 +436,61 @@ mod tests {
         // 198.51.100.1 (TEST-NET-2) is not assigned on the host; binding must fail instead of falling back to 0.0.0.0
         let res = create_bound_std_tcp_listener("", "198.51.100.1/24", 0);
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_wait_any_status_change_does_not_busy_spin_on_dropped_sender() {
+        let (_wan_tx, wan_rx) = watch::channel(WanLease::default());
+        let (_dhcp_tx, dhcp_rx) = watch::channel(Vec::new());
+        let (dns_tx, dns_rx) = watch::channel(DnsStatsInfo::default());
+        let (_sntp_tx, sntp_rx) = watch::channel(SntpStatus::default());
+        let (watchdog_tx, watchdog_rx) = watch::channel(false);
+
+        // Mirror PID 1 boot: init_and_spawn_watchdog sends once and drops watchdog_tx.
+        watchdog_tx.send(true).unwrap();
+        drop(watchdog_tx);
+
+        let mut receivers =
+            ObservabilityReceivers::new(wan_rx, dhcp_rx, dns_rx, sntp_rx, watchdog_rx);
+
+        // Consume the single pending watchdog update.
+        let first_change = timeout(
+            Duration::from_millis(50),
+            wait_any_status_change(&mut receivers),
+        )
+        .await;
+        assert_eq!(first_change, Ok(()));
+
+        // After the closed channel's final value is seen, wait_any_status_change MUST stay pending
+        // rather than resolving immediately in a 100% CPU busy-spin loop.
+        let second_poll = timeout(
+            Duration::from_millis(50),
+            wait_any_status_change(&mut receivers),
+        )
+        .await;
+        assert!(
+            second_poll.is_err(),
+            "wait_any_status_change busy-spun on dropped watchdog_active sender: returned {:?}",
+            second_poll
+        );
+
+        // Live senders (including dns_stats) must still wake wait_any_status_change promptly.
+        let wake_task = tokio::spawn(async move {
+            let woke = timeout(
+                Duration::from_millis(200),
+                wait_any_status_change(&mut receivers),
+            )
+            .await;
+            assert_eq!(woke, Ok(()));
+        });
+
+        tokio::task::yield_now().await;
+        dns_tx
+            .send(DnsStatsInfo {
+                queries_total: 1,
+                ..DnsStatsInfo::default()
+            })
+            .unwrap();
+        wake_task.await.unwrap();
     }
 }
