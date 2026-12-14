@@ -82,13 +82,13 @@ jobs:
 
     steps:
       - name: Download image artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: trimrouter-x86_64.img.xz
           path: ./dist
 
       - name: Download upgrade archive artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: trimrouter-x86_64-upgrade.tar.xz
           path: ./dist
