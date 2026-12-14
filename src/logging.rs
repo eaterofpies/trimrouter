@@ -1,11 +1,10 @@
 use chrono::{DateTime, Datelike, Utc};
 pub use log::{Level, LevelFilter};
 use log::{Log, Metadata, Record};
+use nix::sys::statvfs::statvfs;
 use std::collections::VecDeque;
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -373,17 +372,10 @@ pub fn get_available_space_bytes(dir_path: &Path) -> io::Result<u64> {
 }
 
 pub fn get_partition_space(dir_path: &Path) -> io::Result<(u64, u64)> {
-    let c_path = CString::new(dir_path.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: `libc::statvfs` is a plain C struct where an all-zero representation is valid.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a NUL-terminated C string and `stat` is a valid writable pointer.
-    let res = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if res != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
-    let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    let stat = statvfs(dir_path).map_err(io::Error::from)?;
+    let block_size = stat.fragment_size();
+    let total = stat.blocks().saturating_mul(block_size);
+    let avail = stat.blocks_available().saturating_mul(block_size);
     Ok((total, avail))
 }
 

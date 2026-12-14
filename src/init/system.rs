@@ -76,9 +76,7 @@ impl PowerOps for RealSystem {
     }
 
     fn sync(&self) {
-        unsafe {
-            libc::sync();
-        }
+        nix::unistd::sync();
     }
 }
 
