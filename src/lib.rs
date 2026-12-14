@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::too_many_lines))]
+
 #[macro_export]
 macro_rules! println {
     ($($arg:tt)*) => {{

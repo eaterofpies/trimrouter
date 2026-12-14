@@ -673,12 +673,32 @@ fn release_ip_sse_slot(ip_tracker: &Arc<Mutex<HashMap<IpAddr, usize>>>, client_i
     }
 }
 
+fn build_sse_log_stream(
+    log_rx: BroadcastReceiver<String>,
+    mut shutdown_rx: WatchReceiver<bool>,
+) -> BoxStream<'static, Result<Event, Infallible>> {
+    let shutdown_signal = async move {
+        while !*shutdown_rx.borrow_and_update() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    Box::pin(
+        BroadcastStream::new(log_rx)
+            .filter_map(|res| async move {
+                res.ok()
+                    .map(|line| Ok(Event::default().data(line.trim_end())))
+            })
+            .take_until(shutdown_signal),
+    )
+}
+
 async fn handle_logs_stream(
     ConnectInfo(PeerAddr(addr)): ConnectInfo<PeerAddr>,
     State(state): State<AppState>,
 ) -> Response {
     let client_ip = addr.ip();
-
     if let Err(status) = reserve_ip_sse_slot(&state.sse_ip_tracker, client_ip) {
         return status.into_response();
     }
@@ -706,28 +726,7 @@ async fn handle_logs_stream(
         ObservabilityBackend::InProcess { .. } => subscribe_logs(),
         ObservabilityBackend::Worker { log_store, .. } => log_store.subscribe(),
     };
-    let mut sse_shutdown_rx = state.shutdown_rx.clone();
-    let shutdown_signal = async move {
-        while !*sse_shutdown_rx.borrow_and_update() {
-            if sse_shutdown_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    };
-    let stream: BoxStream<'static, Result<Event, Infallible>> = Box::pin(
-        BroadcastStream::new(log_rx)
-            .filter_map(|res| async move {
-                match res {
-                    Ok(line) => {
-                        let clean = line.trim_end().to_string();
-                        Some(Ok(Event::default().data(clean)))
-                    }
-                    Err(_) => None,
-                }
-            })
-            .take_until(shutdown_signal),
-    );
-
+    let stream = build_sse_log_stream(log_rx, state.shutdown_rx.clone());
     let guarded_stream = StreamPermitGuard::new(stream, ip_permit);
     Sse::new(guarded_stream)
         .keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL))
