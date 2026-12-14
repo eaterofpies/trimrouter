@@ -8,8 +8,9 @@ use log::{debug, info, warn};
 use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
 use pktbaffle::{LinkType, Program, Target, compile};
 use pnet::packet::Packet;
-use pnet::packet::ethernet::EthernetPacket;
-use pnet::packet::ipv4::Ipv4Packet;
+use pnet::packet::ethernet::{EtherTypes, EthernetPacket};
+use pnet::packet::ip::IpNextHeaderProtocols;
+use pnet::packet::ipv4::{Ipv4Flags, Ipv4Packet};
 use pnet::packet::udp::UdpPacket;
 use pnet::util::MacAddr;
 use rtnetlink::packet_route::link::LinkAttribute;
@@ -57,13 +58,17 @@ pub const LOCAL_DOMAIN: &str = "lan";
 pub const MDNS_DOMAIN: &str = "local";
 pub const ROUTER_HOSTNAME: &str = "router";
 
-pub fn is_valid_upstream_resolver(ip: Ipv4Addr) -> bool {
+pub fn is_valid_routable_unicast_ipv4(ip: Ipv4Addr) -> bool {
     !ip.is_unspecified()
         && !ip.is_broadcast()
         && !ip.is_loopback()
         && !ip.is_multicast()
         && !ip.is_link_local()
         && !ip.is_documentation()
+}
+
+pub fn is_valid_upstream_resolver(ip: Ipv4Addr) -> bool {
+    is_valid_routable_unicast_ipv4(ip)
 }
 
 pub fn sanitize_hostname(raw: &str) -> Option<String> {
@@ -303,12 +308,10 @@ pub fn open_raw_socket(ifname: &str, target_port: u16) -> Result<RawPacketSocket
 
 const IPV4_VERSION: u8 = 4;
 const IPV4_MIN_IHL_WORDS: u8 = 5;
-const IPV4_FLAG_MORE_FRAGMENTS: u8 = 0x01;
-const UDP_HEADER_LEN: usize = 8;
 
 pub fn parse_dhcp_payload(buf: &[u8], expected_port: u16) -> Option<Message> {
     let eth_pkt = EthernetPacket::new(buf)?;
-    if eth_pkt.get_ethertype() != pnet::packet::ethernet::EtherTypes::Ipv4 {
+    if eth_pkt.get_ethertype() != EtherTypes::Ipv4 {
         return None;
     }
     let ip_bytes = eth_pkt.payload();
@@ -316,10 +319,10 @@ pub fn parse_dhcp_payload(buf: &[u8], expected_port: u16) -> Option<Message> {
     if ip_pkt.get_version() != IPV4_VERSION || ip_pkt.get_header_length() < IPV4_MIN_IHL_WORDS {
         return None;
     }
-    if (ip_pkt.get_flags() & IPV4_FLAG_MORE_FRAGMENTS) != 0 || ip_pkt.get_fragment_offset() != 0 {
+    if (ip_pkt.get_flags() & Ipv4Flags::MoreFragments) != 0 || ip_pkt.get_fragment_offset() != 0 {
         return None;
     }
-    if ip_pkt.get_next_level_protocol() != pnet::packet::ip::IpNextHeaderProtocols::Udp {
+    if ip_pkt.get_next_level_protocol() != IpNextHeaderProtocols::Udp {
         return None;
     }
     let ip_header_len = usize::from(ip_pkt.get_header_length()) * 4;
@@ -332,11 +335,12 @@ pub fn parse_dhcp_payload(buf: &[u8], expected_port: u16) -> Option<Message> {
     if udp_pkt.get_destination() != expected_port {
         return None;
     }
+    let udp_header_len = UdpPacket::minimum_packet_size();
     let udp_len = usize::from(udp_pkt.get_length());
-    if udp_len < UDP_HEADER_LEN || udp_len > udp_bytes.len() {
+    if udp_len < udp_header_len || udp_len > udp_bytes.len() {
         return None;
     }
-    let dhcp_bytes = &udp_bytes[UDP_HEADER_LEN..udp_len];
+    let dhcp_bytes = &udp_bytes[udp_header_len..udp_len];
     Message::decode(&mut Decoder::new(dhcp_bytes)).ok()
 }
 
@@ -489,12 +493,7 @@ pub fn get_timestamp_prefix() -> String {
 }
 
 pub fn is_valid_ntp_server_ip(ip: Ipv4Addr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_broadcast()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && !ip.is_link_local()
-        && !ip.is_documentation()
+    is_valid_routable_unicast_ipv4(ip)
 }
 
 const SECCOMP_MMAP_PROT_ARG_IDX: u8 = 2;
@@ -893,92 +892,82 @@ mod tests {
     #[test]
     fn test_parse_dhcp_payload_truncated_packet_returns_none() {
         let truncated = [0u8; 10];
-        assert!(parse_dhcp_payload(&truncated, 67).is_none());
+        assert!(parse_dhcp_payload(&truncated, dhcproto::v4::SERVER_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_non_ipv4_returns_none() {
-        // Ethernet header with ARP ethertype 0x0806
+        // Ethernet header with ARP ethertype
         let mut frame = vec![0u8; 60];
-        frame[12] = 0x08;
-        frame[13] = 0x06; // ARP
-        assert!(parse_dhcp_payload(&frame, 67).is_none());
+        frame[12..14].copy_from_slice(&(libc::ETH_P_ARP as u16).to_be_bytes());
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::SERVER_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_non_udp_returns_none() {
-        // Ethernet header (IPv4 0x0800) + IPv4 header with TCP protocol (6)
+        // Ethernet header (IPv4) + IPv4 header with TCP protocol
         let mut frame = vec![0u8; 60];
-        frame[12] = 0x08;
-        frame[13] = 0x00; // IPv4
+        frame[12..14].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
         frame[14] = 0x45; // Version 4, IHL 5
-        frame[23] = 6; // Protocol = TCP
-        assert!(parse_dhcp_payload(&frame, 67).is_none());
+        frame[23] = IpNextHeaderProtocols::Tcp.0;
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::SERVER_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_wrong_destination_port_returns_none() {
         // Ethernet (14) + IPv4 (20) + UDP (8) with destination port 80
         let mut frame = vec![0u8; 60];
-        frame[12] = 0x08;
-        frame[13] = 0x00; // IPv4
+        frame[12..14].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
         frame[14] = 0x45; // Version 4, IHL 5
-        frame[23] = 17; // Protocol = UDP
-        frame[36] = 0x00;
-        frame[37] = 80; // Dest port 80
-        assert!(parse_dhcp_payload(&frame, 67).is_none());
+        frame[23] = IpNextHeaderProtocols::Udp.0;
+        frame[36..38].copy_from_slice(&80u16.to_be_bytes());
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::SERVER_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_truncated_ip_header() {
         // Ethernet (14) + truncated IP header (10 bytes instead of 20)
         let mut frame = vec![0u8; 24];
-        frame[12] = 0x08;
-        frame[13] = 0x00; // IPv4
+        frame[12..14].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
         frame[14] = 0x45; // Version 4, IHL 5
-        assert!(parse_dhcp_payload(&frame, 68).is_none());
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::CLIENT_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_truncated_udp_header() {
         // Ethernet (14) + IPv4 (20) + truncated UDP (4 bytes instead of 8)
         let mut frame = vec![0u8; 38];
-        frame[12] = 0x08;
-        frame[13] = 0x00;
+        frame[12..14].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
         frame[14] = 0x45;
-        frame[23] = 17; // UDP
-        assert!(parse_dhcp_payload(&frame, 68).is_none());
+        frame[23] = IpNextHeaderProtocols::Udp.0;
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::CLIENT_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_truncated_dhcp_body() {
         // Ethernet (14) + IPv4 (20) + UDP (8) + only 10 bytes DHCP payload
         let mut frame = vec![0u8; 52];
-        frame[12] = 0x08;
-        frame[13] = 0x00;
+        frame[12..14].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
         frame[14] = 0x45;
-        frame[23] = 17;
-        frame[36] = 0x00;
-        frame[37] = 68; // Dest port 68 (Client port)
-        assert!(parse_dhcp_payload(&frame, 68).is_none());
+        frame[23] = IpNextHeaderProtocols::Udp.0;
+        frame[36..38].copy_from_slice(&dhcproto::v4::CLIENT_PORT.to_be_bytes());
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::CLIENT_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_vlan_tagged_packet() {
-        // 802.1Q VLAN tagged frame (EtherType 0x8100) should return None
+        // 802.1Q VLAN tagged frame should return None
         let mut frame = vec![0u8; 60];
-        frame[12] = 0x81;
-        frame[13] = 0x00;
-        assert!(parse_dhcp_payload(&frame, 68).is_none());
+        frame[12..14].copy_from_slice(&(libc::ETH_P_8021Q as u16).to_be_bytes());
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::CLIENT_PORT).is_none());
     }
 
     #[test]
     fn test_parse_dhcp_payload_ipv6_packet() {
-        // IPv6 frame (EtherType 0x86DD) should return None
+        // IPv6 frame should return None
         let mut frame = vec![0u8; 60];
-        frame[12] = 0x86;
-        frame[13] = 0xDD;
-        assert!(parse_dhcp_payload(&frame, 68).is_none());
+        frame[12..14].copy_from_slice(&(libc::ETH_P_IPV6 as u16).to_be_bytes());
+        assert!(parse_dhcp_payload(&frame, dhcproto::v4::CLIENT_PORT).is_none());
     }
 
     #[test]
@@ -1239,11 +1228,13 @@ mod tests {
 
     #[test]
     fn test_compile_dhcp_bpf_filter() {
-        let prog = compile_dhcp_bpf_filter(67).expect("server filter compiles");
+        let prog =
+            compile_dhcp_bpf_filter(dhcproto::v4::SERVER_PORT).expect("server filter compiles");
         assert!(!prog.is_empty());
         assert!(!prog.instructions().is_empty());
 
-        let prog_client = compile_dhcp_bpf_filter(68).expect("client filter compiles");
+        let prog_client =
+            compile_dhcp_bpf_filter(dhcproto::v4::CLIENT_PORT).expect("client filter compiles");
         assert!(!prog_client.is_empty());
         assert!(!prog_client.instructions().is_empty());
     }
@@ -1253,7 +1244,8 @@ mod tests {
         let (s1, s2) = UnixDatagram::pair().expect("socket pair created");
         s1.set_nonblocking(true).unwrap();
         s2.set_nonblocking(true).unwrap();
-        attach_dhcp_bpf_filter(s2.as_raw_fd(), 67).expect("attach filter succeeds");
+        attach_dhcp_bpf_filter(s2.as_raw_fd(), dhcproto::v4::SERVER_PORT)
+            .expect("attach filter succeeds");
 
         let check_frame = |frame: &[u8]| -> bool {
             s1.send(frame).unwrap();
@@ -1261,12 +1253,12 @@ mod tests {
             s2.recv(&mut buf).is_ok()
         };
 
-        // Valid DHCP packet: Ethernet (14) + IPv4 (20) + UDP (8) to destination port 67
+        // Valid DHCP packet: Ethernet (14) + IPv4 (20) + UDP (8) to DHCP server port
         let mut valid = vec![0u8; 42];
-        valid[12..14].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes()); // IPv4 (0x0800)
+        valid[12..14].copy_from_slice(&(libc::ETH_P_IP as u16).to_be_bytes());
         valid[14] = 0x45; // Version 4, IHL 5 (20 bytes)
-        valid[23] = 17; // UDP
-        valid[36..38].copy_from_slice(&67u16.to_be_bytes()); // Port 67
+        valid[23] = IpNextHeaderProtocols::Udp.0;
+        valid[36..38].copy_from_slice(&dhcproto::v4::SERVER_PORT.to_be_bytes());
         assert!(check_frame(&valid), "valid DHCP packet must be accepted");
 
         // Negative tests:
@@ -1277,12 +1269,12 @@ mod tests {
 
         // 2. Non-IPv4 (ARP)
         let mut arp = valid.clone();
-        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[12..14].copy_from_slice(&(libc::ETH_P_ARP as u16).to_be_bytes());
         assert!(!check_frame(&arp), "non-IPv4 must be dropped");
 
         // 3. Non-UDP (TCP)
         let mut tcp = valid.clone();
-        tcp[23] = 6;
+        tcp[23] = IpNextHeaderProtocols::Tcp.0;
         assert!(!check_frame(&tcp), "non-UDP must be dropped");
 
         // 4. Fragmented

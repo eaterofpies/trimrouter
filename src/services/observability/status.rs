@@ -1,7 +1,7 @@
+use crate::logging::get_partition_space;
 use crate::services::ipc::{DhcpLeaseInfo, DnsStatsInfo};
 use crate::services::utils::{WanLease, WanLeaseReceiver, mask_to_prefix_len};
 use serde::{Deserialize, Serialize};
-use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 use tokio::sync::watch::{Receiver, Sender};
@@ -434,36 +434,17 @@ pub fn parse_meminfo_str(content: &str) -> MemoryStatus {
 }
 
 pub fn read_storage_stats(path: &str) -> StorageStatus {
-    let c_path = match CString::new(path) {
-        Ok(p) => p,
-        Err(_) => {
-            return StorageStatus {
-                total_bytes: 0,
-                used_bytes: 0,
-                free_bytes: 0,
-            };
-        }
-    };
-
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let res = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if res != 0 {
-        return StorageStatus {
+    match get_partition_space(Path::new(path)) {
+        Ok((total_bytes, free_bytes)) => StorageStatus {
+            total_bytes,
+            used_bytes: total_bytes.saturating_sub(free_bytes),
+            free_bytes,
+        },
+        Err(_) => StorageStatus {
             total_bytes: 0,
             used_bytes: 0,
             free_bytes: 0,
-        };
-    }
-
-    let block_size = stat.f_frsize as u64;
-    let total_bytes = (stat.f_blocks as u64).saturating_mul(block_size);
-    let free_bytes = (stat.f_bavail as u64).saturating_mul(block_size);
-    let used_bytes = total_bytes.saturating_sub(free_bytes);
-
-    StorageStatus {
-        total_bytes,
-        used_bytes,
-        free_bytes,
+        },
     }
 }
 

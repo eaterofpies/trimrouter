@@ -149,44 +149,53 @@ fn validate_deregister_local_host(name: &str, static_leases: &[StaticLease]) -> 
     Some(valid_name)
 }
 
-async fn handle_send_offer(
+async fn handle_send_lease_reply(
     raw_sock: &RawPacketSocket,
     config: &ServerNetworkConfig,
+    msg_type: MessageType,
     client_mac: MacAddr,
     xid: u32,
-    offered_ip: Ipv4Addr,
+    target_ip: Ipv4Addr,
     broadcast: bool,
 ) {
+    let label = match msg_type {
+        MessageType::Offer => "SendOffer",
+        MessageType::Ack => "SendAck",
+        _ => "SendReply",
+    };
     if !is_valid_unicast_client_mac(client_mac) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid client MAC {} in SendOffer",
-            client_mac
+            "[dhcp-server-parent] Rejected invalid client MAC {} in {}",
+            client_mac, label
         );
         return;
     }
-    if !is_valid_lan_client_ip(offered_ip, &config.lan_net, config.server_ip) {
+    if !is_valid_lan_client_ip(target_ip, &config.lan_net, config.server_ip) {
         warn!(
-            "[dhcp-server-parent] Rejected invalid offered IP {} outside usable LAN host range",
-            offered_ip
+            "[dhcp-server-parent] Rejected invalid IP {} outside usable LAN host range in {}",
+            target_ip, label
         );
         return;
     }
     let payload = match super::worker::build_dhcp_reply_payload(
-        MessageType::Offer,
+        msg_type,
         client_mac,
         xid,
         broadcast,
-        offered_ip,
+        target_ip,
         config.server_ip,
         config.subnet_mask,
     ) {
         Ok(p) => p,
         Err(e) => {
-            error!("[dhcp-server-parent] Failed to build offer payload: {}", e);
+            error!(
+                "[dhcp-server-parent] Failed to build {} payload: {}",
+                label, e
+            );
             return;
         }
     };
-    let (dest_mac, dest_ip) = get_dest_mac_ip(broadcast, client_mac, offered_ip);
+    let (dest_mac, dest_ip) = get_dest_mac_ip(broadcast, client_mac, target_ip);
     match build_raw_packet(
         config.server_mac,
         dest_mac,
@@ -198,8 +207,8 @@ async fn handle_send_offer(
     ) {
         Ok(frame) => raw_sock.send(&frame).await,
         Err(e) => error!(
-            "[dhcp-server-parent] Failed to build raw offer packet: {}",
-            e
+            "[dhcp-server-parent] Failed to build raw {} packet: {}",
+            label, e
         ),
     }
 }
@@ -213,58 +222,6 @@ fn get_dest_mac_ip(
         (MacAddr::broadcast(), Ipv4Addr::BROADCAST)
     } else {
         (client_mac, target_ip)
-    }
-}
-
-async fn handle_send_ack(
-    raw_sock: &RawPacketSocket,
-    config: &ServerNetworkConfig,
-    client_mac: MacAddr,
-    xid: u32,
-    leased_ip: Ipv4Addr,
-    broadcast: bool,
-) {
-    if !is_valid_unicast_client_mac(client_mac) {
-        warn!(
-            "[dhcp-server-parent] Rejected invalid client MAC {} in SendAck",
-            client_mac
-        );
-        return;
-    }
-    if !is_valid_lan_client_ip(leased_ip, &config.lan_net, config.server_ip) {
-        warn!(
-            "[dhcp-server-parent] Rejected invalid leased IP {} outside usable LAN host range",
-            leased_ip
-        );
-        return;
-    }
-    let payload = match super::worker::build_dhcp_reply_payload(
-        MessageType::Ack,
-        client_mac,
-        xid,
-        broadcast,
-        leased_ip,
-        config.server_ip,
-        config.subnet_mask,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            error!("[dhcp-server-parent] Failed to build ack payload: {}", e);
-            return;
-        }
-    };
-    let (dest_mac, dest_ip) = get_dest_mac_ip(broadcast, client_mac, leased_ip);
-    match build_raw_packet(
-        config.server_mac,
-        dest_mac,
-        config.server_ip,
-        dest_ip,
-        dhcproto::v4::SERVER_PORT,
-        dhcproto::v4::CLIENT_PORT,
-        &payload,
-    ) {
-        Ok(frame) => raw_sock.send(&frame).await,
-        Err(e) => error!("[dhcp-server-parent] Failed to build raw ack packet: {}", e),
     }
 }
 
@@ -447,7 +404,16 @@ async fn handle_worker_ipc_msg(
             offered_ip,
             broadcast,
         } => {
-            handle_send_offer(raw_sock, &config, client_mac, xid, offered_ip, broadcast).await;
+            handle_send_lease_reply(
+                raw_sock,
+                &config,
+                MessageType::Offer,
+                client_mac,
+                xid,
+                offered_ip,
+                broadcast,
+            )
+            .await;
         }
         DhcpServerWorkerToParentMsg::SendAck {
             client_mac,
@@ -455,7 +421,16 @@ async fn handle_worker_ipc_msg(
             leased_ip,
             broadcast,
         } => {
-            handle_send_ack(raw_sock, &config, client_mac, xid, leased_ip, broadcast).await;
+            handle_send_lease_reply(
+                raw_sock,
+                &config,
+                MessageType::Ack,
+                client_mac,
+                xid,
+                leased_ip,
+                broadcast,
+            )
+            .await;
         }
         DhcpServerWorkerToParentMsg::SendNak { client_mac, xid } => {
             handle_send_nak(raw_sock, server_mac, server_ip, client_mac, xid).await;
