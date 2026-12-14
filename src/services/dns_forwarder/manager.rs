@@ -125,6 +125,163 @@ struct DnsMonitorParams {
     stats_tx: DnsStatsSender,
 }
 
+struct UpstreamRelayContext {
+    udp_semaphore: Arc<Semaphore>,
+    tcp_semaphore: Arc<Semaphore>,
+    reply_tx: MpscSender<DnsParentToWorkerMsg>,
+}
+
+async fn sync_initial_dns_worker_state(
+    ipc: &IpcEndpoint<DnsWorkerToParentMsg>,
+    params: &mut DnsMonitorParams,
+) -> Option<Vec<Ipv4Addr>> {
+    let initial_servers = if !params.custom_dns.is_empty() {
+        params.custom_dns.clone()
+    } else {
+        params.lease_rx.borrow_and_update().dns_servers.clone()
+    };
+
+    let mut last_dns_servers = Vec::new();
+    if !initial_servers.is_empty() {
+        if let Err(e) = update_upstream_resolvers(ipc, &initial_servers).await {
+            error!(
+                "[dns-forwarder-parent] Failed to send initial upstream resolvers: {}",
+                e
+            );
+        }
+        last_dns_servers = initial_servers;
+    }
+
+    let cached = params.local_hosts.cache.lock().await.clone();
+    for (name, ip) in cached {
+        let msg = DnsParentToWorkerMsg::RegisterLocalHost { name, ip };
+        if let Err(e) = ipc.send(&msg).await {
+            error!(
+                "[dns-forwarder-parent] Failed to send cached host to worker: {}",
+                e
+            );
+        }
+    }
+
+    if let Err(e) = ipc.send(&DnsParentToWorkerMsg::InitComplete).await {
+        error!(
+            "[dns-forwarder-parent] Failed to send InitComplete to worker: {}",
+            e
+        );
+        return None;
+    }
+    Some(last_dns_servers)
+}
+
+fn handle_dns_worker_ipc_event(
+    ipc_msg: Result<Option<DnsWorkerToParentMsg>, IoError>,
+    params: &DnsMonitorParams,
+    last_dns_servers: &[Ipv4Addr],
+    relay: &UpstreamRelayContext,
+) -> bool {
+    match ipc_msg {
+        Ok(Some(DnsWorkerToParentMsg::Heartbeat { stats })) => {
+            send_service_heartbeat(params.heartbeat_tx.as_ref(), MonitoredService::DnsForwarder);
+            let _ = params.stats_tx.send(stats);
+            true
+        }
+        Ok(Some(DnsWorkerToParentMsg::UpstreamUdpQuery {
+            request_id,
+            server,
+            query,
+        })) => {
+            spawn_upstream_udp_relay(
+                request_id,
+                server,
+                query,
+                last_dns_servers,
+                &relay.udp_semaphore,
+                &relay.reply_tx,
+            );
+            true
+        }
+        Ok(Some(DnsWorkerToParentMsg::UpstreamTcpQuery {
+            request_id,
+            server,
+            query,
+        })) => {
+            spawn_upstream_tcp_relay(
+                request_id,
+                server,
+                query,
+                last_dns_servers,
+                &relay.tcp_semaphore,
+                &relay.reply_tx,
+            );
+            true
+        }
+        Ok(None) | Err(_) => {
+            info!("[dns-forwarder-parent] Worker closed IPC. Shutting down monitor.");
+            false
+        }
+    }
+}
+
+async fn handle_dns_lease_change(
+    ipc: &IpcEndpoint<DnsWorkerToParentMsg>,
+    params: &mut DnsMonitorParams,
+    last_dns_servers: &mut Vec<Ipv4Addr>,
+) -> bool {
+    if !params.custom_dns.is_empty() {
+        return true;
+    }
+    let current_servers = params.lease_rx.borrow_and_update().dns_servers.clone();
+    if current_servers == *last_dns_servers {
+        return true;
+    }
+    if update_upstream_resolvers(ipc, &current_servers)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    *last_dns_servers = current_servers;
+    true
+}
+
+async fn recv_local_host_event(local_hosts: &LocalHostsState) -> Option<LocalHostEvent> {
+    let mut guard = local_hosts.rx.lock().await;
+    if let Some(ref mut rx) = *guard {
+        rx.recv().await
+    } else {
+        futures_util::future::pending().await
+    }
+}
+
+async fn handle_local_host_event(
+    ipc: &IpcEndpoint<DnsWorkerToParentMsg>,
+    local_hosts: &LocalHostsState,
+    event: LocalHostEvent,
+) {
+    match event {
+        LocalHostEvent::Register { name, ip } => {
+            local_hosts.cache.lock().await.insert(name.clone(), ip);
+            let msg = DnsParentToWorkerMsg::RegisterLocalHost { name, ip };
+            if let Err(e) = ipc.send(&msg).await {
+                error!(
+                    "[dns-forwarder-parent] Failed to send RegisterLocalHost: {}",
+                    e
+                );
+            }
+        }
+        LocalHostEvent::Deregister { name } => {
+            local_hosts.cache.lock().await.remove(&name);
+            let msg = DnsParentToWorkerMsg::DeregisterLocalHost { name };
+            if let Err(e) = ipc.send(&msg).await {
+                error!(
+                    "[dns-forwarder-parent] Failed to send DeregisterLocalHost: {}",
+                    e
+                );
+            }
+        }
+    }
+}
+
 async fn run_parent_dns_monitor(
     ipc: IpcEndpoint<DnsWorkerToParentMsg>,
     mut params: DnsMonitorParams,
@@ -134,56 +291,18 @@ async fn run_parent_dns_monitor(
         params.child_pid
     );
 
-    let mut last_dns_servers: Vec<Ipv4Addr> = Vec::new();
-
-    // 1. Initial sync of upstream resolvers on startup (custom DNS takes priority)
-    {
-        let initial_servers = if !params.custom_dns.is_empty() {
-            params.custom_dns.clone()
-        } else {
-            params.lease_rx.borrow_and_update().dns_servers.clone()
-        };
-
-        if !initial_servers.is_empty() {
-            if let Err(e) = update_upstream_resolvers(&ipc, &initial_servers).await {
-                error!(
-                    "[dns-forwarder-parent] Failed to send initial upstream resolvers: {}",
-                    e
-                );
-            }
-            last_dns_servers = initial_servers;
-        }
-    }
-
-    // 2. Initial sync of cached local hostnames to worker
-    {
-        let cached = params.local_hosts.cache.lock().await.clone();
-        for (name, ip) in cached {
-            let msg = DnsParentToWorkerMsg::RegisterLocalHost { name, ip };
-            if let Err(e) = ipc.send(&msg).await {
-                error!(
-                    "[dns-forwarder-parent] Failed to send cached host to worker: {}",
-                    e
-                );
-            }
-        }
-    }
-
-    // 2b. Signal startup sync complete so the worker begins serving traffic with full config
-    if let Err(e) = ipc.send(&DnsParentToWorkerMsg::InitComplete).await {
-        error!(
-            "[dns-forwarder-parent] Failed to send InitComplete to worker: {}",
-            e
-        );
+    let Some(mut last_dns_servers) = sync_initial_dns_worker_state(&ipc, &mut params).await else {
         terminate_worker(params.child_pid).await;
         return;
-    }
+    };
 
-    // 3. Reactive supervisor loop
-    let udp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_UDP_QUERIES));
-    let tcp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_TCP_QUERIES));
-    let (relay_reply_tx, mut relay_reply_rx) =
+    let (reply_tx, mut relay_reply_rx) =
         mpsc_channel::<DnsParentToWorkerMsg>(RELAY_REPLY_CHANNEL_CAPACITY);
+    let relay = UpstreamRelayContext {
+        udp_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_UDP_QUERIES)),
+        tcp_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_TCP_QUERIES)),
+        reply_tx,
+    };
 
     while !*params.shutdown_rx.borrow() {
         tokio::select! {
@@ -194,86 +313,17 @@ async fn run_parent_dns_monitor(
                 }
             }
             ipc_msg = ipc.recv() => {
-                match ipc_msg {
-                    Ok(Some(DnsWorkerToParentMsg::Heartbeat { stats })) => {
-                        send_service_heartbeat(
-                            params.heartbeat_tx.as_ref(),
-                            MonitoredService::DnsForwarder,
-                        );
-                        let _ = params.stats_tx.send(stats);
-                    }
-                    Ok(Some(DnsWorkerToParentMsg::UpstreamUdpQuery {
-                        request_id,
-                        server,
-                        query,
-                    })) => {
-                        spawn_upstream_udp_relay(
-                            request_id,
-                            server,
-                            query,
-                            &last_dns_servers,
-                            &udp_semaphore,
-                            &relay_reply_tx,
-                        );
-                    }
-                    Ok(Some(DnsWorkerToParentMsg::UpstreamTcpQuery {
-                        request_id,
-                        server,
-                        query,
-                    })) => {
-                        spawn_upstream_tcp_relay(
-                            request_id,
-                            server,
-                            query,
-                            &last_dns_servers,
-                            &tcp_semaphore,
-                            &relay_reply_tx,
-                        );
-                    }
-                    Ok(None) | Err(_) => {
-                        info!("[dns-forwarder-parent] Worker closed IPC. Shutting down monitor.");
-                        break;
-                    }
+                if !handle_dns_worker_ipc_event(ipc_msg, &params, &last_dns_servers, &relay) {
+                    break;
                 }
             }
             res = params.lease_rx.changed() => {
-                if res.is_err() {
+                if res.is_err() || !handle_dns_lease_change(&ipc, &mut params, &mut last_dns_servers).await {
                     break;
                 }
-                if params.custom_dns.is_empty() {
-                    let current_servers = params.lease_rx.borrow_and_update().dns_servers.clone();
-                    if current_servers != last_dns_servers {
-                        if update_upstream_resolvers(&ipc, &current_servers).await.is_err() {
-                            break;
-                        }
-                        last_dns_servers = current_servers;
-                    }
-                }
             }
-            Some(event) = async {
-                let mut guard = params.local_hosts.rx.lock().await;
-                if let Some(ref mut rx) = *guard {
-                    rx.recv().await
-                } else {
-                    futures_util::future::pending().await
-                }
-            } => {
-                match event {
-                    LocalHostEvent::Register { name, ip } => {
-                        params.local_hosts.cache.lock().await.insert(name.clone(), ip);
-                        let msg = DnsParentToWorkerMsg::RegisterLocalHost { name, ip };
-                        if let Err(e) = ipc.send(&msg).await {
-                            error!("[dns-forwarder-parent] Failed to send RegisterLocalHost: {}", e);
-                        }
-                    }
-                    LocalHostEvent::Deregister { name } => {
-                        params.local_hosts.cache.lock().await.remove(&name);
-                        let msg = DnsParentToWorkerMsg::DeregisterLocalHost { name };
-                        if let Err(e) = ipc.send(&msg).await {
-                            error!("[dns-forwarder-parent] Failed to send DeregisterLocalHost: {}", e);
-                        }
-                    }
-                }
+            Some(event) = recv_local_host_event(&params.local_hosts) => {
+                handle_local_host_event(&ipc, &params.local_hosts, event).await;
             }
         }
     }

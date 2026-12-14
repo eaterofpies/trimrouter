@@ -109,6 +109,13 @@ async fn run_sntp_worker_loop(ipc: IpcEndpoint<SntpParentToClientMsg>, ntp_socke
     }
 }
 
+fn retry_sync_schedule(current_retry_delay: Duration) -> SyncScheduleResult {
+    SyncScheduleResult {
+        next_sync_delay: current_retry_delay,
+        next_retry_delay: calculate_next_retry_delay(current_retry_delay),
+    }
+}
+
 async fn handle_time_server_resolved(
     result: Result<std::net::Ipv4Addr, String>,
     ipc: &IpcEndpoint<SntpParentToClientMsg>,
@@ -136,10 +143,7 @@ async fn handle_time_server_resolved(
                         e,
                         current_retry_delay.as_secs()
                     );
-                    SyncScheduleResult {
-                        next_sync_delay: current_retry_delay,
-                        next_retry_delay: calculate_next_retry_delay(current_retry_delay),
-                    }
+                    retry_sync_schedule(current_retry_delay)
                 }
             }
         }
@@ -149,10 +153,7 @@ async fn handle_time_server_resolved(
                 invalid_ip,
                 current_retry_delay.as_secs()
             );
-            SyncScheduleResult {
-                next_sync_delay: current_retry_delay,
-                next_retry_delay: calculate_next_retry_delay(current_retry_delay),
-            }
+            retry_sync_schedule(current_retry_delay)
         }
         Err(e) => {
             warn!(
@@ -160,10 +161,7 @@ async fn handle_time_server_resolved(
                 e,
                 current_retry_delay.as_secs()
             );
-            SyncScheduleResult {
-                next_sync_delay: current_retry_delay,
-                next_retry_delay: calculate_next_retry_delay(current_retry_delay),
-            }
+            retry_sync_schedule(current_retry_delay)
         }
     }
 }

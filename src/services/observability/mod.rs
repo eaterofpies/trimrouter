@@ -171,6 +171,64 @@ struct ObservabilityMonitorParams {
     shutdown_rx: Receiver<bool>,
 }
 
+async fn wait_any_status_change(receivers: &mut ObservabilityReceivers) -> bool {
+    tokio::select! {
+        res = receivers.wan_lease.changed() => res.is_ok(),
+        res = receivers.dhcp_leases.changed() => res.is_ok(),
+        res = receivers.sntp_status.changed() => res.is_ok(),
+        res = receivers.watchdog_active.changed() => res.is_ok(),
+    }
+}
+
+async fn forward_log_broadcast(
+    log_res: Result<String, RecvError>,
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+) -> bool {
+    match log_res {
+        Ok(line) => {
+            let msg = ObservabilityParentToWorkerMsg::LogLine {
+                line: truncate_log_line(line),
+            };
+            if let Err(e) = ipc.send(&msg).await {
+                warn!("[observability-parent] Failed to forward log line: {}", e);
+                return false;
+            }
+            true
+        }
+        Err(RecvError::Lagged(_)) => true,
+        Err(RecvError::Closed) => false,
+    }
+}
+
+async fn sync_initial_observability_state(
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    params: &ObservabilityMonitorParams,
+    cpu_sampler: &mut CpuUsageSampler,
+) -> bool {
+    if let Err(e) = push_status_snapshot(
+        ipc,
+        &params.receivers,
+        &params.lan_interface,
+        &params.lan_ip,
+        cpu_sampler,
+    )
+    .await
+    {
+        error!(
+            "[observability-parent] Failed to send initial status snapshot: {}",
+            e
+        );
+        return false;
+    }
+    if let Err(e) = push_initial_logs(ipc).await {
+        warn!(
+            "[observability-parent] Failed to send initial log history: {}",
+            e
+        );
+    }
+    true
+}
+
 async fn run_parent_observability_monitor(
     ipc: IpcEndpoint<ObservabilityWorkerToParentMsg>,
     mut params: ObservabilityMonitorParams,
@@ -179,34 +237,13 @@ async fn run_parent_observability_monitor(
         "[observability-parent] Supervising observability worker (PID {})",
         params.child_pid
     );
-
-    // Subscribe to live logs BEFORE reading the initial ring-buffer snapshot so no line is missed.
     let mut log_rx = subscribe_logs();
     let mut cpu_sampler = CpuUsageSampler::new();
 
-    if let Err(e) = push_status_snapshot(
-        &ipc,
-        &params.receivers,
-        &params.lan_interface,
-        &params.lan_ip,
-        &mut cpu_sampler,
-    )
-    .await
-    {
-        error!(
-            "[observability-parent] Failed to send initial status snapshot: {}",
-            e
-        );
+    if !sync_initial_observability_state(&ipc, &params, &mut cpu_sampler).await {
         drop(ipc);
         terminate_worker(params.child_pid).await;
         return;
-    }
-
-    if let Err(e) = push_initial_logs(&ipc).await {
-        warn!(
-            "[observability-parent] Failed to send initial log history: {}",
-            e
-        );
     }
 
     let mut status_timer = tokio::time::interval(STATUS_PUSH_INTERVAL);
@@ -216,93 +253,24 @@ async fn run_parent_observability_monitor(
         tokio::select! {
             _ = params.shutdown_rx.changed() => break,
             _ = status_timer.tick() => {
-                if let Err(e) = push_status_snapshot(
-                    &ipc,
-                    &params.receivers,
-                    &params.lan_interface,
-                    &params.lan_ip,
-                    &mut cpu_sampler,
-                )
-                .await
-                {
+                if let Err(e) = push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip, &mut cpu_sampler).await {
                     warn!("[observability-parent] Failed to push status snapshot: {}", e);
                     break;
                 }
             }
-            res = params.receivers.wan_lease.changed() => {
-                if res.is_ok()
-                    && push_status_snapshot(
-                        &ipc,
-                        &params.receivers,
-                        &params.lan_interface,
-                        &params.lan_ip,
-                        &mut cpu_sampler,
-                    ).await.is_err()
-                {
-                    break;
-                }
-            }
-            res = params.receivers.dhcp_leases.changed() => {
-                if res.is_ok()
-                    && push_status_snapshot(
-                        &ipc,
-                        &params.receivers,
-                        &params.lan_interface,
-                        &params.lan_ip,
-                        &mut cpu_sampler,
-                    ).await.is_err()
-                {
-                    break;
-                }
-            }
-            res = params.receivers.sntp_status.changed() => {
-                if res.is_ok()
-                    && push_status_snapshot(
-                        &ipc,
-                        &params.receivers,
-                        &params.lan_interface,
-                        &params.lan_ip,
-                        &mut cpu_sampler,
-                    ).await.is_err()
-                {
-                    break;
-                }
-            }
-            res = params.receivers.watchdog_active.changed() => {
-                if res.is_ok()
-                    && push_status_snapshot(
-                        &ipc,
-                        &params.receivers,
-                        &params.lan_interface,
-                        &params.lan_ip,
-                        &mut cpu_sampler,
-                    ).await.is_err()
-                {
+            changed = wait_any_status_change(&mut params.receivers) => {
+                if changed && push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip, &mut cpu_sampler).await.is_err() {
                     break;
                 }
             }
             log_res = log_rx.recv() => {
-                match log_res {
-                    Ok(line) => {
-                        let msg = ObservabilityParentToWorkerMsg::LogLine {
-                            line: truncate_log_line(line),
-                        };
-                        if let Err(e) = ipc.send(&msg).await {
-                            warn!("[observability-parent] Failed to forward log line: {}", e);
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
-                }
+                if !forward_log_broadcast(log_res, &ipc).await { break; }
             }
-            ipc_res = ipc.recv() => {
-                match ipc_res {
-                    Ok(Some(ObservabilityWorkerToParentMsg::Heartbeat)) => {}
-                    Ok(None) | Err(_) => {
-                        info!("[observability-parent] Worker closed IPC. Shutting down monitor.");
-                        break;
-                    }
+            ipc_res = ipc.recv() => match ipc_res {
+                Ok(Some(ObservabilityWorkerToParentMsg::Heartbeat)) => {}
+                Ok(None) | Err(_) => {
+                    info!("[observability-parent] Worker closed IPC. Shutting down monitor.");
+                    break;
                 }
             }
         }

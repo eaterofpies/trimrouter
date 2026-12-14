@@ -420,22 +420,185 @@ async fn wait_for_initial_dns_config(
     }
 }
 
+struct ForwarderState {
+    cache: DnsCache,
+    pending_queries: PendingTable,
+    upstream_servers: Vec<Ipv4Addr>,
+    local_hosts: HashMap<String, Ipv4Addr>,
+    local_ips: HashMap<Ipv4Addr, String>,
+    rate_limiter: DnsRateLimiter,
+    upstream_relay: UpstreamRelayState,
+    dns_stats: DnsStatsInfo,
+}
+
+impl ForwarderState {
+    fn new(upstream_req_tx: MpscSender<DnsWorkerToParentMsg>) -> Self {
+        Self {
+            cache: DnsCache::new(),
+            pending_queries: PendingTable::new(),
+            upstream_servers: Vec::new(),
+            local_hosts: HashMap::new(),
+            local_ips: HashMap::new(),
+            rate_limiter: DnsRateLimiter::default(),
+            upstream_relay: UpstreamRelayState::new(upstream_req_tx),
+            dns_stats: DnsStatsInfo::default(),
+        }
+    }
+
+    async fn run_cleanup_tick(
+        &mut self,
+        ipc: &IpcEndpoint<DnsParentToWorkerMsg>,
+        dns_socket: &UdpSocket,
+    ) {
+        self.dns_stats.cached_entries_count = self.cache.len();
+        if let Err(e) = ipc
+            .send(&DnsWorkerToParentMsg::Heartbeat {
+                stats: self.dns_stats.clone(),
+            })
+            .await
+        {
+            debug!(
+                "[dns-forwarder-worker] Failed to send heartbeat to parent: {}",
+                e
+            );
+        }
+        self.cache.evict_expired();
+        self.rate_limiter.retain_recent();
+        check_pending_timeouts(&mut self.pending_queries, &mut self.upstream_relay);
+        expire_pending_tcp_fallbacks(&mut self.upstream_relay.pending_tcp, dns_socket).await;
+    }
+
+    async fn handle_parent_ipc(
+        &mut self,
+        ipc_msg: Result<Option<DnsParentToWorkerMsg>, IoError>,
+        dns_socket: &UdpSocket,
+    ) -> bool {
+        match ipc_msg {
+            Ok(Some(DnsParentToWorkerMsg::SetUpstreamResolvers { servers })) => {
+                self.upstream_servers = servers;
+            }
+            Ok(Some(DnsParentToWorkerMsg::RegisterLocalHost { name, ip })) => {
+                register_local_host(&mut self.local_hosts, &mut self.local_ips, name, ip);
+            }
+            Ok(Some(DnsParentToWorkerMsg::DeregisterLocalHost { name })) => {
+                deregister_local_host(&mut self.local_hosts, &mut self.local_ips, &name);
+            }
+            Ok(Some(DnsParentToWorkerMsg::InitComplete)) => {}
+            Ok(Some(DnsParentToWorkerMsg::UpstreamUdpReply {
+                request_id,
+                from_server,
+                reply,
+            })) => {
+                handle_upstream_reply(
+                    request_id,
+                    from_server,
+                    &reply,
+                    dns_socket,
+                    &mut self.cache,
+                    &mut self.pending_queries,
+                    &mut self.upstream_relay,
+                )
+                .await;
+            }
+            Ok(Some(DnsParentToWorkerMsg::UpstreamTcpReply { request_id, reply })) => {
+                handle_upstream_tcp_reply(
+                    request_id,
+                    reply,
+                    &mut self.upstream_relay.pending_tcp,
+                    dns_socket,
+                    &mut self.cache,
+                )
+                .await;
+            }
+            Ok(None) | Err(_) => {
+                info!("[dns-forwarder-worker] Parent IPC closed. Shutting down.");
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn dispatch_client_query(
+        &mut self,
+        query: &[u8],
+        origin: ClientOrigin,
+        dns_socket: &UdpSocket,
+    ) {
+        let ctx = ForwarderContext {
+            dns_socket,
+            local_table: LocalDnsTable {
+                hosts: &self.local_hosts,
+                ips: &self.local_ips,
+            },
+            configured_servers: &self.upstream_servers,
+        };
+        handle_incoming_query(
+            query,
+            origin,
+            &ctx,
+            &mut self.cache,
+            &mut self.pending_queries,
+            &mut self.upstream_relay,
+            &mut self.rate_limiter,
+            &mut self.dns_stats,
+        )
+        .await;
+    }
+}
+
+fn handle_tcp_accept_result(
+    tcp_accept: Result<(TcpStream, SocketAddr), IoError>,
+    tcp_client_semaphore: &Arc<Semaphore>,
+    tcp_query_tx: &MpscSender<TcpQueryRequest>,
+    tcp_accept_backoff_until: &mut Option<Instant>,
+) {
+    match tcp_accept {
+        Ok((stream, peer_addr)) => {
+            if let Ok(permit) = tcp_client_semaphore.clone().try_acquire_owned() {
+                tokio::spawn(handle_tcp_client_connection(
+                    stream,
+                    peer_addr,
+                    tcp_query_tx.clone(),
+                    permit,
+                ));
+            } else {
+                debug!(
+                    "[dns-forwarder-worker] Max concurrent TCP clients ({}) reached; dropping connection from {}",
+                    MAX_CONCURRENT_TCP_CLIENTS, peer_addr
+                );
+            }
+        }
+        Err(e) => {
+            warn!(
+                "[dns-forwarder-worker] TCP accept failed ({}); backing off for {:?}",
+                e, TCP_ACCEPT_ERROR_BACKOFF
+            );
+            *tcp_accept_backoff_until = Some(Instant::now() + TCP_ACCEPT_ERROR_BACKOFF);
+        }
+    }
+}
+
+async fn sleep_tcp_accept_backoff(until: Option<Instant>) {
+    if let Some(deadline) = until {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn run_forwarder_loop(
     dns_socket: UdpSocket,
     dns_tcp_listener: TcpListener,
     ipc: IpcEndpoint<DnsParentToWorkerMsg>,
 ) {
-    let mut cache = DnsCache::new();
-    let mut pending_queries = PendingTable::new();
-    let mut upstream_servers = Vec::<Ipv4Addr>::new();
-    let mut local_hosts = HashMap::<String, Ipv4Addr>::new();
-    let mut local_ips = HashMap::<Ipv4Addr, String>::new();
-
+    let (upstream_req_tx, mut upstream_req_rx) =
+        mpsc_channel::<DnsWorkerToParentMsg>(UPSTREAM_IPC_CHANNEL_CAPACITY);
+    let mut state = ForwarderState::new(upstream_req_tx);
     if !wait_for_initial_dns_config(
         &ipc,
-        &mut upstream_servers,
-        &mut local_hosts,
-        &mut local_ips,
+        &mut state.upstream_servers,
+        &mut state.local_hosts,
+        &mut state.local_ips,
     )
     .await
     {
@@ -444,166 +607,36 @@ async fn run_forwarder_loop(
 
     let mut client_buf = [0u8; RECV_BUF_SIZE];
     let mut cleanup_timer = tokio::time::interval(CLEANUP_INTERVAL);
-    let mut rate_limiter = DnsRateLimiter::default();
     let (tcp_query_tx, mut tcp_query_rx) =
         mpsc_channel::<TcpQueryRequest>(TCP_QUERY_CHANNEL_CAPACITY);
-    let (upstream_req_tx, mut upstream_req_rx) =
-        mpsc_channel::<DnsWorkerToParentMsg>(UPSTREAM_IPC_CHANNEL_CAPACITY);
-    let mut upstream_relay = UpstreamRelayState::new(upstream_req_tx);
-    let tcp_client_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
-    let mut tcp_accept_backoff_until: Option<Instant> = None;
-
-    let mut dns_stats = DnsStatsInfo::default();
+    let tcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
+    let mut accept_backoff: Option<Instant> = None;
 
     loop {
-        let tcp_accept_enabled =
-            tcp_accept_backoff_until.is_none_or(|until| Instant::now() >= until);
-        if tcp_accept_enabled {
-            tcp_accept_backoff_until = None;
+        let tcp_enabled = accept_backoff.is_none_or(|until| Instant::now() >= until);
+        if tcp_enabled {
+            accept_backoff = None;
         }
-        let accept_backoff_sleep = async {
-            if let Some(until) = tcp_accept_backoff_until {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-
         tokio::select! {
-            _ = accept_backoff_sleep, if tcp_accept_backoff_until.is_some() => {
-                tcp_accept_backoff_until = None;
-            }
-            _ = cleanup_timer.tick() => {
-                dns_stats.cached_entries_count = cache.len();
-                if let Err(e) = ipc.send(
-                    &DnsWorkerToParentMsg::Heartbeat {
-                        stats: dns_stats.clone(),
-                    },
-                )
-                .await
-                {
-                    debug!("[dns-forwarder-worker] Failed to send heartbeat to parent: {}", e);
-                }
-                cache.evict_expired();
-                rate_limiter.retain_recent();
-                check_pending_timeouts(&mut pending_queries, &mut upstream_relay);
-                expire_pending_tcp_fallbacks(&mut upstream_relay.pending_tcp, &dns_socket).await;
-            }
+            _ = sleep_tcp_accept_backoff(accept_backoff), if accept_backoff.is_some() => accept_backoff = None,
+            _ = cleanup_timer.tick() => state.run_cleanup_tick(&ipc, &dns_socket).await,
             ipc_msg = ipc.recv() => {
-                match ipc_msg {
-                    Ok(Some(DnsParentToWorkerMsg::SetUpstreamResolvers { servers })) => {
-                        upstream_servers = servers;
-                    }
-                    Ok(Some(DnsParentToWorkerMsg::RegisterLocalHost { name, ip })) => {
-                        register_local_host(&mut local_hosts, &mut local_ips, name, ip);
-                    }
-                    Ok(Some(DnsParentToWorkerMsg::DeregisterLocalHost { name })) => {
-                        deregister_local_host(&mut local_hosts, &mut local_ips, &name);
-                    }
-                    Ok(Some(DnsParentToWorkerMsg::InitComplete)) => {}
-                    Ok(Some(DnsParentToWorkerMsg::UpstreamUdpReply {
-                        request_id,
-                        from_server,
-                        reply,
-                    })) => {
-                        handle_upstream_reply(
-                            request_id,
-                            from_server,
-                            &reply,
-                            &dns_socket,
-                            &mut cache,
-                            &mut pending_queries,
-                            &mut upstream_relay,
-                        )
-                        .await;
-                    }
-                    Ok(Some(DnsParentToWorkerMsg::UpstreamTcpReply { request_id, reply })) => {
-                        handle_upstream_tcp_reply(
-                            request_id,
-                            reply,
-                            &mut upstream_relay.pending_tcp,
-                            &dns_socket,
-                            &mut cache,
-                        )
-                        .await;
-                    }
-                    Ok(None) | Err(_) => {
-                        info!("[dns-forwarder-worker] Parent IPC closed. Shutting down.");
-                        break;
-                    }
-                }
+                if !state.handle_parent_ipc(ipc_msg, &dns_socket).await { break; }
             }
-            Some(upstream_req) = upstream_req_rx.recv() => {
-                if let Err(e) = ipc.send(&upstream_req).await {
+            Some(req) = upstream_req_rx.recv() => {
+                if let Err(e) = ipc.send(&req).await {
                     debug!("[dns-forwarder-worker] Failed to send upstream query to parent: {}", e);
                 }
             }
-            client_recv = dns_socket.recv_from(&mut client_buf) => {
-                if let Ok((len, src)) = client_recv {
-                    let ctx = ForwarderContext {
-                        dns_socket: &dns_socket,
-                        local_table: LocalDnsTable {
-                            hosts: &local_hosts,
-                            ips: &local_ips,
-                        },
-                        configured_servers: &upstream_servers,
-                    };
-                    handle_incoming_query(
-                        &client_buf[..len],
-                        ClientOrigin::Udp(src),
-                        &ctx,
-                        &mut cache,
-                        &mut pending_queries,
-                        &mut upstream_relay,
-                        &mut rate_limiter,
-                        &mut dns_stats,
-                    ).await;
-                }
+            Ok((len, src)) = dns_socket.recv_from(&mut client_buf) => {
+                state.dispatch_client_query(&client_buf[..len], ClientOrigin::Udp(src), &dns_socket).await;
             }
-            tcp_accept = dns_tcp_listener.accept(), if tcp_accept_enabled => {
-                match tcp_accept {
-                    Ok((stream, peer_addr)) => {
-                        if let Ok(permit) = tcp_client_semaphore.clone().try_acquire_owned() {
-                            let tx = tcp_query_tx.clone();
-                            tokio::spawn(handle_tcp_client_connection(stream, peer_addr, tx, permit));
-                        } else {
-                            debug!(
-                                "[dns-forwarder-worker] Max concurrent TCP clients ({}) reached; dropping connection from {}",
-                                MAX_CONCURRENT_TCP_CLIENTS, peer_addr
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "[dns-forwarder-worker] TCP accept failed ({}); backing off for {:?}",
-                            e, TCP_ACCEPT_ERROR_BACKOFF
-                        );
-                        tcp_accept_backoff_until = Some(Instant::now() + TCP_ACCEPT_ERROR_BACKOFF);
-                    }
-                }
+            accept_res = dns_tcp_listener.accept(), if tcp_enabled => {
+                handle_tcp_accept_result(accept_res, &tcp_sem, &tcp_query_tx, &mut accept_backoff);
             }
-            Some(tcp_req) = tcp_query_rx.recv() => {
-                let ctx = ForwarderContext {
-                    dns_socket: &dns_socket,
-                    local_table: LocalDnsTable {
-                        hosts: &local_hosts,
-                        ips: &local_ips,
-                    },
-                    configured_servers: &upstream_servers,
-                };
-                handle_incoming_query(
-                    &tcp_req.query,
-                    ClientOrigin::Tcp {
-                        peer_addr: tcp_req.peer_addr,
-                        reply_tx: tcp_req.reply_tx,
-                    },
-                    &ctx,
-                    &mut cache,
-                    &mut pending_queries,
-                    &mut upstream_relay,
-                    &mut rate_limiter,
-                    &mut dns_stats,
-                ).await;
+            Some(req) = tcp_query_rx.recv() => {
+                let origin = ClientOrigin::Tcp { peer_addr: req.peer_addr, reply_tx: req.reply_tx };
+                state.dispatch_client_query(&req.query, origin, &dns_socket).await;
             }
         }
     }
@@ -665,6 +698,78 @@ async fn write_tcp_dns_reply<W: AsyncWriteExt + Unpin>(
     write_tcp_dns_message(writer, reply).await
 }
 
+fn check_client_rate_limit(
+    origin: &ClientOrigin,
+    rate_limiter: &mut DnsRateLimiter,
+    stats: &mut DnsStatsInfo,
+) -> bool {
+    let IpAddr::V4(client_ip) = origin.peer_addr().ip() else {
+        return false;
+    };
+    if !rate_limiter.check(&client_ip) {
+        stats.rate_limited_drops_total = stats.rate_limited_drops_total.saturating_add(1);
+        debug!(
+            "[dns-forwarder-worker] Rate limit exceeded for client {}. Dropping query.",
+            client_ip
+        );
+        return false;
+    }
+    true
+}
+
+async fn try_serve_cached_query(
+    query: &[u8],
+    cache_key: &[u8],
+    client_max_payload: usize,
+    origin_opt: &mut Option<ClientOrigin>,
+    ctx: &ForwarderContext<'_>,
+    cache: &mut DnsCache,
+    stats: &mut DnsStatsInfo,
+) -> bool {
+    let Some(mut response) = cache.lookup(cache_key) else {
+        return false;
+    };
+    stats.cache_hits_total = stats.cache_hits_total.saturating_add(1);
+    response[0] = query[0];
+    response[1] = query[1];
+    let origin = origin_opt.take().expect("origin must be present");
+    origin
+        .send_reply(response, ctx.dns_socket, Some(client_max_payload))
+        .await;
+    true
+}
+
+async fn prepare_forwardable_query(
+    query: &[u8],
+    origin_opt: &mut Option<ClientOrigin>,
+    ctx: &ForwarderContext<'_>,
+    rate_limiter: &mut DnsRateLimiter,
+    stats: &mut DnsStatsInfo,
+) -> Option<(Vec<u8>, usize)> {
+    if query.len() < DNS_HEADER_SIZE {
+        return None;
+    }
+    stats.queries_total = stats.queries_total.saturating_add(1);
+    let origin = origin_opt.as_ref().expect("origin must be present");
+    if !check_client_rate_limit(origin, rate_limiter, stats) {
+        return None;
+    }
+
+    let query_msg = Message::from_bytes(query).ok()?;
+    if let Some(local_resp) =
+        try_resolve_local_query_msg(&query_msg, ctx.local_table.hosts, ctx.local_table.ips)
+    {
+        let origin = origin_opt.take().expect("origin must be present");
+        origin.send_reply(local_resp, ctx.dns_socket, None).await;
+        return None;
+    }
+    if query_msg.message_type != MessageType::Query {
+        return None;
+    }
+    let cache_key = message_cache_key(&query_msg)?;
+    Some((cache_key, client_max_payload_from_msg(&query_msg)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_incoming_query(
     query: &[u8],
@@ -676,56 +781,27 @@ async fn handle_incoming_query(
     rate_limiter: &mut DnsRateLimiter,
     stats: &mut DnsStatsInfo,
 ) {
-    if query.len() < DNS_HEADER_SIZE {
-        return;
-    }
-
-    stats.queries_total = stats.queries_total.saturating_add(1);
-
-    let client_ip = match origin.peer_addr().ip() {
-        IpAddr::V4(ip) => ip,
-        IpAddr::V6(_) => return,
-    };
-    if !rate_limiter.check(&client_ip) {
-        stats.rate_limited_drops_total = stats.rate_limited_drops_total.saturating_add(1);
-        debug!(
-            "[dns-forwarder-worker] Rate limit exceeded for client {}. Dropping query.",
-            client_ip
-        );
-        return;
-    }
-
-    // Parse incoming DNS wire packet once and reuse across local, cache, and upstream paths.
-    let Ok(query_msg) = Message::from_bytes(query) else {
-        return;
-    };
-
-    if let Some(local_resp) =
-        try_resolve_local_query_msg(&query_msg, ctx.local_table.hosts, ctx.local_table.ips)
-    {
-        origin.send_reply(local_resp, ctx.dns_socket, None).await;
-        return;
-    }
-
-    if query_msg.message_type != MessageType::Query {
-        return;
-    }
-    let Some(cache_key) = message_cache_key(&query_msg) else {
-        return;
-    };
-    let client_max_payload = client_max_payload_from_msg(&query_msg);
-
-    if let Some(mut response) = cache.lookup(&cache_key) {
-        stats.cache_hits_total = stats.cache_hits_total.saturating_add(1);
-        response[0] = query[0];
-        response[1] = query[1];
-        origin
-            .send_reply(response, ctx.dns_socket, Some(client_max_payload))
-            .await;
-        return;
-    }
-
     let mut origin_opt = Some(origin);
+    let Some((cache_key, client_max_payload)) =
+        prepare_forwardable_query(query, &mut origin_opt, ctx, rate_limiter, stats).await
+    else {
+        return;
+    };
+
+    if try_serve_cached_query(
+        query,
+        &cache_key,
+        client_max_payload,
+        &mut origin_opt,
+        ctx,
+        cache,
+        stats,
+    )
+    .await
+    {
+        return;
+    }
+
     if try_join_in_flight_query(
         pending,
         &cache_key,
@@ -736,7 +812,6 @@ async fn handle_incoming_query(
         return;
     }
     let origin = origin_opt.expect("origin must be present if not joined");
-
     forward_new_client_query(
         query,
         origin,
@@ -818,6 +893,32 @@ fn forward_new_client_query(
     }
 }
 
+fn validate_matching_upstream_reply(
+    pending: &PendingTable,
+    upstream_xid: u16,
+    request_id: u64,
+    from_server: Ipv4Addr,
+    reply: &[u8],
+) -> Option<(Ipv4Addr, Message)> {
+    let query_meta = pending.get(&upstream_xid)?;
+    let expected_ip = query_meta.upstream_servers[query_meta.current_server_idx];
+    if query_meta.active_request_id != request_id || from_server != expected_ip {
+        warn!(
+            "[dns-forwarder] WARNING: Rejecting mismatched upstream reply (server {} req {} vs expected {} req {}) for xid {}",
+            from_server, request_id, expected_ip, query_meta.active_request_id, upstream_xid
+        );
+        return None;
+    }
+    let Some(msg) = validate_upstream_reply(reply, upstream_xid, &query_meta.cache_key) else {
+        warn!(
+            "[dns-forwarder] WARNING: Rejecting invalid or mismatched DNS reply from {} for xid {}",
+            from_server, upstream_xid
+        );
+        return None;
+    };
+    Some((expected_ip, msg))
+}
+
 async fn handle_upstream_reply(
     request_id: u64,
     from_server: Ipv4Addr,
@@ -831,24 +932,9 @@ async fn handle_upstream_reply(
         return;
     }
     let upstream_xid = u16::from_be_bytes([reply[0], reply[1]]);
-    let Some(query_meta) = pending.get(&upstream_xid) else {
-        return;
-    };
-
-    let expected_ip = query_meta.upstream_servers[query_meta.current_server_idx];
-    if query_meta.active_request_id != request_id || from_server != expected_ip {
-        warn!(
-            "[dns-forwarder] WARNING: Rejecting mismatched upstream reply (server {} req {} vs expected {} req {}) for xid {}",
-            from_server, request_id, expected_ip, query_meta.active_request_id, upstream_xid
-        );
-        return;
-    }
-
-    let Some(msg) = validate_upstream_reply(reply, upstream_xid, &query_meta.cache_key) else {
-        warn!(
-            "[dns-forwarder] WARNING: Rejecting invalid or mismatched DNS reply from {} for xid {}",
-            from_server, upstream_xid
-        );
+    let Some((expected_ip, msg)) =
+        validate_matching_upstream_reply(pending, upstream_xid, request_id, from_server, reply)
+    else {
         return;
     };
 
@@ -881,7 +967,6 @@ async fn handle_upstream_reply(
     let query_meta = pending
         .remove(&upstream_xid)
         .expect("query exists in pending");
-
     insert_cache_parsed(query_meta.cache_key, reply.to_vec(), &msg, cache);
     fanout_client_replies(query_meta.clients, reply, dns_socket).await;
 }

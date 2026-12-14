@@ -139,108 +139,123 @@ fn schedule_sntp_respawn(
     *respawn_deadline = Some(tokio::time::Instant::now() + delay);
 }
 
+#[derive(Default)]
+struct SntpSupervisorState {
+    active_child: Option<ActiveSntpWorker>,
+    already_synced: bool,
+    restart_attempt: u32,
+    respawn_deadline: Option<tokio::time::Instant>,
+}
+
+impl SntpSupervisorState {
+    fn try_spawn_or_schedule_retry(&mut self, context: &str) {
+        match spawn_sntp_worker() {
+            Ok(worker) => self.active_child = Some(worker),
+            Err(e) => {
+                error!("[sntp-client-parent] {}: {}", context, e);
+                schedule_sntp_respawn(true, &mut self.restart_attempt, &mut self.respawn_deadline);
+            }
+        }
+    }
+
+    async fn handle_wan_change(&mut self, has_wan: bool) {
+        if has_wan && self.active_child.is_none() {
+            info!("[sntp-client-parent] WAN lease acquired. Spawning worker.");
+            self.restart_attempt = 0;
+            self.respawn_deadline = None;
+            self.try_spawn_or_schedule_retry("Failed to spawn SNTP worker");
+        } else if !has_wan {
+            self.respawn_deadline = None;
+            self.restart_attempt = 0;
+            if let Some((pid, _, _)) = self.active_child.take() {
+                info!("[sntp-client-parent] WAN lease lost. Stopping worker.");
+                terminate_worker(pid).await;
+            }
+        }
+    }
+
+    async fn process_ipc_event(
+        &mut self,
+        msg: std::io::Result<Option<SntpClientToParentMsg>>,
+        status_tx: &SntpStatusSender,
+        lease_rx: &WanLeaseReceiver,
+    ) {
+        let uptime_ok = self.active_child.as_ref().is_some_and(|(_, _, started)| {
+            started.elapsed().as_secs() >= WORKER_HEALTHY_RESET_SECS
+        });
+        if let SntpIpcOutcome::WorkerExited = handle_sntp_ipc_msg(
+            msg,
+            &mut self.active_child,
+            status_tx,
+            &mut self.already_synced,
+        )
+        .await
+        {
+            if uptime_ok {
+                self.restart_attempt = 0;
+            }
+            let has_wan = lease_rx.borrow().ip.is_some();
+            schedule_sntp_respawn(
+                has_wan,
+                &mut self.restart_attempt,
+                &mut self.respawn_deadline,
+            );
+        }
+    }
+}
+
+async fn wait_optional_respawn_deadline(deadline: Option<tokio::time::Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        futures_util::future::pending::<()>().await;
+    }
+}
+
+async fn recv_active_sntp_ipc(
+    active_child: &mut Option<ActiveSntpWorker>,
+) -> std::io::Result<Option<SntpClientToParentMsg>> {
+    match active_child.as_mut() {
+        Some((_, ipc, _)) => ipc.recv().await,
+        None => futures_util::future::pending().await,
+    }
+}
+
 async fn run_sntp_manager_loop(
     mut lease_rx: WanLeaseReceiver,
     mut shutdown_rx: Receiver<bool>,
     status_tx: SntpStatusSender,
 ) {
-    let mut active_child: Option<ActiveSntpWorker> = None;
-    let mut already_synced = false;
-    let mut restart_attempt: u32 = 0;
-    let mut respawn_deadline: Option<tokio::time::Instant> = None;
+    let mut state = SntpSupervisorState::default();
 
-    // 1. Initial check on startup
     if lease_rx.borrow_and_update().ip.is_some() {
-        match spawn_sntp_worker() {
-            Ok(worker) => active_child = Some(worker),
-            Err(e) => {
-                error!(
-                    "[sntp-client-parent] Initial SNTP worker spawn failed: {}",
-                    e
-                );
-                schedule_sntp_respawn(true, &mut restart_attempt, &mut respawn_deadline);
-            }
-        }
+        state.try_spawn_or_schedule_retry("Initial SNTP worker spawn failed");
     }
 
-    // 2. Single unified event loop
     while !*shutdown_rx.borrow() {
-        let respawn_sleep = async {
-            if let Some(deadline) = respawn_deadline {
-                tokio::time::sleep_until(deadline).await;
-            } else {
-                futures_util::future::pending::<()>().await;
-            }
-        };
-
+        let respawn_deadline = state.respawn_deadline;
         tokio::select! {
             _ = shutdown_rx.changed() => break,
-
-            // Branch A: Respawn crashed worker after exponential backoff while WAN is up
-            _ = respawn_sleep, if respawn_deadline.is_some() => {
-                respawn_deadline = None;
-                if lease_rx.borrow().ip.is_some() && active_child.is_none() {
-                    match spawn_sntp_worker() {
-                        Ok(worker) => active_child = Some(worker),
-                        Err(e) => {
-                            error!("[sntp-client-parent] SNTP worker respawn failed: {}", e);
-                            schedule_sntp_respawn(true, &mut restart_attempt, &mut respawn_deadline);
-                        }
-                    }
+            _ = wait_optional_respawn_deadline(respawn_deadline), if respawn_deadline.is_some() => {
+                state.respawn_deadline = None;
+                if lease_rx.borrow().ip.is_some() && state.active_child.is_none() {
+                    state.try_spawn_or_schedule_retry("SNTP worker respawn failed");
                 }
             }
-
-            // Branch B: React to WAN lease changes
             res = lease_rx.changed() => {
                 if res.is_err() {
                     break;
                 }
                 let has_wan = lease_rx.borrow_and_update().ip.is_some();
-                if has_wan && active_child.is_none() {
-                    info!("[sntp-client-parent] WAN lease acquired. Spawning worker.");
-                    restart_attempt = 0;
-                    respawn_deadline = None;
-                    match spawn_sntp_worker() {
-                        Ok(worker) => active_child = Some(worker),
-                        Err(e) => {
-                            error!("[sntp-client-parent] Failed to spawn SNTP worker: {}", e);
-                            schedule_sntp_respawn(true, &mut restart_attempt, &mut respawn_deadline);
-                        }
-                    }
-                } else if !has_wan {
-                    respawn_deadline = None;
-                    restart_attempt = 0;
-                    if let Some((pid, _, _)) = active_child.take() {
-                        info!("[sntp-client-parent] WAN lease lost. Stopping worker.");
-                        terminate_worker(pid).await;
-                    }
-                }
+                state.handle_wan_change(has_wan).await;
             }
-
-            // Branch C: Process IPC messages from child
-            msg = async {
-                match active_child.as_mut() {
-                    Some((_, ipc, _)) => ipc.recv().await,
-                    None => futures_util::future::pending().await,
-                }
-            } => {
-                let uptime_ok = active_child
-                    .as_ref()
-                    .is_some_and(|(_, _, started)| started.elapsed().as_secs() >= WORKER_HEALTHY_RESET_SECS);
-                if let SntpIpcOutcome::WorkerExited =
-                    handle_sntp_ipc_msg(msg, &mut active_child, &status_tx, &mut already_synced).await
-                {
-                    if uptime_ok {
-                        restart_attempt = 0;
-                    }
-                    let has_wan = lease_rx.borrow().ip.is_some();
-                    schedule_sntp_respawn(has_wan, &mut restart_attempt, &mut respawn_deadline);
-                }
+            msg = recv_active_sntp_ipc(&mut state.active_child) => {
+                state.process_ipc_event(msg, &status_tx, &lease_rx).await;
             }
         }
     }
 
-    if let Some((pid, _, _)) = active_child.take() {
+    if let Some((pid, _, _)) = state.active_child.take() {
         terminate_worker(pid).await;
     }
 }
