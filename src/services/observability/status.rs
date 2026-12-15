@@ -84,6 +84,7 @@ impl Default for ObservabilityReceivers {
 
 pub const DEFAULT_WAN_INTERFACE: &str = "wan";
 pub const DEFAULT_LAN_INTERFACE: &str = "lan";
+pub const MAX_ARP_CACHE_ENTRIES: usize = 256;
 const PROC_UPTIME_PATH: &str = "/proc/uptime";
 const PROC_LOADAVG_PATH: &str = "/proc/loadavg";
 const PROC_MEMINFO_PATH: &str = "/proc/meminfo";
@@ -580,6 +581,7 @@ pub fn parse_arp_cache_str(content: &str) -> Vec<ArpEntry> {
         }
     }
     entries.sort_by(|a, b| a.interface.cmp(&b.interface).then_with(|| a.ip.cmp(&b.ip)));
+    entries.truncate(MAX_ARP_CACHE_ENTRIES);
     entries
 }
 
@@ -1004,5 +1006,22 @@ intr 12345
                 per_core_percent: vec![100.0, 100.0],
             }
         );
+    }
+
+    #[test]
+    fn test_parse_arp_cache_str_caps_entries_at_max_arp_cache_entries() {
+        let mut content = String::from(
+            "IP address       HW type     Flags       HW address            Mask     Device\n",
+        );
+        for idx in 0..(MAX_ARP_CACHE_ENTRIES + 64) {
+            let third = idx / 256;
+            let fourth = idx % 256;
+            content.push_str(&format!(
+                "192.168.{}.{}     0x1         0x2         00:11:22:33:{:02x}:{:02x}     *        lan\n",
+                third, fourth, third, fourth
+            ));
+        }
+        let entries = parse_arp_cache_str(&content);
+        assert_eq!(entries.len(), MAX_ARP_CACHE_ENTRIES);
     }
 }

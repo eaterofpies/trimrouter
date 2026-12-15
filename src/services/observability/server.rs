@@ -40,6 +40,7 @@ use tower::limit::ConcurrencyLimitLayer;
 pub const HTTP_PORT: u16 = 80;
 pub const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 16;
 pub const MAX_CONCURRENT_TCP_CONNECTIONS: usize = 32;
+pub const MAX_TCP_CONNECTIONS_PER_IP: usize = 8;
 pub const MAX_CONCURRENT_SSE_STREAMS: usize = 4;
 pub const MAX_SSE_STREAMS_PER_IP: usize = 2;
 pub const DEFAULT_LOG_LINES_COUNT: usize = 100;
@@ -120,9 +121,43 @@ impl Default for HttpTimeouts {
     }
 }
 
+type TcpIpTracker = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+struct TcpIpPermit {
+    tracker: TcpIpTracker,
+    client_ip: IpAddr,
+}
+
+impl Drop for TcpIpPermit {
+    fn drop(&mut self) {
+        release_ip_slot(&self.tracker, self.client_ip);
+    }
+}
+
+fn try_reserve_ip_slot(tracker: &TcpIpTracker, client_ip: IpAddr, limit: usize) -> bool {
+    let mut map = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let count = map.entry(client_ip).or_insert(0);
+    if *count >= limit {
+        return false;
+    }
+    *count += 1;
+    true
+}
+
+fn release_ip_slot(tracker: &TcpIpTracker, client_ip: IpAddr) {
+    let mut map = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(count) = map.get_mut(&client_ip) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&client_ip);
+        }
+    }
+}
+
 struct TimeoutTcpStream {
     inner: TcpStream,
     _permit: OwnedSemaphorePermit,
+    _ip_permit: TcpIpPermit,
     header_deadline: Pin<Box<Sleep>>,
     idle_deadline: Pin<Box<Sleep>>,
     write_deadline: Option<Pin<Box<Sleep>>>,
@@ -131,11 +166,17 @@ struct TimeoutTcpStream {
 }
 
 impl TimeoutTcpStream {
-    fn new(inner: TcpStream, permit: OwnedSemaphorePermit, timeouts: HttpTimeouts) -> Self {
+    fn new(
+        inner: TcpStream,
+        permit: OwnedSemaphorePermit,
+        ip_permit: TcpIpPermit,
+        timeouts: HttpTimeouts,
+    ) -> Self {
         let now = Instant::now();
         Self {
             inner,
             _permit: permit,
+            _ip_permit: ip_permit,
             header_deadline: Box::pin(tokio::time::sleep_until(now + timeouts.header_read)),
             idle_deadline: Box::pin(tokio::time::sleep_until(now + timeouts.idle)),
             write_deadline: None,
@@ -193,7 +234,21 @@ impl AsyncWrite for TimeoutTcpStream {
     ) -> Poll<io::Result<usize>> {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
-                self.write_deadline = None;
+                // Only clear the cumulative write deadline once an entire buffer write completes
+                // without stalling; partial writes (slow-reader TCP window) keep the timer running.
+                if n == buf.len() {
+                    self.write_deadline = None;
+                } else if let Some(deadline) = self.write_deadline.as_mut()
+                    && deadline.as_mut().poll(cx).is_ready()
+                {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP response write timeout",
+                    )));
+                } else if self.write_deadline.is_none() {
+                    let write_timeout = self.timeouts.write;
+                    self.write_deadline = Some(Box::pin(tokio::time::sleep(write_timeout)));
+                }
                 self.awaiting_response_write = false;
                 let idle_deadline = Instant::now() + self.timeouts.idle;
                 self.idle_deadline.as_mut().reset(idle_deadline);
@@ -231,6 +286,8 @@ impl AsyncWrite for TimeoutTcpStream {
 struct LimitedTimeoutListener {
     listener: TcpListener,
     conn_semaphore: Arc<Semaphore>,
+    ip_tracker: TcpIpTracker,
+    max_per_ip: usize,
     timeouts: HttpTimeouts,
 }
 
@@ -250,6 +307,8 @@ impl LimitedTimeoutListener {
         Self {
             listener,
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
+            ip_tracker: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip: MAX_TCP_CONNECTIONS_PER_IP,
             timeouts,
         }
     }
@@ -261,15 +320,30 @@ impl axum::serve::Listener for LimitedTimeoutListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let permit = self
-                .conn_semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("HTTP connection semaphore must not close");
+            let Ok(permit) = self.conn_semaphore.clone().acquire_owned().await else {
+                std::future::pending::<()>().await;
+                unreachable!()
+            };
             match self.listener.accept().await {
                 Ok((stream, addr)) => {
-                    return (TimeoutTcpStream::new(stream, permit, self.timeouts), addr);
+                    let client_ip = addr.ip();
+                    if !try_reserve_ip_slot(&self.ip_tracker, client_ip, self.max_per_ip) {
+                        debug!(
+                            "[observability] Per-IP TCP limit ({}) reached for {}; dropping connection",
+                            self.max_per_ip, client_ip
+                        );
+                        drop(stream);
+                        drop(permit);
+                        continue;
+                    }
+                    let ip_permit = TcpIpPermit {
+                        tracker: self.ip_tracker.clone(),
+                        client_ip,
+                    };
+                    return (
+                        TimeoutTcpStream::new(stream, permit, ip_permit, self.timeouts),
+                        addr,
+                    );
                 }
                 Err(e) => {
                     drop(permit);
@@ -1079,6 +1153,67 @@ mod tests {
             "server must close stalled Slowloris connection, got {:?}",
             read_res
         );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_per_ip_tcp_connection_limit_enforced_and_released() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server = HttpServer::new(
+            listener,
+            "lan".to_string(),
+            "192.168.1.1/24".to_string(),
+            ObservabilityReceivers::default(),
+        );
+        let server_handle = tokio::spawn(async move {
+            server.run(shutdown_rx).await;
+        });
+
+        // Open MAX_TCP_CONNECTIONS_PER_IP keep-alive connections from 127.0.0.1
+        let mut held = Vec::new();
+        for _ in 0..MAX_TCP_CONNECTIONS_PER_IP {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(&mut s);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("200 OK"));
+            held.push(s);
+        }
+
+        // Next connection from the same IP exceeds MAX_TCP_CONNECTIONS_PER_IP and is dropped on accept
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let _ = extra
+            .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut buf = [0u8; 64];
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::io::AsyncReadExt::read(&mut extra, &mut buf),
+        )
+        .await
+        .expect("excess per-IP TCP connection must be dropped promptly");
+        assert!(matches!(read_res, Ok(0) | Err(_)));
+
+        // Closing one held connection frees a slot for the next request
+        held.pop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut recovered = TcpStream::connect(addr).await.unwrap();
+        recovered
+            .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(&mut recovered);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.contains("200 OK"));
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;

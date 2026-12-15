@@ -18,7 +18,8 @@ pub use worker::run_observability_worker;
 use crate::cli::WorkerService;
 use crate::logging::{MAX_RING_BUFFER_LINES, get_recent_logs, subscribe_logs};
 use crate::services::ipc::{
-    IpcEndpoint, ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg, create_ipc_channel,
+    IpcEndpoint, MAX_IPC_MSG_LEN, ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg,
+    create_ipc_channel,
 };
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::terminate_worker;
@@ -37,6 +38,8 @@ pub const TCP_LISTEN_BACKLOG: i32 = 128;
 const STATUS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_LOG_BATCH_SIZE: usize = 20;
 const MAX_IPC_LOG_LINE_BYTES: usize = 4096;
+const MAX_IPC_LOG_BATCH_BYTES: usize = MAX_IPC_MSG_LEN - 1024;
+const IPC_LOG_LINE_OVERHEAD_BYTES: usize = 8;
 
 pub struct ObservabilityService {
     lan_interface: String,
@@ -148,16 +151,36 @@ async fn push_status_snapshot(
     .await
 }
 
+fn chunk_log_lines_for_ipc(lines: Vec<String>, max_batch_bytes: usize) -> Vec<Vec<String>> {
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+
+    for raw in lines {
+        let line = truncate_log_line(raw);
+        let line_cost = line.len().saturating_add(IPC_LOG_LINE_OVERHEAD_BYTES);
+        let exceeds_budget = !current.is_empty()
+            && (current.len() >= INITIAL_LOG_BATCH_SIZE
+                || current_bytes.saturating_add(line_cost) > max_batch_bytes);
+        if exceeds_budget {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(line_cost);
+        current.push(line);
+    }
+
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 async fn push_initial_logs(
     ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
 ) -> Result<(), IoError> {
     let recent = get_recent_logs(MAX_RING_BUFFER_LINES, None);
-    for chunk in recent.chunks(INITIAL_LOG_BATCH_SIZE) {
-        let lines = chunk
-            .iter()
-            .cloned()
-            .map(truncate_log_line)
-            .collect::<Vec<_>>();
+    for lines in chunk_log_lines_for_ipc(recent, MAX_IPC_LOG_BATCH_BYTES) {
         ipc.send(&ObservabilityParentToWorkerMsg::LogBatch { lines })
             .await?;
     }
@@ -492,5 +515,36 @@ mod tests {
             })
             .unwrap();
         wake_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_chunk_log_lines_for_ipc_stays_within_max_ipc_msg_len() {
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<ObservabilityWorkerToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+
+        // 20 max-length (4096-byte) lines total ~82 KB > MAX_IPC_MSG_LEN (66,560 bytes)
+        let lines = vec!["x".repeat(MAX_IPC_LOG_LINE_BYTES); INITIAL_LOG_BATCH_SIZE];
+        let batches = chunk_log_lines_for_ipc(lines, MAX_IPC_LOG_BATCH_BYTES);
+        assert!(
+            batches.len() >= 2,
+            "20x4KiB lines must split across multiple IPC batches"
+        );
+
+        let mut received_total = 0usize;
+        for batch in batches {
+            parent_ipc
+                .send(&ObservabilityParentToWorkerMsg::LogBatch { lines: batch })
+                .await
+                .expect("every chunked LogBatch must fit in MAX_IPC_MSG_LEN");
+            match child_ipc.recv().await.unwrap() {
+                Some(ObservabilityParentToWorkerMsg::LogBatch { lines }) => {
+                    received_total += lines.len();
+                }
+                other => panic!("Unexpected IPC message: {:?}", other),
+            }
+        }
+        assert_eq!(received_total, INITIAL_LOG_BATCH_SIZE);
     }
 }

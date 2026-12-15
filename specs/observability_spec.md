@@ -151,11 +151,12 @@ All endpoints are served over standard HTTP on port `80` of the LAN gateway IP a
 4. **DOM Construction & XSS Prevention**:
    * Dynamic fields rendered into the dashboard DOM (such as DHCP hostnames, IP addresses, MAC addresses, and log message payloads) are constructed exclusively via `document.createElement` and `.textContent` (no `innerHTML` sinks or inline `onclick` handlers), with log-level CSS classes restricted to a strict allowlist (`INFO`, `WARN`, `ERROR`, `DEBUG`, `TRACE`).
 5. **Connection, Timeout & Concurrency Limits**:
-   * **Maximum Concurrent TCP Connections**: 32.
+   * **Maximum Concurrent TCP Connections**: 32 global, 8 per client IP.
    * **Maximum Concurrent HTTP Requests**: 16.
    * **Maximum Global Concurrent Live Log Streams (SSE)**: 4.
    * **Maximum Concurrent Live Log Streams per Client IP**: 2.
-   * **Slowloris & Idle Protection**: Enforces a 10-second HTTP header read timeout, 30-second idle timeout, and 10-second write timeout per connection; active SSE streams exit immediately on `shutdown_rx` for clean worker stop.
+   * **Slowloris, Slow-Reader & Idle Protection**: Enforces a 10-second HTTP header read timeout, 30-second idle timeout, and 10-second cumulative write timeout across partial writes per connection; active SSE streams exit immediately on `shutdown_rx` for clean worker stop.
+   * **Bounded IPC Snapshots**: ARP cache snapshots are capped at 256 entries (`MAX_ARP_CACHE_ENTRIES`) and initial log batches are chunked dynamically to stay strictly within `MAX_IPC_MSG_LEN`.
    * Requests exceeding concurrency thresholds receive `HTTP 429 Too Many Requests` or are closed cleanly to preserve memory.
 6. **Strictly Read-Only (`GET` Only)**:
    * The server rejects all methods other than `GET` with `HTTP 405 Method Not Allowed`.
