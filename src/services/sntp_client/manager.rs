@@ -23,6 +23,8 @@ const MAX_VALID_NTP_STRATUM: u8 = 15;
 const WORKER_HEALTHY_RESET_SECS: u64 = 60;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(4);
+const MIN_POST_SYNC_SET_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_RESOLVE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_NTP_SERVER: &str = "time.google.com";
 
 pub struct SntpClient {
@@ -74,50 +76,27 @@ type ActiveSntpWorker = (u32, IpcEndpoint<SntpClientToParentMsg>, Instant);
 enum SntpIpcOutcome {
     Continue,
     WorkerExited,
+    ShutdownRequested,
 }
 
-async fn handle_sntp_ipc_msg(
-    msg: Result<Option<SntpClientToParentMsg>, std::io::Error>,
-    active_child: &mut Option<ActiveSntpWorker>,
-    status_tx: &SntpStatusSender,
-    already_synced: &mut bool,
-) -> SntpIpcOutcome {
-    match msg {
-        Ok(Some(SntpClientToParentMsg::SetSystemTime {
-            seconds,
-            nanoseconds,
-            stratum,
-        })) => {
-            if set_system_clock(seconds, nanoseconds, stratum, *already_synced, status_tx) {
-                *already_synced = true;
+fn is_cooldown_elapsed(last_at: Option<Instant>, min_interval: Duration, now: Instant) -> bool {
+    last_at.is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval)
+}
+
+async fn resolve_time_server_cancellable(
+    shutdown_rx: &mut Receiver<bool>,
+    lease_rx: &mut WanLeaseReceiver,
+) -> Option<Result<Ipv4Addr, String>> {
+    tokio::select! {
+        _ = shutdown_rx.changed() => None,
+        res = lease_rx.changed() => {
+            if res.is_err() || lease_rx.borrow_and_update().ip.is_none() {
+                None
+            } else {
+                Some(resolve_time_server_ip().await)
             }
-            SntpIpcOutcome::Continue
         }
-        Ok(Some(SntpClientToParentMsg::ResolveTimeServer)) => {
-            if let Some((_, ipc, _)) = active_child.as_mut() {
-                let result = resolve_time_server_ip().await;
-                if let Err(err_msg) = &result {
-                    error!(
-                        "[sntp-client-parent] Failed to resolve time server {}: {}",
-                        DEFAULT_NTP_SERVER, err_msg
-                    );
-                }
-                let response = SntpParentToClientMsg::TimeServerResolved { result };
-                if let Err(e) = ipc.send(&response).await {
-                    error!(
-                        "[sntp-client-parent] Failed to send TimeServerResolved IPC msg: {}",
-                        e
-                    );
-                }
-            }
-            SntpIpcOutcome::Continue
-        }
-        _ => {
-            if let Some((pid, _, _)) = active_child.take() {
-                terminate_worker(pid).await;
-            }
-            SntpIpcOutcome::WorkerExited
-        }
+        result = resolve_time_server_ip() => Some(result),
     }
 }
 
@@ -143,6 +122,8 @@ fn schedule_sntp_respawn(
 struct SntpSupervisorState {
     active_child: Option<ActiveSntpWorker>,
     already_synced: bool,
+    last_clock_set: Option<Instant>,
+    last_resolve: Option<Instant>,
     restart_attempt: u32,
     respawn_deadline: Option<tokio::time::Instant>,
 }
@@ -174,32 +155,122 @@ impl SntpSupervisorState {
         }
     }
 
+    fn handle_set_system_time(
+        &mut self,
+        seconds: i64,
+        nanoseconds: i64,
+        stratum: u8,
+        status_tx: &SntpStatusSender,
+    ) {
+        let now = Instant::now();
+        if self.already_synced
+            && !is_cooldown_elapsed(self.last_clock_set, MIN_POST_SYNC_SET_INTERVAL, now)
+        {
+            warn!(
+                "[sntp-client-parent] Rejecting rate-limited post-sync SetSystemTime request (cooldown {:?}).",
+                MIN_POST_SYNC_SET_INTERVAL
+            );
+            return;
+        }
+        if set_system_clock(
+            seconds,
+            nanoseconds,
+            stratum,
+            self.already_synced,
+            status_tx,
+        ) {
+            self.already_synced = true;
+            self.last_clock_set = Some(now);
+        }
+    }
+
+    async fn handle_resolve_time_server(
+        &mut self,
+        shutdown_rx: &mut Receiver<bool>,
+        lease_rx: &mut WanLeaseReceiver,
+    ) -> SntpIpcOutcome {
+        let now = Instant::now();
+        let result = if !is_cooldown_elapsed(self.last_resolve, MIN_RESOLVE_INTERVAL, now) {
+            warn!(
+                "[sntp-client-parent] Rate-limiting ResolveTimeServer request (cooldown {:?}).",
+                MIN_RESOLVE_INTERVAL
+            );
+            Err("Time server resolution rate-limited".to_string())
+        } else {
+            self.last_resolve = Some(now);
+            let Some(res) = resolve_time_server_cancellable(shutdown_rx, lease_rx).await else {
+                if *shutdown_rx.borrow() {
+                    return SntpIpcOutcome::ShutdownRequested;
+                }
+                self.handle_wan_change(false).await;
+                return SntpIpcOutcome::Continue;
+            };
+            if let Err(err_msg) = &res {
+                error!(
+                    "[sntp-client-parent] Failed to resolve time server {}: {}",
+                    DEFAULT_NTP_SERVER, err_msg
+                );
+            }
+            res
+        };
+
+        if let Some((_, ipc, _)) = self.active_child.as_mut() {
+            let response = SntpParentToClientMsg::TimeServerResolved { result };
+            if let Err(e) = ipc.send(&response).await {
+                error!(
+                    "[sntp-client-parent] Failed to send TimeServerResolved IPC msg: {}",
+                    e
+                );
+            }
+        }
+        SntpIpcOutcome::Continue
+    }
+
     async fn process_ipc_event(
         &mut self,
         msg: std::io::Result<Option<SntpClientToParentMsg>>,
         status_tx: &SntpStatusSender,
-        lease_rx: &WanLeaseReceiver,
-    ) {
+        lease_rx: &mut WanLeaseReceiver,
+        shutdown_rx: &mut Receiver<bool>,
+    ) -> bool {
         let uptime_ok = self.active_child.as_ref().is_some_and(|(_, _, started)| {
             started.elapsed().as_secs() >= WORKER_HEALTHY_RESET_SECS
         });
-        if let SntpIpcOutcome::WorkerExited = handle_sntp_ipc_msg(
-            msg,
-            &mut self.active_child,
-            status_tx,
-            &mut self.already_synced,
-        )
-        .await
-        {
-            if uptime_ok {
-                self.restart_attempt = 0;
+        let outcome = match msg {
+            Ok(Some(SntpClientToParentMsg::SetSystemTime {
+                seconds,
+                nanoseconds,
+                stratum,
+            })) => {
+                self.handle_set_system_time(seconds, nanoseconds, stratum, status_tx);
+                SntpIpcOutcome::Continue
             }
-            let has_wan = lease_rx.borrow().ip.is_some();
-            schedule_sntp_respawn(
-                has_wan,
-                &mut self.restart_attempt,
-                &mut self.respawn_deadline,
-            );
+            Ok(Some(SntpClientToParentMsg::ResolveTimeServer)) => {
+                self.handle_resolve_time_server(shutdown_rx, lease_rx).await
+            }
+            _ => {
+                if let Some((pid, _, _)) = self.active_child.take() {
+                    terminate_worker(pid).await;
+                }
+                SntpIpcOutcome::WorkerExited
+            }
+        };
+
+        match outcome {
+            SntpIpcOutcome::Continue => true,
+            SntpIpcOutcome::ShutdownRequested => false,
+            SntpIpcOutcome::WorkerExited => {
+                if uptime_ok {
+                    self.restart_attempt = 0;
+                }
+                let has_wan = lease_rx.borrow().ip.is_some();
+                schedule_sntp_respawn(
+                    has_wan,
+                    &mut self.restart_attempt,
+                    &mut self.respawn_deadline,
+                );
+                true
+            }
         }
     }
 }
@@ -250,7 +321,9 @@ async fn run_sntp_manager_loop(
                 state.handle_wan_change(has_wan).await;
             }
             msg = recv_active_sntp_ipc(&mut state.active_child) => {
-                state.process_ipc_event(msg, &status_tx, &lease_rx).await;
+                if !state.process_ipc_event(msg, &status_tx, &mut lease_rx, &mut shutdown_rx).await {
+                    break;
+                }
             }
         }
     }
@@ -426,5 +499,62 @@ mod tests {
 
         schedule_sntp_respawn(false, &mut attempt, &mut deadline);
         assert!(deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_sntp_ipc_cooldowns_and_shutdown_cancellation() {
+        let now = Instant::now();
+        assert!(is_cooldown_elapsed(None, MIN_POST_SYNC_SET_INTERVAL, now));
+        assert!(!is_cooldown_elapsed(
+            Some(now - Duration::from_secs(10)),
+            MIN_POST_SYNC_SET_INTERVAL,
+            now
+        ));
+        assert!(is_cooldown_elapsed(
+            Some(now - MIN_POST_SYNC_SET_INTERVAL),
+            MIN_POST_SYNC_SET_INTERVAL,
+            now
+        ));
+
+        // Rate-limited ResolveTimeServer returns error immediately over IPC without DNS lookup
+        let (parent_ipc, child_fd) = create_ipc_channel::<SntpClientToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<SntpParentToClientMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+        let (_lease_tx, mut lease_rx) =
+            tokio::sync::watch::channel(crate::services::WanLease::default());
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let mut state = SntpSupervisorState {
+            active_child: Some((999_999, parent_ipc, now)),
+            already_synced: true,
+            last_clock_set: Some(now),
+            last_resolve: Some(now),
+            ..SntpSupervisorState::default()
+        };
+
+        let outcome = state
+            .handle_resolve_time_server(&mut shutdown_rx, &mut lease_rx)
+            .await;
+        assert!(matches!(outcome, SntpIpcOutcome::Continue));
+        match child_ipc.recv().await.unwrap() {
+            Some(SntpParentToClientMsg::TimeServerResolved { result: Err(msg) }) => {
+                assert!(msg.contains("rate-limited"));
+            }
+            other => panic!("Expected rate-limited TimeServerResolved, got {:?}", other),
+        }
+
+        // Post-sync SetSystemTime within cooldown must not update status_tx
+        let (status_tx, status_rx) = tokio::sync::watch::channel(SntpStatus::default());
+        state.handle_set_system_time(chrono::Utc::now().timestamp(), 0, 2, &status_tx);
+        assert!(!status_rx.borrow().synchronized);
+
+        // Shutdown cancels in-flight resolve_time_server_cancellable promptly
+        shutdown_tx.send(true).unwrap();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            resolve_time_server_cancellable(&mut shutdown_rx, &mut lease_rx),
+        )
+        .await;
+        assert_eq!(cancelled, Ok(None));
     }
 }

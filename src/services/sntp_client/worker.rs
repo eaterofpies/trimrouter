@@ -10,6 +10,7 @@ use sntpc::{
     fraction_to_microseconds, get_time,
 };
 use std::io::Error as IoError;
+use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -17,6 +18,9 @@ use tokio::net::UdpSocket;
 const SYNC_INTERVAL: Duration = Duration::from_secs(1800); // 30 minutes
 const RETRY_INTERVAL: Duration = Duration::from_secs(60); // 60 seconds
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(900); // 15 minutes
+const NTP_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_DRAIN_DATAGRAMS: usize = 64;
+const DRAIN_BUF_SIZE: usize = 64;
 const NANOS_PER_MICRO: u32 = 1_000;
 const NTP_LEAP_ALARM: u8 = 3;
 const NTP_MIN_VALID_STRATUM: u8 = 1;
@@ -41,19 +45,63 @@ struct TimeComponents {
     nanoseconds: i64,
 }
 
-pub struct TokioUdpSocketRef<'a>(pub &'a UdpSocket);
+pub struct TokioUdpSocketRef<'a> {
+    socket: &'a UdpSocket,
+    expected_peer: Option<SocketAddr>,
+}
+
+impl<'a> TokioUdpSocketRef<'a> {
+    pub fn new(socket: &'a UdpSocket) -> Self {
+        Self {
+            socket,
+            expected_peer: None,
+        }
+    }
+
+    pub fn for_peer(socket: &'a UdpSocket, expected_peer: SocketAddr) -> Self {
+        Self {
+            socket,
+            expected_peer: Some(expected_peer),
+        }
+    }
+}
 
 impl NtpUdpSocket for TokioUdpSocketRef<'_> {
-    async fn send_to(&self, buf: &[u8], addr: std::net::SocketAddr) -> Result<usize, SntpError> {
-        self.0
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, SntpError> {
+        self.socket
             .send_to(buf, addr)
             .await
             .map_err(|_| SntpError::Network)
     }
 
-    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, std::net::SocketAddr), SntpError> {
-        self.0.recv_from(buf).await.map_err(|_| SntpError::Network)
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), SntpError> {
+        loop {
+            let (len, src) = self
+                .socket
+                .recv_from(buf)
+                .await
+                .map_err(|_| SntpError::Network)?;
+            if self.expected_peer.is_none_or(|expected| src == expected) {
+                return Ok((len, src));
+            }
+            warn!(
+                "[sntp-client-worker] Ignoring unexpected UDP datagram ({} bytes) from {}",
+                len, src
+            );
+        }
     }
+}
+
+fn drain_pending_udp_datagrams(socket: &UdpSocket) -> usize {
+    let mut drain_buf = [0u8; DRAIN_BUF_SIZE];
+    let mut drained = 0;
+    while drained < MAX_DRAIN_DATAGRAMS {
+        match socket.try_recv_from(&mut drain_buf) {
+            Ok(_) => drained += 1,
+            Err(_) => break,
+        }
+    }
+    drained
 }
 
 pub fn run_sntp_client_worker(ipc_fd: OwnedFd, ntp_socket_fd: OwnedFd) -> Result<(), IoError> {
@@ -216,14 +264,15 @@ fn validate_ntp_metadata(leap_indicator: u8, stratum: u8, roundtrip_us: u64) -> 
 }
 
 async fn query_ntp_time(
-    ntp_addr: std::net::SocketAddr,
+    ntp_addr: SocketAddr,
     ntp_socket: &UdpSocket,
 ) -> Result<VerifiedNtpTime, String> {
+    let _ = drain_pending_udp_datagrams(ntp_socket);
     let ntp_context = NtpContext::new(StdTimestampGen::default());
-    let socket_wrapper = TokioUdpSocketRef(ntp_socket);
+    let socket_wrapper = TokioUdpSocketRef::for_peer(ntp_socket, ntp_addr);
 
     let result: SntpResult = tokio::time::timeout(
-        Duration::from_secs(3),
+        NTP_QUERY_TIMEOUT,
         get_time(ntp_addr, &socket_wrapper, ntp_context),
     )
     .await
@@ -263,8 +312,8 @@ mod tests {
         let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr_b = sock_b.local_addr().unwrap();
 
-        let wrapper_a = TokioUdpSocketRef(&sock_a);
-        let wrapper_b = TokioUdpSocketRef(&sock_b);
+        let wrapper_a = TokioUdpSocketRef::new(&sock_a);
+        let wrapper_b = TokioUdpSocketRef::new(&sock_b);
 
         let sent = wrapper_a.send_to(b"ping", addr_b).await.unwrap();
         assert_eq!(sent, 4);
@@ -274,6 +323,43 @@ mod tests {
         assert_eq!(recv_len, 4);
         assert_eq!(&buf[..recv_len], b"ping");
         assert_eq!(src, sock_a.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_tokio_udp_socket_ref_drains_and_ignores_stray_packets() {
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let rogue_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        // Pre-queue stale noise and verify drain removes it
+        rogue_sock
+            .send_to(b"stale-noise", client_addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(drain_pending_udp_datagrams(&client_sock), 1);
+
+        // Send stray packet from rogue peer followed by expected server reply
+        rogue_sock
+            .send_to(b"rogue-packet", client_addr)
+            .await
+            .unwrap();
+        server_sock
+            .send_to(b"valid-ntp", client_addr)
+            .await
+            .unwrap();
+
+        let wrapper = TokioUdpSocketRef::for_peer(&client_sock, server_addr);
+        let mut buf = [0u8; 32];
+        let (len, src) =
+            tokio::time::timeout(Duration::from_millis(200), wrapper.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(src, server_addr);
+        assert_eq!(&buf[..len], b"valid-ntp");
     }
 
     #[tokio::test]
