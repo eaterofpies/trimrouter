@@ -127,7 +127,7 @@ Atomically creates/replaces an IPv4 table named `trimrouter` in a single netlink
 - Drop `ct state invalid`
 - Accept `ct state { established, related }`
 - Accept `iif == lan` and `oif == wan` (outbound LAN-to-WAN traffic)
-- Accept `iif == wan` and `oif == lan` only for explicitly configured DNAT destinations (`daddr == internal_ip`, matching protocol and `dport == internal_port`)
+- Accept `iif == wan` and `oif == lan` only for flows tagged by `nat_prerouting` DNAT (`ct mark == 1`) targeting explicitly configured destinations (`daddr == internal_ip`, matching protocol and `dport == internal_port`)
 - Drop all other forwarded traffic (blocking unsolicited WAN-to-LAN routing)
 
 ### 2.3 Network Services

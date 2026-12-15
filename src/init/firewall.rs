@@ -18,6 +18,9 @@ const NF_HOOK_PRIORITY_NAT: i32 = 100;
 /// Netfilter input/forward hook priority for packet filtering (standard NF_IP_PRI_FILTER).
 const NF_HOOK_PRIORITY_FILTER: i32 = 0;
 
+/// Conntrack mark applied in `nat_prerouting` to DNATed flows and required in `filter_forward`.
+const CT_MARK_DNAT: u32 = 1;
+
 pub const IFNAMSIZ: usize = libc::IFNAMSIZ;
 const LOOPBACK_IFACE: &str = "lo";
 const FIREWALL_TABLE_NAME: &str = "trimrouter";
@@ -30,6 +33,12 @@ pub trait RuleExt {
     where
         Self: Sized;
     fn ct_established_and_related(self) -> Result<Self, RouterError>
+    where
+        Self: Sized;
+    fn set_ct_mark(self, mark: u32) -> Self
+    where
+        Self: Sized;
+    fn ct_mark_eq(self, mark: u32) -> Self
     where
         Self: Sized;
     fn dnat(self, int_ip: Ipv4Addr, int_port: u16) -> Self
@@ -54,6 +63,21 @@ impl RuleExt for Rule {
 
     fn ct_established_and_related(self) -> Result<Self, RouterError> {
         self.ct_state(ConnTrackState::ESTABLISHED | ConnTrackState::RELATED)
+    }
+
+    fn set_ct_mark(mut self, mark: u32) -> Self {
+        self.add_expr(Immediate::new_data(
+            mark.to_ne_bytes().to_vec(),
+            Register::Reg1,
+        ));
+        self.add_expr(Conntrack::default().with_mark_value(Register::Reg1));
+        self
+    }
+
+    fn ct_mark_eq(mut self, mark: u32) -> Self {
+        self.add_expr(Conntrack::new(ConntrackKey::Mark));
+        self.add_expr(Cmp::new(CmpOp::Eq, mark.to_ne_bytes()));
+        self
     }
 
     fn dnat(mut self, int_ip: Ipv4Addr, int_port: u16) -> Self {
@@ -106,6 +130,7 @@ fn build_dnat_rules(
                 Rule::new(prerouting_chain)?
                     .iiface(wan_iface)?
                     .dport(rule.external_port, proto)
+                    .set_ct_mark(CT_MARK_DNAT)
                     .dnat(rule.internal_ip, rule.internal_port),
             );
         }
@@ -163,13 +188,14 @@ fn build_forward_rules(
             .accept(),
     ];
 
-    // 4. Accept inbound WAN-to-LAN traffic only for explicitly configured DNAT targets
+    // 4. Accept inbound WAN-to-LAN traffic only for flows tagged by `nat_prerouting` DNAT
     for rule in port_forwards {
         for &proto in rule_protocols(rule.protocol) {
             rules.push(
                 Rule::new(forward_chain)?
                     .iiface(wan_iface)?
                     .oiface(lan_iface)?
+                    .ct_mark_eq(CT_MARK_DNAT)
                     .daddr(IpAddr::V4(rule.internal_ip))
                     .dport(rule.internal_port, proto)
                     .accept(),
@@ -325,6 +351,14 @@ mod tests {
         let rules = build_forward_rules(&forward_chain, "wan", "lan", &port_forwards).unwrap();
         // 3 base rules + 1 TCP + 2 Both (TCP + UDP) = 6 rules
         assert_eq!(rules.len(), 6);
+        for dnat_forward_rule in &rules[3..] {
+            let debug_repr = format!("{:?}", dnat_forward_rule);
+            assert!(
+                debug_repr.contains("Mark"),
+                "Port-forward rule must verify ConntrackKey::Mark (set by nat_prerouting DNAT): {}",
+                debug_repr
+            );
+        }
     }
 
     #[test]
@@ -367,5 +401,13 @@ mod tests {
         let rules = build_dnat_rules(&prerouting_chain, "wan", &port_forwards).unwrap();
         // 1 TCP + 1 UDP + 2 for Both (1 TCP + 1 UDP) = 4 rules
         assert_eq!(rules.len(), 4);
+        for dnat_rule in &rules {
+            let debug_repr = format!("{:?}", dnat_rule);
+            assert!(
+                debug_repr.contains("Mark"),
+                "DNAT rule must tag flow with ConntrackKey::Mark: {}",
+                debug_repr
+            );
+        }
     }
 }
