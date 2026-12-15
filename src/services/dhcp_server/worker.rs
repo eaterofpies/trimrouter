@@ -417,6 +417,35 @@ async fn find_or_allocate_discover_ip(
     }
 }
 
+fn extract_validated_decline_ip(
+    config: &ServerConfig,
+    dhcp: &Message,
+    client_mac: MacAddr,
+) -> Option<Ipv4Addr> {
+    let server_id = match dhcp.opts().get(OptionCode::ServerIdentifier) {
+        Some(DhcpOption::ServerIdentifier(ip)) => Some(*ip),
+        _ => None,
+    };
+    if server_id != Some(config.server_ip) {
+        warn!(
+            "[dhcp-server] Ignoring DHCPDECLINE from {} with missing or non-matching ServerIdentifier.",
+            client_mac
+        );
+        return None;
+    }
+
+    let Some(DhcpOption::RequestedIpAddress(requested_ip)) =
+        dhcp.opts().get(OptionCode::RequestedIpAddress)
+    else {
+        warn!(
+            "[dhcp-server] Ignoring DHCPDECLINE from {} without RequestedIpAddress.",
+            client_mac
+        );
+        return None;
+    };
+    Some(*requested_ip)
+}
+
 async fn handle_dhcp_decline(
     config: &ServerConfig,
     dhcp: &Message,
@@ -424,14 +453,19 @@ async fn handle_dhcp_decline(
     leases: LeaseHandle,
     ipc_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
 ) {
-    let requested_ip = match dhcp.opts().get(OptionCode::RequestedIpAddress) {
-        Some(DhcpOption::RequestedIpAddress(ip)) => Some(*ip),
-        _ => None,
+    let Some(requested_ip) = extract_validated_decline_ip(config, dhcp, client_mac) else {
+        return;
     };
-    let released = leases.release(client_mac).await;
-    let declined_ip = released.as_ref().map(|(ip, _)| *ip).or(requested_ip);
 
-    if let Some((ip, maybe_name)) = released {
+    if leases.get_existing_ip(client_mac).await != Some(requested_ip) {
+        warn!(
+            "[dhcp-server] Ignoring DHCPDECLINE from {} for unallocated or mismatched IP {}.",
+            client_mac, requested_ip
+        );
+        return;
+    }
+
+    if let Some((ip, maybe_name)) = leases.release(client_mac).await {
         info!(
             "[dhcp-server] Received DHCPDECLINE from client MAC: {}. Released lease for IP: {}.",
             client_mac, ip
@@ -443,17 +477,18 @@ async fn handle_dhcp_decline(
         }
     }
 
-    if let Some(ip) = declined_ip
-        && config.net.contains(&ip)
-        && ip != config.server_ip
-        && ip != config.net.network()
-        && ip != config.net.broadcast()
+    if config.net.contains(&requested_ip)
+        && requested_ip != config.server_ip
+        && requested_ip != config.net.network()
+        && requested_ip != config.net.broadcast()
     {
         warn!(
             "[dhcp-server] Recording conflict hold for DHCPDECLINE IP {} (reported by {}).",
-            ip, client_mac
+            requested_ip, client_mac
         );
-        leases.record_conflict(ip, CONFLICT_HOLD_DURATION).await;
+        leases
+            .record_conflict(requested_ip, CONFLICT_HOLD_DURATION)
+            .await;
     }
 }
 
@@ -1636,7 +1671,7 @@ mod tests {
         assert!(active[0].expires_in_seconds <= 10);
         assert_eq!(active[0].hostname, None);
 
-        // DHCPDECLINE must release the lease AND place a conflict hold on the declined IP.
+        // DHCPDECLINE with matching ServerIdentifier must release the lease AND place a conflict hold.
         let mut decline = Message::default();
         decline.set_opcode(Opcode::BootRequest);
         decline.set_xid(0x2222);
@@ -1644,6 +1679,9 @@ mod tests {
         decline
             .opts_mut()
             .insert(DhcpOption::MessageType(MessageType::Decline));
+        decline
+            .opts_mut()
+            .insert(DhcpOption::ServerIdentifier(config.server_ip));
         decline
             .opts_mut()
             .insert(DhcpOption::RequestedIpAddress(offered_ip));
@@ -1655,6 +1693,89 @@ mod tests {
                 .await,
             None,
             "declined IP must be held in conflict and rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dhcp_decline_rejects_unauthenticated_and_unleased_poisoning() {
+        let config = make_config("192.168.1.1/24");
+        let leases = spawn_lease_actor();
+        let victim_mac = MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x01);
+        let attacker_mac = MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x02);
+        let victim_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let unleased_ip = Ipv4Addr::new(192, 168, 1, 51);
+        let (ipc_tx, _ipc_rx) = tokio::sync::mpsc::channel(8);
+
+        // Give victim a confirmed lease on victim_ip
+        let confirmed = leases
+            .validate_and_confirm_request(
+                victim_mac,
+                Some(victim_ip),
+                config.server_ip,
+                config.net,
+                Duration::from_secs(3600),
+                Some("victim".to_string()),
+            )
+            .await;
+        assert!(confirmed.is_some());
+
+        // 1. Missing ServerIdentifier must be ignored even from victim itself
+        let mut missing_sid = Message::default();
+        missing_sid.set_opcode(Opcode::BootRequest);
+        missing_sid.set_chaddr(&victim_mac.octets());
+        missing_sid
+            .opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Decline));
+        missing_sid
+            .opts_mut()
+            .insert(DhcpOption::RequestedIpAddress(victim_ip));
+        handle_dhcp_decline(&config, &missing_sid, victim_mac, leases.clone(), &ipc_tx).await;
+        assert_eq!(leases.get_existing_ip(victim_mac).await, Some(victim_ip));
+
+        // 2. Wrong ServerIdentifier must be ignored
+        let mut wrong_sid = missing_sid.clone();
+        wrong_sid
+            .opts_mut()
+            .insert(DhcpOption::ServerIdentifier(Ipv4Addr::new(
+                192, 168, 1, 254,
+            )));
+        handle_dhcp_decline(&config, &wrong_sid, victim_mac, leases.clone(), &ipc_tx).await;
+        assert_eq!(leases.get_existing_ip(victim_mac).await, Some(victim_ip));
+
+        // 3. Unleased attacker trying to poison victim_ip or unleased_ip must be ignored
+        for target_ip in [victim_ip, unleased_ip] {
+            let mut spoofed = Message::default();
+            spoofed.set_opcode(Opcode::BootRequest);
+            spoofed.set_chaddr(&attacker_mac.octets());
+            spoofed
+                .opts_mut()
+                .insert(DhcpOption::MessageType(MessageType::Decline));
+            spoofed
+                .opts_mut()
+                .insert(DhcpOption::ServerIdentifier(config.server_ip));
+            spoofed
+                .opts_mut()
+                .insert(DhcpOption::RequestedIpAddress(target_ip));
+            handle_dhcp_decline(&config, &spoofed, attacker_mac, leases.clone(), &ipc_tx).await;
+        }
+
+        // Neither victim_ip nor unleased_ip should have a conflict hold
+        assert_eq!(
+            leases
+                .validate_request_ip(victim_mac, Some(victim_ip), config.server_ip, config.net)
+                .await,
+            Some(victim_ip)
+        );
+        assert_eq!(
+            leases
+                .validate_request_ip(
+                    attacker_mac,
+                    Some(unleased_ip),
+                    config.server_ip,
+                    config.net,
+                )
+                .await,
+            Some(unleased_ip)
         );
     }
 }
