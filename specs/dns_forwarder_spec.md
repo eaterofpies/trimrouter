@@ -13,20 +13,20 @@ The DNS Forwarder is a local DNS proxy service in `trimrouter` that resolves DNS
 *   **TCP DNS Framing & Connection Lifecycle (RFC 7766)**:
     *   Accepts inbound TCP connections on port 53.
     *   Frames queries and replies using a 2-byte big-endian unsigned length prefix.
-    *   Supports pipelining and connection reuse on persistent streams up to a 10-second idle timeout (`TCP_DNS_IDLE_TIMEOUT`).
-    *   Enforces a maximum message size limit of 65,535 bytes (`MAX_TCP_DNS_MESSAGE_SIZE`).
+    *   Supports pipelining and connection reuse on persistent streams up to a 10-second idle timeout (`TCP_IDLE_TIMEOUT`), enforcing both a global concurrent client cap (`MAX_CONCURRENT_TCP_CLIENTS = 64`) and a per-IP connection cap (`MAX_TCP_CLIENTS_PER_IP = 4`).
+    *   Enforces a maximum inbound client query size of 4,096 bytes (`TCP_MAX_CLIENT_QUERY_SIZE`) and a maximum upstream reply size of 65,535 bytes (`TCP_MAX_MESSAGE_SIZE`).
 *   **Upstream Relay via Parent Supervisor (RFC 5452)**: The sandboxed `dns-forwarder` worker holds only the client-facing UDP/TCP port 53 sockets and its parent IPC channel — it has **no direct outbound upstream socket**. On a cache miss, the worker sends `UpstreamUdpQuery` over IPC to the parent supervisor, which validates the destination IP against the active upstream resolver list, enforces a bounded concurrency limit (64 in-flight UDP relays), binds a fresh ephemeral UDP socket (`0.0.0.0:0`) per query for RFC 5452 source-port randomization, calls `connect()` to enforce kernel-level `server:53` source filtering, and returns the raw reply bytes over IPC (`UpstreamUdpReply`) for validation and caching in the worker.
 
 ### 1.1 Upstream Resolver Selection & Precedence
 1. **Custom DNS Overrides**: If custom upstream DNS resolvers are configured in `trimrouter.toml` (e.g. `[network].dns_servers = ["1.1.1.1", "1.0.0.1"]` or `[dns].servers`), the DNS forwarder strictly uses these configured resolvers as upstream servers, ignoring dynamic DNS servers advertised by WAN DHCP leases.
-2. **WAN DHCP Dynamic Resolvers**: If no custom DNS servers are configured, the forwarder dynamically updates its upstream resolver list whenever the WAN DHCP client obtains or renews a lease with DNS server options (`OptionCode::DnsServer`).
+2. **WAN DHCP Dynamic Resolvers**: If no custom DNS servers are configured, the forwarder dynamically updates its upstream resolver list whenever the WAN DHCP client obtains or renews a lease with DNS server options (`OptionCode::DomainNameServer`).
 3. **Fallback Resolver**: If neither custom DNS servers nor WAN DHCP DNS servers are available (e.g. before WAN lease acquisition or if the ISP provides no DNS servers), the forwarder falls back to `8.8.8.8` (`FALLBACK_DNS_SERVER`).
 
 ---
 
 ## 2. Upstream Forwarding & Security Mechanics
 
-To support concurrent requests over a single socket safely, `trimrouter` implements a transaction mapping and verification pipeline:
+To support concurrent requests safely across per-query upstream sockets, `trimrouter` implements a transaction mapping and verification pipeline:
 
 ```mermaid
 sequenceDiagram
@@ -63,26 +63,19 @@ For every query forwarded upstream:
 *   Attempts resolution sequentially across the configured valid upstream resolvers. If an upstream resolver times out or fails to respond, it automatically attempts the next resolver in the list.
 *   If the WAN lease has no valid DNS servers or is inactive, falls back to `8.8.8.8` (Google DNS).
 
-### 2.4 Upstream Query Rate Limiting & Flood Defense
+### 2.4 Query Rate Limiting & Flood Defense
 To prevent DNS query flooding, amplification abuse, and Denial-of-Service attacks from rogue or infected LAN devices:
-*   **Upstream Rate Limiting**: Employs an in-memory token-bucket rate limiter per client `Ipv4Addr` applied strictly to upstream cache misses (allowing local `.lan` hostnames and cached records to be served unthrottled at wire speed).
-*   **Default Thresholds**: Allows up to 100 queries/second (`DEFAULT_DNS_RATE_LIMIT_PER_SEC`) with a burst allowance of up to 150 queries (`DEFAULT_DNS_BURST_QUOTA`).
-*   **Flooding Defense**: Queries exceeding the burst quota are immediately dropped without forwarding, preventing outbound bandwidth exhaustion and protecting upstream resolvers.
+*   **Global + Per-IP Token Buckets**: Employs a global token-bucket rate limiter (default 1,000 queries/second, 1,500 burst) ahead of per-client `Ipv4Addr` token buckets (default 100 queries/second, 150 burst), applied before local resolution, cache lookup, or upstream forwarding.
+*   **Bounded O(1) Client Tracking**: Client tracking is capped at `MAX_RATE_LIMITER_CLIENTS` (4,096). When full, idle sweeps are rate-limited and additional unknown source IPs are dropped in O(1) without full-map eviction scans.
 *   **Periodic Key Retention**: Idle client tracking records are automatically reclaimed during the 1-second cleanup timer via `retain_recent()`.
 
 ### 2.5 EDNS0 Buffer Sizing & Response Truncation (`TC=1`)
 To support large DNS responses (such as DNSSEC signatures and multi-record answers) over UDP while adhering to client buffer constraints per RFC 6891 and RFC 1035:
 *   **Client Buffer Inspection**: The forwarder inspects client queries for an EDNS0 `OPT` pseudo-record to determine the advertised maximum UDP payload size. If absent, the payload is constrained to the RFC 1035 default of 512 bytes (`RFC1035_MAX_UDP_PAYLOAD`). If present, the buffer size is respected up to 4096 bytes (`MAX_EDNS_PAYLOAD_SIZE`).
 *   **Truncation (`TC=1`) Flag**: If a response (from local lookup, RAM cache, or upstream) exceeds the client's advertised buffer limit, the forwarder sets the `TC=1` (Truncated) flag in the DNS header and truncates the response, signaling the client to retry over TCP.
-*   **DNSSEC OK (`DO`) Passthrough**: The client's EDNS0 `OPT` record (including the `DO` bit) is passed upstream to receive `RRSIG` records for DNSSEC validation.
+*   **DNSSEC OK (`DO`) Passthrough**: The client's EDNS0 `OPT` record (including the `DO` bit) is passed upstream uncached to receive `RRSIG` records for DNSSEC validation.
 
-### 2.6 In-Flight Query Deduplication & Request Joining
-To prevent redundant upstream WAN queries and eliminate latency during cache-miss query stampedes (e.g., when multiple LAN clients simultaneously query the same un-cached domain):
-*   **In-Flight Request Joining**: When an incoming query matches a question (`domain:type:class`) that already has an unresolved query in-flight to an upstream resolver, the forwarder attaches the client request (`ClientOrigin`, `client_xid`, and client max payload constraint) to the existing `PendingQuery` record instead of dispatching a redundant upstream packet.
-*   **Multi-Client Response Fanout**: When the upstream resolver responds, the forwarder iterates through all joined client requests, restoring each client's unique transaction ID (`client_xid`) and framing/truncation constraints (`TC=1` if needed per client max payload or TCP framing) and transmitting the response back across their respective UDP or TCP transports.
-*   **Join Capacity Bound**: In-flight joining is bounded to at most 64 clients per query (`MAX_JOINED_CLIENTS_PER_QUERY`). If the joined client limit is reached during a flood, new queries are forwarded independently with distinct randomized upstream XIDs.
-
-### 2.7 Upstream TCP Fallback & Secondary Resolver Failover
+### 2.6 Upstream TCP Fallback & Secondary Resolver Failover
 To guarantee high availability and resolution of large records over the WAN:
 *   **Upstream TCP Fallback (`TC=1`) via Parent Supervisor IPC**: Because the sandboxed `dns-forwarder` worker blocks `SYS_socket` and `SYS_connect` via seccomp, when an upstream resolver responds to a UDP query with the Truncation flag set (`TC=1`), the worker forwards an `UpstreamTcpQuery` request over the parent IPC channel. The parent supervisor (`dns-forwarder-parent`) validates that the requested server is in the active upstream resolver list and passes `is_valid_upstream_resolver`, enforces a bounded concurrency limit (16 in-flight TCP relays), establishes a short-lived TCP connection to `upstream_resolver:53` with a 3-second timeout (`UPSTREAM_TCP_TIMEOUT`), relays the 2-byte length-prefixed DNS query/reply, and returns `UpstreamTcpReply` to the worker. The worker validates the reply's TXID, flags, and question before caching and fanning it out to waiting clients (applying truncation only to small-buffer UDP clients). If upstream TCP fallback fails, times out, or returns an invalid reply, the worker delivers the truncated UDP response to clients so client-side fallback can take over.
 *   **Secondary Resolver Failover on Server Errors**: If an upstream resolver returns `SERVFAIL` (RCODE 2) or `REFUSED` (RCODE 5), the forwarder immediately fails over to the next configured resolver in `upstream_servers` before returning an error to clients.
@@ -95,16 +88,12 @@ To guarantee high availability and resolution of large records over the WAN:
 
 The forwarder maintains an in-memory cache to reduce external latency and DNS traffic:
 
-*   **Cache Key**: Structured as `domain_name:query_type:query_class` (e.g., `google.com:A:IN`). Queries with non-standard opcodes or zero questions are rejected.
-*   **Bounded Capacity**: The cache is bounded to a maximum of 4096 entries (`MAX_CACHE_ENTRIES`). When full, the entry with the earliest expiry is evicted upon inserting a new entry.
+*   **Cache Key**: Strongly typed `(lowercase_qname, qtype, qclass)` tuple (`QuestionKey`). Only standard single-question `OpCode::Query` packets with `QR=0`, `RD=1`, `CD=0`, `DO=0`, and `QCLASS=IN` are eligible for caching; non-recursive (`RD=0`), `CD=1`, and `DO=1` queries are forwarded upstream uncached.
+*   **Bounded Capacity**: The cache is bounded to a maximum of 4096 entries (`MAX_CACHE_ENTRIES`). When full, expired entries are purged first, followed by the earliest-expiring live entry via a generation-tagged min-heap.
 *   **TTL Calculation & Semantics**:
     *   Parses response packets using the `hickory-proto` crate.
-    *   **Positive Answers (RFC 2181)**: Finds the minimum TTL among all resource records in the answer section. If `TTL == 0`, the response is returned to the client and never cached. Non-zero TTLs are capped at a maximum of 3600 seconds (`MAX_TTL_SECS` / 1 hour).
-    *   **Negative Caching (RFC 2308)**:
-        *   `NXDOMAIN` (Name Error) and `NODATA` (`NoError` with 0 answers) responses are cached to reduce redundant WAN traffic.
-        *   Extracts the SOA record from the Authority section and sets the negative TTL to $\min(\text{SOA.ttl}, \text{SOA.minimum})$, clamped between 5 seconds (`MIN_NEGATIVE_TTL_SECS`) and 300 seconds (`MAX_NEGATIVE_TTL_SECS`).
-        *   If no SOA record is present, defaults to 60 seconds (`DEFAULT_NEGATIVE_TTL_SECS`).
-        *   Server error responses (`SERVFAIL`, `REFUSED`, `FORMERR`, etc.) are never cached.
+    *   **Positive Answers Only (RFC 2181)**: Only non-truncated `NoError` responses with at least one answer record are cached. Finds the minimum TTL among all resource records in the answer section; if `TTL == 0`, the response is returned without caching. Non-zero TTLs are capped at 3600 seconds (`MAX_TTL_SECS` / 1 hour).
+    *   **No Negative Caching**: `NXDOMAIN`, empty `NoError` (NODATA / referrals), and server errors (`SERVFAIL`, `REFUSED`, `FORMERR`, etc.) are returned directly to the client and never cached, eliminating `RD=0` and SOA-less referral cache-blackholing vectors.
 *   **Cache Cleanup**: The unified event loop periodically ticks on `CLEANUP_INTERVAL` to prune expired cache entries and check pending query timeouts. Expired entries are also purged upon lookup.
 
 ---
