@@ -23,9 +23,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc::{Sender as MpscSender, channel as mpsc_channel};
+use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, channel as mpsc_channel};
 use tokio::sync::oneshot::{Sender as OneshotSender, channel as oneshot_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 
 // =========================================================================
 // DNS Constants & Config for DNS Forwarder Service (benchmarked)
@@ -423,20 +424,17 @@ impl ForwarderState {
         }
     }
 
-    async fn run_cleanup_tick(
-        &mut self,
-        ipc: &IpcEndpoint<DnsParentToWorkerMsg>,
-        dns_socket: &UdpSocket,
-    ) {
+    async fn run_cleanup_tick(&mut self, dns_socket: &UdpSocket) {
         self.dns_stats.cached_entries_count = self.cache.len();
-        if let Err(e) = ipc
-            .send(&DnsWorkerToParentMsg::Heartbeat {
+        if let Err(e) = self
+            .upstream_relay
+            .tx
+            .try_send(DnsWorkerToParentMsg::Heartbeat {
                 stats: self.dns_stats.clone(),
             })
-            .await
         {
             debug!(
-                "[dns-forwarder-worker] Failed to send heartbeat to parent: {}",
+                "[dns-forwarder-worker] Failed to enqueue heartbeat to parent: {}",
                 e
             );
         }
@@ -613,12 +611,29 @@ async fn sleep_tcp_accept_backoff(until: Option<Instant>) {
     }
 }
 
+fn spawn_worker_ipc_writer(
+    ipc: Arc<IpcEndpoint<DnsParentToWorkerMsg>>,
+    mut upstream_req_rx: MpscReceiver<DnsWorkerToParentMsg>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(req) = upstream_req_rx.recv().await {
+            if let Err(e) = ipc.send(&req).await {
+                debug!(
+                    "[dns-forwarder-worker] Failed to send IPC message to parent: {}",
+                    e
+                );
+                break;
+            }
+        }
+    })
+}
+
 async fn run_forwarder_loop(
     dns_socket: UdpSocket,
     dns_tcp_listener: TcpListener,
     ipc: IpcEndpoint<DnsParentToWorkerMsg>,
 ) {
-    let (upstream_req_tx, mut upstream_req_rx) =
+    let (upstream_req_tx, upstream_req_rx) =
         mpsc_channel::<DnsWorkerToParentMsg>(UPSTREAM_IPC_CHANNEL_CAPACITY);
     let mut state = ForwarderState::new(upstream_req_tx);
     if !wait_for_initial_dns_config(
@@ -631,6 +646,9 @@ async fn run_forwarder_loop(
     {
         return;
     }
+
+    let ipc = Arc::new(ipc);
+    let writer_handle = spawn_worker_ipc_writer(ipc.clone(), upstream_req_rx);
 
     let mut client_buf = [0u8; RECV_BUF_SIZE];
     let mut cleanup_timer = tokio::time::interval(CLEANUP_INTERVAL);
@@ -647,14 +665,9 @@ async fn run_forwarder_loop(
         }
         tokio::select! {
             _ = sleep_tcp_accept_backoff(accept_backoff), if accept_backoff.is_some() => accept_backoff = None,
-            _ = cleanup_timer.tick() => state.run_cleanup_tick(&ipc, &dns_socket).await,
+            _ = cleanup_timer.tick() => state.run_cleanup_tick(&dns_socket).await,
             ipc_msg = ipc.recv() => {
                 if !state.handle_parent_ipc(ipc_msg, &dns_socket).await { break; }
-            }
-            Some(req) = upstream_req_rx.recv() => {
-                if let Err(e) = ipc.send(&req).await {
-                    debug!("[dns-forwarder-worker] Failed to send upstream query to parent: {}", e);
-                }
             }
             Ok((len, src)) = dns_socket.recv_from(&mut client_buf) => {
                 state.dispatch_client_query(&client_buf[..len], ClientOrigin::Udp(src), &dns_socket).await;
@@ -668,6 +681,8 @@ async fn run_forwarder_loop(
             }
         }
     }
+
+    writer_handle.abort();
 }
 
 struct LocalDnsTable<'a> {

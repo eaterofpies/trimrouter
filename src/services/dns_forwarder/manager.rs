@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream as TokioTcpStream, UdpSocket as TokioUdpSocket};
-use tokio::sync::mpsc::{Sender as MpscSender, channel as mpsc_channel};
+use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, channel as mpsc_channel};
 use tokio::sync::watch::Receiver;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
@@ -32,6 +32,7 @@ const MAX_UPSTREAM_UDP_QUERY_BYTES: usize = 4096;
 const MAX_UPSTREAM_TCP_QUERY_BYTES: usize = 4096;
 const UPSTREAM_UDP_RECV_BUF_SIZE: usize = 4096;
 const UPSTREAM_UDP_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_FLAG_QR_MASK: u8 = 0x80;
 const RELAY_REPLY_CHANNEL_CAPACITY: usize =
     (MAX_CONCURRENT_UPSTREAM_UDP_QUERIES + MAX_CONCURRENT_UPSTREAM_TCP_QUERIES) * 2;
 
@@ -148,6 +149,7 @@ async fn sync_initial_dns_worker_state(
                 "[dns-forwarder-parent] Failed to send initial upstream resolvers: {}",
                 e
             );
+            return None;
         }
         last_dns_servers = initial_servers;
     }
@@ -160,6 +162,7 @@ async fn sync_initial_dns_worker_state(
                 "[dns-forwarder-parent] Failed to send cached host to worker: {}",
                 e
             );
+            return None;
         }
     }
 
@@ -222,8 +225,25 @@ fn handle_dns_worker_ipc_event(
     }
 }
 
-async fn handle_dns_lease_change(
-    ipc: &IpcEndpoint<DnsWorkerToParentMsg>,
+fn spawn_parent_ipc_writer(
+    ipc: Arc<IpcEndpoint<DnsWorkerToParentMsg>>,
+    mut outbound_rx: MpscReceiver<DnsParentToWorkerMsg>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(msg) = outbound_rx.recv().await {
+            if let Err(e) = ipc.send(&msg).await {
+                error!(
+                    "[dns-forwarder-parent] Failed to send IPC message to worker: {}",
+                    e
+                );
+                break;
+            }
+        }
+    })
+}
+
+fn handle_dns_lease_change(
+    outbound_tx: &MpscSender<DnsParentToWorkerMsg>,
     params: &mut DnsMonitorParams,
     last_dns_servers: &mut Vec<Ipv4Addr>,
 ) -> bool {
@@ -234,10 +254,18 @@ async fn handle_dns_lease_change(
     if current_servers == *last_dns_servers {
         return true;
     }
-    if update_upstream_resolvers(ipc, &current_servers)
-        .await
-        .is_err()
-    {
+    info!(
+        "[dns-forwarder-parent] Upstream DNS servers updated: {:?}",
+        current_servers
+    );
+    let msg = DnsParentToWorkerMsg::SetUpstreamResolvers {
+        servers: current_servers.clone(),
+    };
+    if let Err(e) = outbound_tx.try_send(msg) {
+        error!(
+            "[dns-forwarder-parent] Failed to enqueue SetUpstreamResolvers: {}",
+            e
+        );
         return false;
     }
     *last_dns_servers = current_servers;
@@ -247,38 +275,38 @@ async fn handle_dns_lease_change(
 async fn recv_local_host_event(local_hosts: &LocalHostsState) -> Option<LocalHostEvent> {
     let mut guard = local_hosts.rx.lock().await;
     if let Some(ref mut rx) = *guard {
-        rx.recv().await
+        match rx.recv().await {
+            Some(ev) => Some(ev),
+            None => {
+                *guard = None;
+                futures_util::future::pending().await
+            }
+        }
     } else {
         futures_util::future::pending().await
     }
 }
 
 async fn handle_local_host_event(
-    ipc: &IpcEndpoint<DnsWorkerToParentMsg>,
+    outbound_tx: &MpscSender<DnsParentToWorkerMsg>,
     local_hosts: &LocalHostsState,
     event: LocalHostEvent,
 ) {
-    match event {
+    let msg = match event {
         LocalHostEvent::Register { name, ip } => {
             local_hosts.cache.lock().await.insert(name.clone(), ip);
-            let msg = DnsParentToWorkerMsg::RegisterLocalHost { name, ip };
-            if let Err(e) = ipc.send(&msg).await {
-                error!(
-                    "[dns-forwarder-parent] Failed to send RegisterLocalHost: {}",
-                    e
-                );
-            }
+            DnsParentToWorkerMsg::RegisterLocalHost { name, ip }
         }
         LocalHostEvent::Deregister { name } => {
             local_hosts.cache.lock().await.remove(&name);
-            let msg = DnsParentToWorkerMsg::DeregisterLocalHost { name };
-            if let Err(e) = ipc.send(&msg).await {
-                error!(
-                    "[dns-forwarder-parent] Failed to send DeregisterLocalHost: {}",
-                    e
-                );
-            }
+            DnsParentToWorkerMsg::DeregisterLocalHost { name }
         }
+    };
+    if let Err(e) = outbound_tx.try_send(msg) {
+        error!(
+            "[dns-forwarder-parent] Failed to enqueue local host update: {}",
+            e
+        );
     }
 }
 
@@ -296,38 +324,38 @@ async fn run_parent_dns_monitor(
         return;
     };
 
-    let (reply_tx, mut relay_reply_rx) =
+    let ipc = Arc::new(ipc);
+    let (outbound_tx, outbound_rx) =
         mpsc_channel::<DnsParentToWorkerMsg>(RELAY_REPLY_CHANNEL_CAPACITY);
+    let writer_handle = spawn_parent_ipc_writer(ipc.clone(), outbound_rx);
     let relay = UpstreamRelayContext {
         udp_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_UDP_QUERIES)),
         tcp_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_TCP_QUERIES)),
-        reply_tx,
+        reply_tx: outbound_tx.clone(),
     };
 
     while !*params.shutdown_rx.borrow() {
         tokio::select! {
             _ = params.shutdown_rx.changed() => break,
-            Some(reply_msg) = relay_reply_rx.recv() => {
-                if let Err(e) = ipc.send(&reply_msg).await {
-                    error!("[dns-forwarder-parent] Failed to send upstream DNS reply: {}", e);
-                }
-            }
             ipc_msg = ipc.recv() => {
                 if !handle_dns_worker_ipc_event(ipc_msg, &params, &last_dns_servers, &relay) {
                     break;
                 }
             }
             res = params.lease_rx.changed() => {
-                if res.is_err() || !handle_dns_lease_change(&ipc, &mut params, &mut last_dns_servers).await {
+                if res.is_err() || !handle_dns_lease_change(&outbound_tx, &mut params, &mut last_dns_servers) {
                     break;
                 }
             }
             Some(event) = recv_local_host_event(&params.local_hosts) => {
-                handle_local_host_event(&ipc, &params.local_hosts, event).await;
+                handle_local_host_event(&outbound_tx, &params.local_hosts, event).await;
             }
         }
     }
 
+    drop(outbound_tx);
+    drop(relay);
+    writer_handle.abort();
     terminate_worker(params.child_pid).await;
 }
 
@@ -368,7 +396,11 @@ async fn relay_upstream_udp_query(
     loop {
         let recv_res = tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await;
         match recv_res {
-            Ok(Ok(len)) if len >= DNS_HEADER_SIZE && buf[..2] == query[..2] => {
+            Ok(Ok(len))
+                if len >= DNS_HEADER_SIZE
+                    && buf[..2] == query[..2]
+                    && (buf[2] & DNS_FLAG_QR_MASK) != 0 =>
+            {
                 return Ok(buf[..len].to_vec());
             }
             Ok(Ok(_)) => continue,
@@ -407,13 +439,11 @@ fn spawn_upstream_udp_relay(
         let _permit = permit;
         let dest = SocketAddr::new(IpAddr::V4(server), DNS_PORT);
         if let Ok(reply) = relay_upstream_udp_query(dest, &query, UPSTREAM_UDP_TIMEOUT).await {
-            let _ = tx
-                .send(DnsParentToWorkerMsg::UpstreamUdpReply {
-                    request_id,
-                    from_server: server,
-                    reply,
-                })
-                .await;
+            let _ = tx.try_send(DnsParentToWorkerMsg::UpstreamUdpReply {
+                request_id,
+                from_server: server,
+                reply,
+            });
         }
     });
 }
@@ -427,18 +457,23 @@ async fn relay_upstream_tcp_query(
         return Err(format!("Invalid DNS query length: {}", query.len()));
     }
 
-    let mut stream = tokio::time::timeout(timeout, TokioTcpStream::connect(dest))
+    let deadline = TokioInstant::now() + timeout;
+    let mut stream = tokio::time::timeout_at(deadline, TokioTcpStream::connect(dest))
         .await
         .map_err(|_| "Upstream TCP connect timed out".to_string())?
         .map_err(|e| format!("Upstream TCP connect failed: {}", e))?;
 
-    tokio::time::timeout(timeout, write_tcp_dns_message(&mut stream, query))
+    tokio::time::timeout_at(deadline, write_tcp_dns_message(&mut stream, query))
         .await
         .map_err(|_| "Upstream TCP write timed out".to_string())?
         .map_err(|e| format!("Upstream TCP write failed: {}", e))?;
 
+    let remaining = deadline.saturating_duration_since(TokioInstant::now());
+    if remaining.is_zero() {
+        return Err("Upstream TCP query timed out before reading reply".to_string());
+    }
     let (mut reader, _) = stream.into_split();
-    read_tcp_dns_message(&mut reader, timeout, TCP_MAX_MESSAGE_SIZE)
+    read_tcp_dns_message(&mut reader, remaining, TCP_MAX_MESSAGE_SIZE)
         .await
         .ok_or_else(|| "Failed to read upstream TCP DNS reply".to_string())
 }
@@ -631,13 +666,19 @@ mod tests {
                 observed_ports.insert(src.port());
 
                 // First send a stray reply with mismatched XID — relay must ignore it
-                let mut wrong_xid = vec![0x00u8; 24];
+                let mut wrong_xid = vec![0x80u8; 24];
                 wrong_xid[0] = buf[0] ^ 0xFF;
                 wrong_xid[1] = buf[1] ^ 0xFF;
                 server.send_to(&wrong_xid, src).await.unwrap();
 
-                // Then send the valid matching-XID reply
-                let mut valid_reply = vec![0x5Au8; 32];
+                // Next send a matching-XID query packet (QR=0) — relay must ignore it
+                let mut qr_zero = vec![0x00u8; 24];
+                qr_zero[0] = buf[0];
+                qr_zero[1] = buf[1];
+                server.send_to(&qr_zero, src).await.unwrap();
+
+                // Then send the valid matching-XID response (QR=1)
+                let mut valid_reply = vec![0x8Au8; 32];
                 valid_reply[0] = buf[0];
                 valid_reply[1] = buf[1];
                 server.send_to(&valid_reply, src).await.unwrap();
@@ -653,7 +694,7 @@ mod tests {
                 .unwrap();
             assert_eq!(reply.len(), 32);
             assert_eq!(&reply[0..2], &query[0..2]);
-            assert_eq!(reply[2], 0x5A);
+            assert_eq!(reply[2], 0x8A);
         }
 
         let observed_ports = server_task.await.unwrap();
@@ -725,6 +766,7 @@ mod tests {
             let mut buf = [0u8; 512];
             for _ in 0..64 {
                 let (len, src) = responder.recv_from(&mut buf).await.unwrap();
+                buf[2] |= DNS_FLAG_QR_MASK;
                 responder.send_to(&buf[..len], src).await.unwrap();
             }
         });
@@ -741,7 +783,9 @@ mod tests {
             let reply = relay_upstream_udp_query(responder_addr, &query, Duration::from_secs(2))
                 .await
                 .expect("UDP relay succeeds");
-            assert_eq!(reply, query);
+            let mut expected = query;
+            expected[2] |= DNS_FLAG_QR_MASK;
+            assert_eq!(reply, expected);
         }
         responder_task.await.unwrap();
 
@@ -855,5 +899,96 @@ mod tests {
             }
             other => panic!("Unexpected IPC reply: {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn test_sync_initial_dns_worker_state_fails_closed_on_ipc_error() {
+        let (parent_ipc, child_fd) = create_ipc_channel::<DnsWorkerToParentMsg>().unwrap();
+        drop(child_fd);
+
+        let (_lease_tx, lease_rx) = tokio::sync::watch::channel(WanLease::default());
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut params = DnsMonitorParams {
+            child_pid: 999_999,
+            lease_rx,
+            custom_dns: vec![Ipv4Addr::new(1, 1, 1, 1)],
+            shutdown_rx,
+            heartbeat_tx: None,
+            local_hosts: LocalHostsState {
+                rx: Arc::new(Mutex::new(None)),
+                cache: Arc::new(Mutex::new(HashMap::new())),
+            },
+            stats_tx: null_dns_stats_sender(),
+        };
+
+        assert!(
+            sync_initial_dns_worker_state(&parent_ipc, &mut params)
+                .await
+                .is_none(),
+            "startup sync must fail closed when initial IPC send fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bidirectional_ipc_writer_tasks_do_not_deadlock_under_large_burst() {
+        let (parent_ipc, child_fd) = create_ipc_channel::<DnsWorkerToParentMsg>().unwrap();
+        let worker_ipc: IpcEndpoint<DnsParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+
+        let parent_ipc = Arc::new(parent_ipc);
+        let worker_ipc = Arc::new(worker_ipc);
+        let (p_tx, p_rx) = mpsc_channel::<DnsParentToWorkerMsg>(64);
+        let (w_tx, mut w_rx) = mpsc_channel::<DnsWorkerToParentMsg>(64);
+
+        let p_writer = spawn_parent_ipc_writer(parent_ipc.clone(), p_rx);
+        let worker_ipc_writer = worker_ipc.clone();
+        let w_writer = tokio::spawn(async move {
+            while let Some(msg) = w_rx.recv().await {
+                if worker_ipc_writer.send(&msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Push 32 large (~32 KiB = ~1 MiB total, >> kernel SO_SNDBUF) messages simultaneously
+        // in BOTH directions; decoupled writer + reader loops must complete without deadlocking.
+        let count = 32usize;
+        let payload = vec![0xABu8; 32 * 1024];
+        for i in 0..count {
+            p_tx.try_send(DnsParentToWorkerMsg::UpstreamTcpReply {
+                request_id: i as u64,
+                reply: Ok(payload.clone()),
+            })
+            .unwrap();
+            w_tx.try_send(DnsWorkerToParentMsg::UpstreamTcpQuery {
+                request_id: i as u64,
+                server: Ipv4Addr::new(1, 1, 1, 1),
+                query: vec![0x11u8; 4096],
+            })
+            .unwrap();
+        }
+
+        let parent_reader = tokio::spawn(async move {
+            for _ in 0..count {
+                assert!(parent_ipc.recv().await.unwrap().is_some());
+            }
+        });
+        let worker_reader = tokio::spawn(async move {
+            for _ in 0..count {
+                assert!(worker_ipc.recv().await.unwrap().is_some());
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            parent_reader.await.unwrap();
+            worker_reader.await.unwrap();
+        })
+        .await
+        .expect("bidirectional IPC burst must not deadlock");
+
+        drop(p_tx);
+        drop(w_tx);
+        p_writer.abort();
+        w_writer.abort();
     }
 }
