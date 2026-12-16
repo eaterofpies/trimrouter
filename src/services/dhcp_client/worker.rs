@@ -128,23 +128,26 @@ impl DhcpClientInternal {
         );
         self.send_heartbeat().await;
         self.deconfigure().await;
-        tokio::select! {
-            msg = self.ipc.recv() => {
-                match msg {
+        self.wait_restart_delay(Duration::from_secs(SOCKET_RESTART_DELAY_SECS))
+            .await
+    }
+
+    async fn wait_restart_delay(&self, delay: Duration) -> bool {
+        let deadline = TokioInstant::now() + delay;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return true,
+                msg = self.ipc.recv() => match msg {
                     Ok(Some(
                         DhcpClientParentToWorkerMsg::RawPacket { .. }
                         | DhcpClientParentToWorkerMsg::LeaseRejected { .. },
-                    )) => {
-                        sleep(Duration::from_secs(SOCKET_RESTART_DELAY_SECS)).await;
-                        true
-                    }
+                    )) => continue,
                     Ok(None) | Err(_) => {
                         info!("[dhcp-client-worker] Parent closed IPC. Shutting down.");
-                        false
+                        return false;
                     }
-                }
+                },
             }
-            _ = sleep(Duration::from_secs(SOCKET_RESTART_DELAY_SECS)) => true,
         }
     }
 
@@ -225,26 +228,29 @@ impl DhcpClientInternal {
     }
 
     async fn wait_bound_interval(&self, duration: Duration) -> Result<(), DhcpError> {
-        tokio::select! {
-            _ = sleep(duration) => Ok(()),
-            msg = self.ipc.recv() => match msg {
-                Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { .. })) => Ok(()),
-                Ok(Some(DhcpClientParentToWorkerMsg::LeaseRejected { reason })) => {
-                    warn!(
-                        "[dhcp-client-worker] Parent rejected WAN lease ({}); restarting discovery",
-                        reason
-                    );
-                    Err(DhcpError::Protocol(format!(
-                        "Parent rejected WAN lease: {}",
-                        reason
-                    )))
-                }
-                Ok(None) | Err(_) => {
-                    info!("[dhcp-client-worker] Parent closed IPC. Shutting down.");
-                    self.deconfigure().await;
-                    Err(DhcpError::Protocol("IPC closed by parent".to_string()))
-                }
-            },
+        let deadline = TokioInstant::now() + duration;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return Ok(()),
+                msg = self.ipc.recv() => match msg {
+                    Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { .. })) => continue,
+                    Ok(Some(DhcpClientParentToWorkerMsg::LeaseRejected { reason })) => {
+                        warn!(
+                            "[dhcp-client-worker] Parent rejected WAN lease ({}); restarting discovery",
+                            reason
+                        );
+                        return Err(DhcpError::Protocol(format!(
+                            "Parent rejected WAN lease: {}",
+                            reason
+                        )));
+                    }
+                    Ok(None) | Err(_) => {
+                        info!("[dhcp-client-worker] Parent closed IPC. Shutting down.");
+                        self.deconfigure().await;
+                        return Err(DhcpError::Protocol("IPC closed by parent".to_string()));
+                    }
+                },
+            }
         }
     }
 
@@ -301,6 +307,7 @@ impl DhcpClientInternal {
     ) -> Result<DhcpAck, DhcpError> {
         let renew_xid = rand::random::<u32>();
         let mut renew_sent: Option<Instant> = None;
+        let mut was_rebinding = false;
 
         loop {
             self.send_heartbeat().await;
@@ -314,12 +321,8 @@ impl DhcpClientInternal {
             let (retry_interval, _dest_ip, in_rebinding) =
                 calculate_renewal_params(current_elapsed, t2_secs, lease_secs, server_ip);
 
-            let should_send = match renew_sent {
-                None => true,
-                Some(t) => t.elapsed().as_secs() as u32 >= retry_interval,
-            };
-
-            if should_send {
+            if should_send_renewal(renew_sent, retry_interval, was_rebinding, in_rebinding) {
+                was_rebinding = in_rebinding;
                 let target_server_ip = if in_rebinding {
                     debug!("[dhcp-client] REBINDING: broadcasting DHCPREQUEST...");
                     None
@@ -604,6 +607,21 @@ fn get_jittered_duration(base_secs: u32) -> std::time::Duration {
     let jitter = (rand::random::<f64>() * 2.0) - 1.0;
     let secs = (base_secs as f64 + jitter).max(1.0);
     std::time::Duration::from_secs_f64(secs)
+}
+
+fn should_send_renewal(
+    renew_sent: Option<Instant>,
+    retry_interval: u32,
+    was_rebinding: bool,
+    in_rebinding: bool,
+) -> bool {
+    if in_rebinding && !was_rebinding {
+        return true;
+    }
+    match renew_sent {
+        None => true,
+        Some(t) => t.elapsed().as_secs() as u32 >= retry_interval,
+    }
 }
 
 fn calculate_renewal_params(
@@ -1466,6 +1484,75 @@ mod tests {
             matches!(err, DhcpError::Protocol(ref msg) if msg.contains("invalid gateway")),
             "unexpected error: {:?}",
             err
+        );
+    }
+
+    #[test]
+    fn test_should_send_renewal_fires_immediately_on_t2_rebinding_transition() {
+        let just_sent = Some(Instant::now());
+        // Still in RENEWING shortly after sending: do not resend yet
+        assert!(!should_send_renewal(just_sent, 60, false, false));
+        // Transition from RENEWING -> REBINDING at T2: MUST broadcast immediately
+        assert!(should_send_renewal(just_sent, 60, false, true));
+        // Already in REBINDING shortly after sending: wait for retry_interval
+        assert!(!should_send_renewal(just_sent, 60, true, true));
+    }
+
+    #[tokio::test]
+    async fn test_wait_bound_interval_ignores_stray_packets_until_deadline() {
+        let (parent_ipc, child_fd) =
+            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+        let client = DhcpClientInternal {
+            mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
+            ipc: child_ipc,
+        };
+
+        // Flood stray RawPacket frames; wait_bound_interval must NOT return early
+        for _ in 0..5 {
+            parent_ipc
+                .send(&DhcpClientParentToWorkerMsg::RawPacket {
+                    frame: vec![0u8; 64],
+                })
+                .await
+                .unwrap();
+        }
+        let start = Instant::now();
+        client
+            .wait_bound_interval(Duration::from_millis(80))
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(70),
+            "wait_bound_interval returned early on stray RawPacket ({:?})",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wait_restart_delay_bounded_under_raw_packets() {
+        let (parent_ipc, child_fd) =
+            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+        let client = DhcpClientInternal {
+            mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
+            ipc: child_ipc,
+        };
+
+        parent_ipc
+            .send(&DhcpClientParentToWorkerMsg::RawPacket {
+                frame: vec![0u8; 64],
+            })
+            .await
+            .unwrap();
+        let start = Instant::now();
+        assert!(client.wait_restart_delay(Duration::from_millis(80)).await);
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "wait_restart_delay must not double-sleep on RawPacket ({:?})",
+            start.elapsed()
         );
     }
 }

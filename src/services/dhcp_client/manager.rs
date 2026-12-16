@@ -178,12 +178,10 @@ async fn handle_send_discover(raw_sock: &RawPacketSocket, wan_mac: MacAddr, xid:
     }
 }
 
-async fn send_unicast_renew_udp(
+fn bind_unicast_renew_udp(
     wan_interface: &str,
     ciaddr: Ipv4Addr,
-    server_ip: Ipv4Addr,
-    payload: &[u8],
-) -> Result<(), std::io::Error> {
+) -> Result<TokioUdpSocket, std::io::Error> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
@@ -193,23 +191,65 @@ async fn send_unicast_renew_udp(
     let bind_addr = SocketAddr::new(IpAddr::V4(ciaddr), CLIENT_PORT);
     sock.bind(&bind_addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
-    let udp = TokioUdpSocket::from_std(std_sock)?;
+    TokioUdpSocket::from_std(std_sock)
+}
+
+async fn send_unicast_renew_udp(
+    renew_udp_sock: &mut Option<(Ipv4Addr, TokioUdpSocket)>,
+    wan_interface: &str,
+    ciaddr: Ipv4Addr,
+    server_ip: Ipv4Addr,
+    payload: &[u8],
+) -> Result<(), std::io::Error> {
+    if renew_udp_sock
+        .as_ref()
+        .is_none_or(|(bound_ip, _)| *bound_ip != ciaddr)
+    {
+        // Drop any old socket before rebinding UDP/68 to the new leased IP
+        *renew_udp_sock = None;
+        let udp = bind_unicast_renew_udp(wan_interface, ciaddr)?;
+        *renew_udp_sock = Some((ciaddr, udp));
+    }
+    let Some((_, udp)) = renew_udp_sock.as_ref() else {
+        return Err(std::io::Error::other("missing renewal UDP socket"));
+    };
+    // Drain any buffered unicast replies (already received via AF_PACKET) so the
+    // persistent UDP/68 socket keeps the port open without emitting ICMP Port Unreachable.
+    let mut discard = [0u8; 64];
+    for _ in 0..16 {
+        if udp.try_recv(&mut discard).is_err() {
+            break;
+        }
+    }
     let dest = SocketAddr::new(IpAddr::V4(server_ip), dhcproto::v4::SERVER_PORT);
-    udp.send_to(payload, dest).await?;
+    if let Err(e) = udp.send_to(payload, dest).await {
+        *renew_udp_sock = None;
+        return Err(e);
+    }
     Ok(())
 }
 
-async fn handle_send_request(
-    raw_sock: &RawPacketSocket,
-    wan_interface: &str,
-    wan_mac: MacAddr,
+struct DhcpRequestParams {
     xid: u32,
     requested_ip: Ipv4Addr,
     server_ip: Option<Ipv4Addr>,
     ciaddr: Ipv4Addr,
+}
+
+async fn handle_send_request(
+    raw_sock: &RawPacketSocket,
+    renew_udp_sock: &mut Option<(Ipv4Addr, TokioUdpSocket)>,
+    wan_interface: &str,
+    wan_mac: MacAddr,
+    req: DhcpRequestParams,
 ) {
-    let request =
-        super::worker::build_request_message(wan_mac, xid, requested_ip, server_ip, ciaddr);
+    let request = super::worker::build_request_message(
+        wan_mac,
+        req.xid,
+        req.requested_ip,
+        req.server_ip,
+        req.ciaddr,
+    );
     let mut payload = Vec::new();
     if let Err(e) = request.encode(&mut Encoder::new(&mut payload)) {
         error!("[dhcp-client-parent] Failed to encode DHCPREQUEST: {}", e);
@@ -218,30 +258,33 @@ async fn handle_send_request(
 
     // RFC 2131 §4.3.2: In RENEWING (ciaddr set and server IP known), send via kernel
     // unicast UDP so ARP/routing resolves the L2 next-hop MAC (supports L3 relays).
-    if !ciaddr.is_unspecified()
-        && let Some(srv_ip) = server_ip
+    if !req.ciaddr.is_unspecified()
+        && let Some(srv_ip) = req.server_ip
     {
-        match send_unicast_renew_udp(wan_interface, ciaddr, srv_ip, &payload).await {
+        match send_unicast_renew_udp(renew_udp_sock, wan_interface, req.ciaddr, srv_ip, &payload)
+            .await
+        {
             Ok(()) => return,
             Err(e) => {
                 debug!(
-                    "[dhcp-client-parent] Unicast UDP renewal to {} failed ({}); falling back to raw frame",
+                    "[dhcp-client-parent] Unicast UDP renewal to {} failed ({}); falling back to broadcast raw frame",
                     srv_ip, e
                 );
             }
         }
     }
 
-    let (src_ip, dest_ip) = if ciaddr.is_unspecified() {
-        (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST)
+    // Raw L2-broadcast fallback must pair with L3 broadcast (never L2 broadcast + L3 unicast).
+    let src_ip = if req.ciaddr.is_unspecified() {
+        Ipv4Addr::UNSPECIFIED
     } else {
-        (ciaddr, server_ip.unwrap_or(Ipv4Addr::BROADCAST))
+        req.ciaddr
     };
     match build_raw_packet(
         wan_mac,
         MacAddr::broadcast(),
         src_ip,
-        dest_ip,
+        Ipv4Addr::BROADCAST,
         dhcproto::v4::CLIENT_PORT,
         dhcproto::v4::SERVER_PORT,
         &payload,
@@ -297,12 +340,11 @@ async fn handle_client_ipc_msg(
     msg: DhcpClientToParentMsg,
     ipc: &IpcEndpoint<DhcpClientToParentMsg>,
     raw_sock: &RawPacketSocket,
+    renew_udp_sock: &mut Option<(Ipv4Addr, TokioUdpSocket)>,
     wan_mac: MacAddr,
-    wan_interface: &str,
-    lease_tx: &WanLeaseSender,
-    heartbeat_tx: Option<&HeartbeatSender>,
+    params: &DhcpClientMonitorParams,
 ) {
-    send_service_heartbeat(heartbeat_tx, MonitoredService::DhcpClient);
+    send_service_heartbeat(params.heartbeat_tx.as_ref(), MonitoredService::DhcpClient);
     match msg {
         DhcpClientToParentMsg::SendDiscover { xid } => {
             handle_send_discover(raw_sock, wan_mac, xid).await;
@@ -315,12 +357,15 @@ async fn handle_client_ipc_msg(
         } => {
             handle_send_request(
                 raw_sock,
-                wan_interface,
+                renew_udp_sock,
+                &params.wan_interface,
                 wan_mac,
-                xid,
-                requested_ip,
-                server_ip,
-                ciaddr,
+                DhcpRequestParams {
+                    xid,
+                    requested_ip,
+                    server_ip,
+                    ciaddr,
+                },
             )
             .await;
         }
@@ -332,8 +377,8 @@ async fn handle_client_ipc_msg(
         } => {
             handle_apply_wan_lease_ipc(
                 ipc,
-                lease_tx,
-                wan_interface,
+                &params.lease_tx,
+                &params.wan_interface,
                 ip_address,
                 prefix_len,
                 gateway,
@@ -343,7 +388,8 @@ async fn handle_client_ipc_msg(
         }
         DhcpClientToParentMsg::Heartbeat => {}
         DhcpClientToParentMsg::ClearWanLease => {
-            clear_parent_lease(lease_tx, wan_interface).await;
+            *renew_udp_sock = None;
+            clear_parent_lease(&params.lease_tx, &params.wan_interface).await;
         }
     }
 }
@@ -386,21 +432,13 @@ async fn handle_client_ipc_event(
     ipc_msg: std::io::Result<Option<DhcpClientToParentMsg>>,
     ipc: &IpcEndpoint<DhcpClientToParentMsg>,
     raw_sock: &RawPacketSocket,
+    renew_udp_sock: &mut Option<(Ipv4Addr, TokioUdpSocket)>,
     wan_mac: MacAddr,
     params: &DhcpClientMonitorParams,
 ) -> bool {
     match ipc_msg {
         Ok(Some(msg)) => {
-            handle_client_ipc_msg(
-                msg,
-                ipc,
-                raw_sock,
-                wan_mac,
-                &params.wan_interface,
-                &params.lease_tx,
-                params.heartbeat_tx.as_ref(),
-            )
-            .await;
+            handle_client_ipc_msg(msg, ipc, raw_sock, renew_udp_sock, wan_mac, params).await;
             true
         }
         Ok(None) => {
@@ -437,6 +475,7 @@ async fn run_parent_dhcp_monitor(
 
     let mut raw_buf = [0u8; 2048];
     let mut raw_recv_backoff = RawSocketErrorBackoff::new();
+    let mut renew_udp_sock: Option<(Ipv4Addr, TokioUdpSocket)> = None;
     while !*params.shutdown_rx.borrow() {
         let raw_recv_enabled = !raw_recv_backoff.is_paused();
         let raw_backoff_deadline = raw_recv_backoff.deadline();
@@ -451,7 +490,7 @@ async fn run_parent_dhcp_monitor(
                 }
             }
             ipc_msg = ipc.recv() => {
-                if !handle_client_ipc_event(ipc_msg, &ipc, &raw_sock, wan_mac, &params).await {
+                if !handle_client_ipc_event(ipc_msg, &ipc, &raw_sock, &mut renew_udp_sock, wan_mac, &params).await {
                     break;
                 }
             }
