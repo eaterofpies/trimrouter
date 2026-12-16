@@ -10,9 +10,7 @@ use crate::services::ipc::{
 };
 use crate::services::observability::{DnsStatsSender, null_dns_stats_sender};
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
-use crate::services::utils::{
-    DNS_PORT, WanLeaseReceiver, is_valid_upstream_resolver, terminate_worker,
-};
+use crate::services::utils::{DNS_PORT, WanLeaseReceiver, is_valid_upstream_resolver};
 use log::{error, info, warn};
 use std::collections::HashMap;
 use std::io::Error as IoError;
@@ -320,7 +318,6 @@ async fn run_parent_dns_monitor(
     );
 
     let Some(mut last_dns_servers) = sync_initial_dns_worker_state(&ipc, &mut params).await else {
-        terminate_worker(params.child_pid).await;
         return;
     };
 
@@ -356,7 +353,6 @@ async fn run_parent_dns_monitor(
     drop(outbound_tx);
     drop(relay);
     writer_handle.abort();
-    terminate_worker(params.child_pid).await;
 }
 
 fn validate_upstream_target(server: Ipv4Addr, active_servers: &[Ipv4Addr]) -> Result<(), String> {

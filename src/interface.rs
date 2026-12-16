@@ -316,9 +316,22 @@ async fn handle_netlink_payload(
     }
 }
 
+async fn stop_all_managed_interfaces(
+    interfaces: &mut [ManagedInterface],
+    heartbeat_tx: Option<&HeartbeatSender>,
+) {
+    for iface in interfaces {
+        if iface.active_index.is_some() {
+            iface.stop_services(heartbeat_tx).await;
+            iface.active_index = None;
+        }
+    }
+}
+
 pub async fn monitor_interfaces(
     mut interfaces: Vec<ManagedInterface>,
     heartbeat_tx: Option<HeartbeatSender>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     send_service_heartbeat(heartbeat_tx.as_ref(), MonitoredService::InterfaceMonitor);
 
@@ -333,7 +346,7 @@ pub async fn monitor_interfaces(
                 return;
             }
         };
-    tokio::spawn(connection);
+    let conn_handle = tokio::spawn(connection);
 
     let mut link_states = initial_link_scan(&handle).await;
     let mut detected_indices = HashSet::new();
@@ -344,8 +357,9 @@ pub async fn monitor_interfaces(
     )
     .await;
 
-    loop {
+    while !*shutdown_rx.borrow() {
         tokio::select! {
+            _ = shutdown_rx.changed() => break,
             _ = sleep(INTERFACE_HEARTBEAT_INTERVAL) => {
                 send_service_heartbeat(heartbeat_tx.as_ref(), MonitoredService::InterfaceMonitor);
                 poll_interface_carrier_states(&interfaces, &mut link_states);
@@ -364,6 +378,9 @@ pub async fn monitor_interfaces(
             }
         }
     }
+
+    conn_handle.abort();
+    stop_all_managed_interfaces(&mut interfaces, heartbeat_tx.as_ref()).await;
 }
 
 /// Helper function to parse link attributes from a LinkMessage.

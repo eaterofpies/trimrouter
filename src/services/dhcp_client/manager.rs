@@ -7,7 +7,7 @@ use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{
     CleanOption, RawPacketSocket, RawSocketErrorBackoff, WanLease, WanLeaseSender,
     get_interface_mac, is_valid_upstream_resolver, mask_to_prefix_len, prefix_len_to_mask,
-    setup_worker_sockets, terminate_worker,
+    setup_worker_sockets,
 };
 use dhcproto::v4::CLIENT_PORT;
 use dhcproto::{Encodable, Encoder};
@@ -106,23 +106,20 @@ async fn clear_parent_lease(lease_tx: &WanLeaseSender, wan_interface: &str) {
     }
 }
 
-fn start_parent_supervisor_task(
-    parent_ipc: IpcEndpoint<DhcpClientToParentMsg>,
-    raw_sock: RawPacketSocket,
+struct DhcpClientMonitorParams {
     child_pid: u32,
     wan_interface: String,
     lease_tx: WanLeaseSender,
     heartbeat_tx: Option<HeartbeatSender>,
-) -> Result<JoinHandle<()>, ServiceError> {
-    let handle = tokio::spawn(run_parent_dhcp_monitor(
-        parent_ipc,
-        raw_sock,
-        child_pid,
-        wan_interface,
-        lease_tx,
-        heartbeat_tx,
-    ));
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+}
 
+fn start_parent_supervisor_task(
+    parent_ipc: IpcEndpoint<DhcpClientToParentMsg>,
+    raw_sock: RawPacketSocket,
+    params: DhcpClientMonitorParams,
+) -> Result<JoinHandle<()>, ServiceError> {
+    let handle = tokio::spawn(run_parent_dhcp_monitor(parent_ipc, raw_sock, params));
     Ok(handle)
 }
 
@@ -333,63 +330,85 @@ async fn forward_raw_client_read(
     true
 }
 
+async fn sleep_optional_backoff(deadline: Option<tokio::time::Instant>) {
+    if let Some(until) = deadline {
+        tokio::time::sleep_until(until).await;
+    }
+}
+
+async fn handle_client_ipc_event(
+    ipc_msg: std::io::Result<Option<DhcpClientToParentMsg>>,
+    raw_sock: &RawPacketSocket,
+    wan_mac: MacAddr,
+    params: &DhcpClientMonitorParams,
+) -> bool {
+    match ipc_msg {
+        Ok(Some(msg)) => {
+            handle_client_ipc_msg(
+                msg,
+                raw_sock,
+                wan_mac,
+                &params.wan_interface,
+                &params.lease_tx,
+                params.heartbeat_tx.as_ref(),
+            )
+            .await;
+            true
+        }
+        Ok(None) => {
+            info!("[dhcp-client-parent] Worker IPC socket closed.");
+            false
+        }
+        Err(e) => {
+            error!("[dhcp-client-parent] IPC recv error: {}", e);
+            false
+        }
+    }
+}
+
 async fn run_parent_dhcp_monitor(
     ipc: IpcEndpoint<DhcpClientToParentMsg>,
     raw_sock: RawPacketSocket,
-    child_pid: u32,
-    wan_interface: String,
-    lease_tx: WanLeaseSender,
-    heartbeat_tx: Option<HeartbeatSender>,
+    mut params: DhcpClientMonitorParams,
 ) {
     info!(
         "[dhcp-client-parent] Supervising DHCP client worker (PID {})",
-        child_pid
+        params.child_pid
     );
-    let Ok(wan_mac) = get_interface_mac(&wan_interface).await.inspect_err(|e| {
-        error!(
-            "[dhcp-client-parent] Failed to get WAN interface MAC: {}",
-            e
-        );
-    }) else {
-        terminate_worker(child_pid).await;
+    let Ok(wan_mac) = get_interface_mac(&params.wan_interface)
+        .await
+        .inspect_err(|e| {
+            error!(
+                "[dhcp-client-parent] Failed to get WAN interface MAC: {}",
+                e
+            );
+        })
+    else {
         return;
     };
 
     let mut raw_buf = [0u8; 2048];
     let mut raw_recv_backoff = RawSocketErrorBackoff::new();
-    loop {
+    while !*params.shutdown_rx.borrow() {
         let raw_recv_enabled = !raw_recv_backoff.is_paused();
         let raw_backoff_deadline = raw_recv_backoff.deadline();
         tokio::select! {
-            _ = async {
-                if let Some(deadline) = raw_backoff_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if raw_backoff_deadline.is_some() => raw_recv_backoff.clear_deadline(),
+            _ = params.shutdown_rx.changed() => break,
+            _ = sleep_optional_backoff(raw_backoff_deadline), if raw_backoff_deadline.is_some() => {
+                raw_recv_backoff.clear_deadline();
+            }
             read_res = raw_sock.recv(&mut raw_buf), if raw_recv_enabled => {
                 if !forward_raw_client_read(read_res, &raw_buf, &ipc, &mut raw_recv_backoff).await {
                     break;
                 }
             }
-            ipc_msg = ipc.recv() => match ipc_msg {
-                Ok(Some(msg)) => {
-                    handle_client_ipc_msg(
-                        msg, &raw_sock, wan_mac, &wan_interface, &lease_tx, heartbeat_tx.as_ref(),
-                    ).await;
-                }
-                Ok(None) => {
-                    info!("[dhcp-client-parent] Worker IPC socket closed.");
-                    break;
-                }
-                Err(e) => {
-                    error!("[dhcp-client-parent] IPC recv error: {}", e);
+            ipc_msg = ipc.recv() => {
+                if !handle_client_ipc_event(ipc_msg, &raw_sock, wan_mac, &params).await {
                     break;
                 }
             }
         }
     }
-
-    terminate_worker(child_pid).await;
 }
 
 fn setup_dhcp_client_attempt(
@@ -421,14 +440,17 @@ impl Service for DhcpClient {
 
         self.state.start_supervised(
             move || setup_dhcp_client_attempt(&wan_interface_setup),
-            move |(parent_ipc, raw_sock), child_pid, _shutdown_rx| {
+            move |(parent_ipc, raw_sock), child_pid, shutdown_rx| {
                 start_parent_supervisor_task(
                     parent_ipc,
                     raw_sock,
-                    child_pid,
-                    wan_interface.clone(),
-                    lease_tx.clone(),
-                    heartbeat_tx.clone(),
+                    DhcpClientMonitorParams {
+                        child_pid,
+                        wan_interface: wan_interface.clone(),
+                        lease_tx: lease_tx.clone(),
+                        heartbeat_tx: heartbeat_tx.clone(),
+                        shutdown_rx,
+                    },
                 )
             },
         )

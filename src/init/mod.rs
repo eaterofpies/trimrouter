@@ -53,19 +53,19 @@ pub async fn run_as_init(sys: Arc<RealSystem>) {
     let watchdog_handle = start_system_services(
         sys.clone(),
         shutdown_flag.clone(),
-        shutdown_rx,
+        shutdown_rx.clone(),
         shutdown_source_tx,
         config.watchdog,
         heartbeat_rx,
         watchdog_active_tx,
     );
 
-    let mut dns_forwarder = configure_networking_and_services(
+    let (mut dns_forwarder, iface_monitor_handle) = configure_networking_and_services(
         sys.clone(),
         config,
         heartbeat_tx,
         watchdog_active_rx,
-        shutdown_flag.clone(),
+        shutdown_rx,
     )
     .await;
 
@@ -74,6 +74,14 @@ pub async fn run_as_init(sys: Arc<RealSystem>) {
     let _ = shutdown_tx.send(true);
 
     info!("[init] Stopping services...");
+    match tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, iface_monitor_handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!(
+            "[init] Interface monitor task failed during shutdown: {}",
+            e
+        ),
+        Err(_) => warn!("[init] Timed out waiting for interface services to stop"),
+    }
     match tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, dns_forwarder.stop()).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => error!("[init] Failed to stop DNS forwarder: {}", e),
@@ -288,8 +296,8 @@ async fn configure_networking_and_services(
     config: RouterConfig,
     heartbeat_tx: HeartbeatSender,
     watchdog_active_rx: WatchdogActiveReceiver,
-    _shutdown_flag: Arc<AtomicBool>,
-) -> services::DnsForwarder {
+    shutdown_rx: watch::Receiver<bool>,
+) -> (services::DnsForwarder, tokio::task::JoinHandle<()>) {
     setup_loopback_and_firewall(sys.as_ref(), &config).await;
 
     let (lease_tx, lease_rx) = tokio::sync::watch::channel(services::WanLease::default());
@@ -328,13 +336,14 @@ async fn configure_networking_and_services(
         dhcp_leases_tx,
         sntp_status_tx,
     );
-    tokio::spawn(interface::monitor_interfaces(
+    let iface_monitor_handle = tokio::spawn(interface::monitor_interfaces(
         managed_ifaces,
         Some(heartbeat_tx),
+        shutdown_rx,
     ));
 
     info!("[init] System startup completed successfully. Entering main event loop.");
-    dns_forwarder
+    (dns_forwarder, iface_monitor_handle)
 }
 
 async fn setup_loopback_and_firewall(sys: &RealSystem, config: &RouterConfig) {

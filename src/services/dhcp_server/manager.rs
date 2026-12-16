@@ -10,7 +10,7 @@ use crate::services::observability::DhcpLeasesSender;
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{
     ROUTER_HOSTNAME, RawPacketSocket, RawSocketErrorBackoff, get_interface_mac, sanitize_hostname,
-    setup_worker_sockets, terminate_worker,
+    setup_worker_sockets,
 };
 use dhcproto::v4::{MessageType, SERVER_PORT};
 use futures_util::StreamExt;
@@ -650,13 +650,12 @@ async fn run_parent_dhcp_server_monitor(
             );
         })
     else {
-        terminate_worker(params.child_pid).await;
         return;
     };
-    tokio::spawn(connection);
+    let conn_handle = tokio::spawn(connection);
 
     let Some(rt) = init_dhcp_server_monitor(&ipc, &params, &handle).await else {
-        terminate_worker(params.child_pid).await;
+        conn_handle.abort();
         return;
     };
     info!(
@@ -686,7 +685,7 @@ async fn run_parent_dhcp_server_monitor(
         }
     }
 
-    terminate_worker(params.child_pid).await;
+    conn_handle.abort();
 }
 
 fn parse_neighbour_message(

@@ -71,7 +71,9 @@ impl ServiceController {
     }
 
     pub fn is_running(&self) -> bool {
-        self.task_handle.is_some()
+        self.task_handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
     }
 
     pub fn start<F, Fut>(&mut self, spawn_fn: F) -> Result<(), ServiceError>
@@ -128,6 +130,56 @@ impl ExternalWorker {
         self.child_pid.load(Ordering::SeqCst)
     }
 
+    async fn spawn_worker_for_attempt<S, T>(
+        service_name: &'static str,
+        child_pid_atomic: &AtomicU32,
+        setup_attempt: &mut S,
+        shutdown_rx: &Receiver<bool>,
+    ) -> Option<(T, u32)>
+    where
+        S: FnMut() -> Result<(crate::cli::WorkerService, T), ServiceError>,
+    {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+        let (worker_service, endpoint) = match setup_attempt() {
+            Ok(res) => res,
+            Err(e) => {
+                error!("[{}-parent] Setup attempt failed: {:?}", service_name, e);
+                return None;
+            }
+        };
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+
+        let args = worker_service.to_args();
+        let arg_strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let child_fds = worker_service.child_fds();
+
+        let child = match Self::spawn_and_track_process(
+            service_name,
+            child_pid_atomic,
+            &arg_strs,
+            &child_fds,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                error!("[{}-parent] Spawn failed: {:?}", service_name, e);
+                return None;
+            }
+        };
+        drop(worker_service);
+
+        let child_pid = child.id();
+        if *shutdown_rx.borrow() {
+            clear_tracked_pid(child_pid_atomic, child_pid);
+            utils::terminate_worker(child_pid).await;
+            return None;
+        }
+        Some((endpoint, child_pid))
+    }
+
     async fn attempt_supervised_run<S, M, T>(
         service_name: &'static str,
         child_pid_atomic: Arc<AtomicU32>,
@@ -139,41 +191,17 @@ impl ExternalWorker {
         S: FnMut() -> Result<(crate::cli::WorkerService, T), ServiceError>,
         M: FnMut(T, u32, Receiver<bool>) -> Result<JoinHandle<()>, ServiceError>,
     {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-
-        let (worker_service, endpoint) = match setup_attempt() {
-            Ok(res) => res,
-            Err(e) => {
-                error!("[{}-parent] Setup attempt failed: {:?}", service_name, e);
-                return;
-            }
-        };
-
-        if *shutdown_rx.borrow() {
-            return;
-        }
-
-        let args = worker_service.to_args();
-        let arg_strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let child_fds = worker_service.child_fds();
-
-        let child = match Self::spawn_and_track_process(
+        let Some((endpoint, child_pid)) = Self::spawn_worker_for_attempt(
             service_name,
             &child_pid_atomic,
-            &arg_strs,
-            &child_fds,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                error!("[{}-parent] Spawn failed: {:?}", service_name, e);
-                return;
-            }
+            setup_attempt,
+            shutdown_rx,
+        )
+        .await
+        else {
+            return;
         };
-        drop(worker_service);
 
-        let child_pid = child.id();
         let monitor_handle = match run_monitor(endpoint, child_pid, shutdown_rx.clone()) {
             Ok(h) => h,
             Err(e) => {
@@ -188,8 +216,14 @@ impl ExternalWorker {
         };
 
         let spawn_time = Instant::now();
-        let _ = monitor_handle.await;
+        if let Err(e) = monitor_handle.await {
+            error!(
+                "[{}-parent] Monitor task exited abnormally (PID {}): {:?}",
+                service_name, child_pid, e
+            );
+        }
         clear_tracked_pid(&child_pid_atomic, child_pid);
+        utils::terminate_worker(child_pid).await;
         if spawn_time.elapsed() >= Duration::from_secs(60) {
             *attempt = 0;
         }
@@ -235,17 +269,14 @@ impl ExternalWorker {
     }
 
     pub(crate) async fn stop(&mut self) -> Result<(), ServiceError> {
-        self.controller.signal_shutdown();
-
-        let child_pid = self.child_pid.swap(0, Ordering::SeqCst);
+        let child_pid = self.child_pid.load(Ordering::SeqCst);
         if child_pid != 0 {
             info!(
                 "[{}-parent] Stopping worker process PID {}",
                 self.service_name, child_pid
             );
-            utils::terminate_worker(child_pid).await;
         }
-
+        self.controller.signal_shutdown();
         self.controller.stop().await
     }
 

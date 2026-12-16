@@ -22,7 +22,6 @@ use crate::services::ipc::{
     create_ipc_channel,
 };
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
-use crate::services::utils::terminate_worker;
 use futures_util::future::pending;
 use log::{debug, error, info, warn};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -272,8 +271,6 @@ async fn run_parent_observability_monitor(
     let mut cpu_sampler = CpuUsageSampler::new();
 
     if !sync_initial_observability_state(&ipc, &params, &mut cpu_sampler).await {
-        drop(ipc);
-        terminate_worker(params.child_pid).await;
         return;
     }
 
@@ -308,7 +305,6 @@ async fn run_parent_observability_monitor(
     }
 
     drop(ipc);
-    terminate_worker(params.child_pid).await;
     info!("[observability] Observability service stopped.");
 }
 
