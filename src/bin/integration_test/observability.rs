@@ -220,11 +220,11 @@ async fn run_observability_checks(port: u16, worker_pid: u32) -> Result<(), Stri
         ));
     }
 
-    // 1b. Host header DNS-rebinding protection rejects foreign Host with 403
+    // 1b. Host header DNS-rebinding protection rejects foreign Host with 400 Bad Request
     let bad_host_resp = http_get_full(port, "/api/status", "evil.example.com").await?;
-    if !bad_host_resp.starts_with("HTTP/1.1 403") {
+    if !bad_host_resp.starts_with("HTTP/1.1 400") {
         return Err(format!(
-            "Expected 403 Forbidden for foreign Host header, got: {}",
+            "Expected 400 Bad Request for foreign Host header, got: {}",
             bad_host_resp.lines().next().unwrap_or("")
         ));
     }

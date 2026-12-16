@@ -320,10 +320,11 @@ async fn run_core_service_tests(
     }
 }
 
-async fn run_post_service_tests(lease_rx: WanLeaseReceiver, counts: &mut SuiteCounts) {
+async fn run_post_service_tests(counts: &mut SuiteCounts) {
+    let (_post_lease_tx, post_lease_rx) = tokio::sync::watch::channel(WanLease::default());
     counts.record(
         "lan_static_lease",
-        lan_manager::test_lan_static_lease(lease_rx.clone()).await,
+        lan_manager::test_lan_static_lease(post_lease_rx.clone()).await,
     );
 
     if let Some(index) = network::get_interface_index("wan").await
@@ -343,7 +344,7 @@ async fn run_post_service_tests(lease_rx: WanLeaseReceiver, counts: &mut SuiteCo
     counts.record("logging_subsystem", logging::test_logging_subsystem().await);
     counts.record(
         "observability_subsystem",
-        observability::test_observability_subsystem(lease_rx).await,
+        observability::test_observability_subsystem(post_lease_rx).await,
     );
 }
 
@@ -372,8 +373,8 @@ async fn run_integration_suite() {
 
     std::println!("[test] Running integration tests...");
     let (lease_tx, lease_rx) = tokio::sync::watch::channel(WanLease::default());
-    run_core_service_tests(lease_tx, lease_rx.clone(), &mut counts).await;
-    run_post_service_tests(lease_rx, &mut counts).await;
+    run_core_service_tests(lease_tx, lease_rx, &mut counts).await;
+    run_post_service_tests(&mut counts).await;
 
     std::println!(
         "[test] Finished. Passed: {}, Failed: {}",
