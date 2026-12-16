@@ -288,7 +288,7 @@ fn extract_client_mac(dhcp: &Message) -> Option<MacAddr> {
     }
     let bytes: [u8; 6] = chaddr[..6].try_into().ok()?;
     let mac = MacAddr::from(bytes);
-    if mac.is_zero() || mac == MacAddr::broadcast() {
+    if mac.is_zero() || mac == MacAddr::broadcast() || (mac.0 & 1) != 0 {
         return None;
     }
     Some(mac)

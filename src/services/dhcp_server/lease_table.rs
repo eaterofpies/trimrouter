@@ -156,15 +156,18 @@ impl LeaseTable {
             .any(|(mac, l)| l.ip == ip && l.expiry > Instant::now() && *mac != client_mac)
     }
 
-    /// Evicts all expired leases and conflict holds, returning a list of expired hostnames.
+    /// Evicts all expired leases and conflict holds, returning a list of expired dynamic hostnames.
     pub fn evict_expired(&mut self) -> Vec<String> {
         let now = Instant::now();
         let mut expired_hostnames = Vec::new();
-        self.by_mac.retain(|_, l| {
+        let static_leases = &self.static_leases;
+        self.by_mac.retain(|mac, l| {
             if l.expiry > now {
                 true
             } else {
-                if let Some(ref h) = l.hostname {
+                if !static_leases.contains_key(mac)
+                    && let Some(ref h) = l.hostname
+                {
                     expired_hostnames.push(h.clone());
                 }
                 false
@@ -208,13 +211,14 @@ impl LeaseTable {
             if net.contains(&reserved_ip)
                 && reserved_ip != server_ip
                 && !self.is_ip_taken_by_other(reserved_ip, client_mac)
+                && !self.is_conflict_active(reserved_ip)
             {
                 self.insert(
                     client_mac,
                     ClientLease {
                         ip: reserved_ip,
                         expiry: Instant::now() + CANDIDATE_HOLD_DURATION,
-                        hostname: static_lease.hostname.clone(),
+                        hostname: None,
                     },
                 );
                 return Some(reserved_ip);
@@ -308,9 +312,10 @@ impl LeaseTable {
         })
     }
 
-    /// Records or updates an active neighbor mapping received from Netlink.
+    /// Records an active neighbor mapping received from Netlink without overwriting
+    /// an already-live DHCP lease for `mac`.
     pub fn update_from_neighbor(&mut self, mac: MacAddr, ip: Ipv4Addr) {
-        if mac == MacAddr::zero() || mac == MacAddr::broadcast() {
+        if mac == MacAddr::zero() || mac == MacAddr::broadcast() || (mac.0 & 1) != 0 {
             return;
         }
         if let Some(static_lease) = self.static_leases.get(&mac)
@@ -318,7 +323,10 @@ impl LeaseTable {
         {
             return;
         }
-        if self.get(&mac).is_some_and(|existing| existing.ip == ip) {
+        if self
+            .get(&mac)
+            .is_some_and(|existing| existing.expiry > Instant::now())
+        {
             return;
         }
         let static_hostname = self
@@ -1101,6 +1109,64 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn test_update_from_neighbor_does_not_overwrite_live_dynamic_lease() {
+        let mut table = LeaseTable::new();
+        let mac = MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55);
+        let leased_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let alt_ip = Ipv4Addr::new(192, 168, 1, 99);
+
+        table.insert(
+            mac,
+            ClientLease {
+                ip: leased_ip,
+                expiry: Instant::now() + Duration::from_secs(3600),
+                hostname: Some("laptop".to_string()),
+            },
+        );
+
+        // Neighbor blip for the same MAC at a different IP must NOT clobber the active lease
+        table.update_from_neighbor(mac, alt_ip);
+        let lease = table.get(&mac).unwrap();
+        assert_eq!(lease.ip, leased_ip);
+        assert_eq!(lease.hostname.as_deref(), Some("laptop"));
+        assert!(!table.is_ip_available(leased_ip));
+
+        // Multicast MACs are also ignored
+        let mcast_mac = MacAddr::new(0x01, 0x00, 0x5e, 0x00, 0x00, 0x01);
+        table.update_from_neighbor(mcast_mac, alt_ip);
+        assert!(table.get(&mcast_mac).is_none());
+    }
+
+    #[test]
+    fn test_static_lease_respects_conflict_hold_and_eviction_omits_static_hostname() {
+        let net: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let server_ip = Ipv4Addr::new(192, 168, 1, 1);
+        let mac = MacAddr::new(0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee);
+        let reserved_ip = Ipv4Addr::new(192, 168, 1, 50);
+
+        let mut table = LeaseTable::with_static_leases(vec![StaticLease {
+            mac,
+            ip: reserved_ip,
+            hostname: Some("nas".to_string()),
+        }]);
+
+        // Active conflict hold blocks allocate_candidate even for a static lease
+        table.record_conflict(reserved_ip, Duration::from_secs(60));
+        assert_eq!(table.allocate_candidate(mac, net, server_ip), None);
+
+        // Evicting an expired static lease must not emit a DeregisterLocalHost name
+        table.insert(
+            mac,
+            ClientLease {
+                ip: reserved_ip,
+                expiry: Instant::now() - Duration::from_secs(1),
+                hostname: Some("nas".to_string()),
+            },
+        );
+        assert!(table.evict_expired().is_empty());
     }
 
     #[tokio::test]

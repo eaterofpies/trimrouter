@@ -3,8 +3,8 @@ use crate::init::watchdog::{HeartbeatSender, MonitoredService, send_service_hear
 use crate::packet::build_raw_packet;
 use crate::services::DHCP_SERVER_SERVICE_NAME;
 use crate::services::ipc::{
-    DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg, IpcEndpoint, LocalHostEvent,
-    LocalHostSender,
+    DhcpLeaseInfo, DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg, IpcEndpoint,
+    LocalHostEvent, LocalHostSender,
 };
 use crate::services::observability::DhcpLeasesSender;
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
@@ -454,6 +454,35 @@ async fn handle_worker_packet_ipc_msg(
     }
 }
 
+const MAX_REPORTED_DHCP_LEASES: usize = 256;
+const MAX_REPORTED_HOSTNAME_LEN: usize = 63;
+
+fn sanitize_reported_leases(
+    leases: Vec<DhcpLeaseInfo>,
+    lan_net: &Ipv4Net,
+    server_ip: Ipv4Addr,
+) -> Vec<DhcpLeaseInfo> {
+    leases
+        .into_iter()
+        .filter(|l| {
+            is_valid_unicast_client_mac(l.mac) && is_valid_lan_client_ip(l.ip, lan_net, server_ip)
+        })
+        .take(MAX_REPORTED_DHCP_LEASES)
+        .map(|mut l| {
+            if let Some(ref mut h) = l.hostname
+                && h.len() > MAX_REPORTED_HOSTNAME_LEN
+            {
+                let mut cut = MAX_REPORTED_HOSTNAME_LEN;
+                while cut > 0 && !h.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                h.truncate(cut);
+            }
+            l
+        })
+        .collect()
+}
+
 async fn handle_worker_ipc_msg(
     msg: DhcpServerWorkerToParentMsg,
     params: &DhcpMonitorParams,
@@ -472,7 +501,8 @@ async fn handle_worker_ipc_msg(
     match msg {
         DhcpServerWorkerToParentMsg::Heartbeat { leases } => {
             send_service_heartbeat(params.heartbeat_tx.as_ref(), MonitoredService::LanManager);
-            let _ = params.leases_tx.send(leases);
+            let sanitized = sanitize_reported_leases(leases, lan_net, server_ip);
+            let _ = params.leases_tx.send(sanitized);
         }
         DhcpServerWorkerToParentMsg::RegisterLocalHost { name, ip } => {
             handle_register_local_host_ipc(params, lan_net, server_ip, &name, ip).await;
@@ -678,8 +708,14 @@ async fn run_parent_dhcp_server_monitor(
             ipc_msg = ipc.recv() => {
                 if !handle_server_ipc_event(ipc_msg, &params, &raw_sock, &rt).await { break; }
             }
-            Some((msg, _)) = messages.next() => {
-                if !forward_neighbor_update(&msg.payload, rt.lan_ifindex, &rt.lan_net, rt.lan_gateway_ip, &ipc).await {
+            next_msg = messages.next() => match next_msg {
+                Some((msg, _)) => {
+                    if !forward_neighbor_update(&msg.payload, rt.lan_ifindex, &rt.lan_net, rt.lan_gateway_ip, &ipc).await {
+                        break;
+                    }
+                }
+                None => {
+                    error!("[dhcp-server-parent] Netlink neighbor stream closed unexpectedly; restarting monitor.");
                     break;
                 }
             }
@@ -1144,6 +1180,53 @@ mod tests {
                 .await
                 .is_none(),
             "Parent monitor must abort startup when initial SetStaticLeases IPC send fails"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_reported_leases_filters_invalid_and_bounds_count() {
+        let lan_net: Ipv4Net = "192.168.1.1/24".parse().unwrap();
+        let server_ip = lan_net.addr();
+        let mut raw = vec![
+            // Invalid multicast MAC
+            DhcpLeaseInfo {
+                mac: MacAddr::new(0x01, 0x00, 0x5e, 0x00, 0x00, 0x01),
+                ip: Ipv4Addr::new(192, 168, 1, 20),
+                hostname: Some("bad-mac".to_string()),
+                expires_in_seconds: 60,
+                is_static: false,
+            },
+            // Invalid out-of-subnet IP
+            DhcpLeaseInfo {
+                mac: MacAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01),
+                ip: Ipv4Addr::new(10, 0, 0, 5),
+                hostname: Some("bad-ip".to_string()),
+                expires_in_seconds: 60,
+                is_static: false,
+            },
+        ];
+        for i in 0..(MAX_REPORTED_DHCP_LEASES + 20) {
+            raw.push(DhcpLeaseInfo {
+                mac: MacAddr::new(
+                    0x02,
+                    0x00,
+                    0x00,
+                    0x00,
+                    (i / 250) as u8,
+                    ((i % 250) + 1) as u8,
+                ),
+                ip: Ipv4Addr::new(192, 168, 1, ((i % 250) + 2) as u8),
+                hostname: Some("a".repeat(100)),
+                expires_in_seconds: 60,
+                is_static: false,
+            });
+        }
+        let sanitized = sanitize_reported_leases(raw, &lan_net, server_ip);
+        assert_eq!(sanitized.len(), MAX_REPORTED_DHCP_LEASES);
+        assert!(
+            sanitized
+                .iter()
+                .all(|l| l.hostname.as_deref().unwrap().len() == MAX_REPORTED_HOSTNAME_LEN)
         );
     }
 }
