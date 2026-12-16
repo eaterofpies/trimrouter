@@ -312,6 +312,10 @@ impl ExternalWorker {
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        cmd.env(
+            crate::logging::WORKER_LOG_LEVEL_ENV,
+            crate::logging::current_log_level().as_str(),
+        );
 
         let raw_fds: Vec<RawFd> = child_fds.iter().map(|fd| fd.as_raw_fd()).collect();
         // SAFETY: `pre_exec` closure is async-signal-safe (only iterates `raw_fds` and

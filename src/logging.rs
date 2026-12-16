@@ -6,7 +6,10 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 
 pub const DEFAULT_LOG_DIR: &str = "/var/log";
 pub const DEFAULT_LOG_FILE: &str = "/var/log/system.log";
@@ -14,7 +17,10 @@ pub const DEFAULT_MAX_LOG_SIZE_MB: u64 = 100;
 pub const BYTES_PER_MB: u64 = 1024 * 1024;
 pub const MIN_USABLE_LOG_SPACE: u64 = 64 * 1024; // 64 KiB
 pub const MAX_RING_BUFFER_LINES: usize = 500;
+pub const WORKER_LOG_LEVEL_ENV: &str = "TRIMROUTER_LOG_LEVEL";
 const BROADCAST_CHANNEL_CAPACITY: usize = 128;
+const LOG_WRITER_QUEUE_CAPACITY: usize = 512;
+const MAX_ROTATION_COLLISION_ATTEMPTS: u32 = 1000;
 
 pub const DIRTY_EXPIRE_CENTISECS_PATH: &str = "/proc/sys/vm/dirty_expire_centisecs";
 pub const DIRTY_EXPIRE_CENTISECS_VALUE: &str = "3000";
@@ -100,16 +106,102 @@ pub struct Logger {
 
 static GLOBAL_LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
 static ROUTER_LOGGER: RouterLogger = RouterLogger;
+static CURRENT_LOG_LEVEL: AtomicU8 = AtomicU8::new(3); // LevelFilter::Info
+
+enum WriterCmd {
+    Write(String),
+    Flush(SyncSender<()>),
+}
+
+static LOG_WRITER_TX: OnceLock<SyncSender<WriterCmd>> = OnceLock::new();
+
+fn level_filter_to_u8(level: LevelFilter) -> u8 {
+    match level {
+        LevelFilter::Off => 0,
+        LevelFilter::Error => 1,
+        LevelFilter::Warn => 2,
+        LevelFilter::Info => 3,
+        LevelFilter::Debug => 4,
+        LevelFilter::Trace => 5,
+    }
+}
+
+fn u8_to_level_filter(raw: u8) -> LevelFilter {
+    match raw {
+        0 => LevelFilter::Off,
+        1 => LevelFilter::Error,
+        2 => LevelFilter::Warn,
+        3 => LevelFilter::Info,
+        4 => LevelFilter::Debug,
+        _ => LevelFilter::Trace,
+    }
+}
+
+pub fn current_log_level() -> LevelFilter {
+    u8_to_level_filter(CURRENT_LOG_LEVEL.load(Ordering::Relaxed))
+}
+
+fn set_current_log_level(level: LevelFilter) {
+    CURRENT_LOG_LEVEL.store(level_filter_to_u8(level), Ordering::Relaxed);
+}
+
+fn parse_worker_log_level(raw: Option<&str>) -> LevelFilter {
+    raw.and_then(|s| s.trim().parse::<LevelFilter>().ok())
+        .unwrap_or(LevelFilter::Info)
+}
+
+fn start_log_writer_thread() -> &'static SyncSender<WriterCmd> {
+    LOG_WRITER_TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<WriterCmd>(LOG_WRITER_QUEUE_CAPACITY);
+        let _ = thread::Builder::new()
+            .name("log-writer".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WriterCmd::Write(line) => {
+                            std::print!("{}", line);
+                            if let Ok(mut logger) = get_logger().lock() {
+                                logger.write_to_disk(&line);
+                            }
+                        }
+                        WriterCmd::Flush(ack_tx) => {
+                            if let Ok(mut logger) = get_logger().lock() {
+                                logger.flush_active_file();
+                            }
+                            let _ = ack_tx.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn emit_formatted_line(formatted_line: String) {
+    push_to_ring_buffer_and_broadcast(&formatted_line);
+    if let Some(tx) = LOG_WRITER_TX.get() {
+        if let Err(TrySendError::Full(WriterCmd::Write(line))) =
+            tx.try_send(WriterCmd::Write(formatted_line))
+        {
+            // Never stall Tokio executor threads when disk I/O lags; fall back to console.
+            std::print!("{}", line);
+        }
+        return;
+    }
+
+    std::print!("{}", formatted_line);
+    if let Some(logger_mutex) = GLOBAL_LOGGER.get()
+        && let Ok(mut logger) = logger_mutex.lock()
+    {
+        logger.write_to_disk(&formatted_line);
+    }
+}
 
 struct RouterLogger;
 
 impl Log for RouterLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        if let Ok(logger) = get_logger().lock() {
-            metadata.level() <= logger.level
-        } else {
-            true
-        }
+        metadata.level() <= current_log_level()
     }
 
     fn log(&self, record: &Record) {
@@ -121,11 +213,7 @@ impl Log for RouterLogger {
                 &target,
                 &record.args().to_string(),
             );
-            if let Ok(mut logger) = get_logger().lock() {
-                logger.write_entry(&line);
-            } else {
-                std::print!("{}", line);
-            }
+            emit_formatted_line(line);
         }
     }
 
@@ -166,6 +254,7 @@ pub fn configure_vm_writeback() {
 }
 
 pub fn init_early_logging() {
+    set_current_log_level(LevelFilter::Info);
     let _ = log::set_logger(&ROUTER_LOGGER);
     log::set_max_level(LevelFilter::Info);
 }
@@ -177,66 +266,72 @@ pub fn init_early_logging() {
 /// workers never open `/var/log/system.log` before `chroot` or retain a writable
 /// file descriptor outside the sandbox.
 pub fn init_worker_logging() {
+    let env_level = std::env::var(WORKER_LOG_LEVEL_ENV).ok();
+    let level = parse_worker_log_level(env_level.as_deref());
+    set_current_log_level(level);
     let _ = GLOBAL_LOGGER.set({
         let mut logger = Logger::new(
             Path::new(DEFAULT_LOG_DIR),
             Path::new(DEFAULT_LOG_FILE),
             DEFAULT_MAX_LOG_SIZE_MB,
-            LevelFilter::Info,
+            level,
         );
         logger.log_disabled = true;
         Mutex::new(logger)
     });
     let _ = log::set_logger(&ROUTER_LOGGER);
-    log::set_max_level(LevelFilter::Info);
+    log::set_max_level(level);
 }
 
 pub fn init_logging(max_size_mb: u64, level: LevelFilter) {
     configure_vm_writeback();
+    set_current_log_level(level);
     if let Ok(mut logger) = get_logger().lock() {
         logger.max_size_bytes = max_size_mb.saturating_mul(BYTES_PER_MB);
         logger.level = level;
         logger.open_log_file();
     }
+    let _ = start_log_writer_thread();
     let _ = log::set_logger(&ROUTER_LOGGER);
     log::set_max_level(level);
 }
 
 pub fn log(level: Level, service: &str, message: &str) {
+    if level > current_log_level() {
+        return;
+    }
     let now = Utc::now();
     let formatted_line = format_log_line(now, level, service, message);
-    if let Ok(mut logger) = get_logger().lock() {
-        if level <= logger.level {
-            logger.write_entry(&formatted_line);
-        }
-    } else {
-        std::print!("{}", formatted_line);
-    }
+    emit_formatted_line(formatted_line);
 }
 
 pub fn log_raw(message: &str) {
     let now = Utc::now();
     let formatted_line = format_raw_line(now, message);
-    if let Ok(mut logger) = get_logger().lock() {
-        logger.write_entry(&formatted_line);
-    } else {
-        std::print!("{}", formatted_line);
+    let inferred_level = parse_line_level(&formatted_line);
+    if inferred_level > current_log_level() {
+        return;
     }
+    emit_formatted_line(formatted_line);
 }
 
 pub fn log_raw_with_level(level: Level, message: &str) {
+    if level > current_log_level() {
+        return;
+    }
     let now = Utc::now();
     let formatted_line = format_raw_line_with_explicit_level(now, Some(level), message);
-    if let Ok(mut logger) = get_logger().lock() {
-        if level <= logger.level {
-            logger.write_entry(&formatted_line);
-        }
-    } else {
-        std::print!("{}", formatted_line);
-    }
+    emit_formatted_line(formatted_line);
 }
 
 pub fn flush() {
+    if let Some(tx) = LOG_WRITER_TX.get() {
+        let (ack_tx, ack_rx) = sync_channel(1);
+        if tx.send(WriterCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+            return;
+        }
+    }
     if let Ok(mut logger) = get_logger().lock() {
         logger.flush_active_file();
     }
@@ -424,12 +519,8 @@ impl Logger {
             let _ = fs::remove_file(&self.active_log_path);
         }
 
-        if let Ok((total, _)) = get_partition_space(&self.log_dir)
-            && total > 0
-            && self.max_size_bytes >= total
-        {
-            // For smaller partitions (e.g. test images), cap max log size to half the partition
-            self.max_size_bytes = (total / 2).max(BYTES_PER_MB);
+        if let Ok((total, _)) = get_partition_space(&self.log_dir) {
+            self.max_size_bytes = cap_max_log_size_for_partition(self.max_size_bytes, total);
         }
 
         match OpenOptions::new()
@@ -487,7 +578,10 @@ impl Logger {
     pub fn write_entry(&mut self, formatted_line: &str) {
         std::print!("{}", formatted_line);
         push_to_ring_buffer_and_broadcast(formatted_line);
+        self.write_to_disk(formatted_line);
+    }
 
+    fn write_to_disk(&mut self, formatted_line: &str) {
         if self.log_disabled || self.log_file.is_none() {
             return;
         }
@@ -525,6 +619,25 @@ impl Logger {
         }
     }
 
+    fn unique_rotated_log_path(&self, now: DateTime<Utc>) -> PathBuf {
+        let timestamp_suffix = now.format("%Y-%m-%dT%H%M%SZ");
+        let base_path = self
+            .log_dir
+            .join(format!("system.{}.log", timestamp_suffix));
+        if !base_path.exists() && !base_path.is_symlink() {
+            return base_path;
+        }
+        for seq in 1..=MAX_ROTATION_COLLISION_ATTEMPTS {
+            let candidate = self
+                .log_dir
+                .join(format!("system.{}.{:03}.log", timestamp_suffix, seq));
+            if !candidate.exists() && !candidate.is_symlink() {
+                return candidate;
+            }
+        }
+        base_path
+    }
+
     pub fn rotate(&mut self, now: DateTime<Utc>) {
         if let Ok(free_space) = self.check_free_space()
             && free_space < self.max_size_bytes
@@ -547,9 +660,7 @@ impl Logger {
         self.flush_active_file();
         self.log_file = None;
 
-        let timestamp_suffix = now.format("%Y-%m-%dT%H%M%SZ");
-        let rotated_name = format!("system.{}.log", timestamp_suffix);
-        let rotated_path = self.log_dir.join(rotated_name);
+        let rotated_path = self.unique_rotated_log_path(now);
 
         if rotated_path.is_symlink() {
             let _ = fs::remove_file(&rotated_path);
@@ -559,9 +670,11 @@ impl Logger {
             && let Err(e) = fs::rename(&self.active_log_path, &rotated_path)
         {
             std::eprintln!(
-                "[logging] Warning: Failed to rename rotated log file: {}",
+                "[logging] Warning: Failed to rename rotated log file: {}. Disabling file logging to prevent rotation loop.",
                 e
             );
+            self.log_disabled = true;
+            return;
         }
 
         self.last_rotation_date = (now.year(), now.ordinal());
@@ -593,6 +706,13 @@ impl Logger {
             let _ = file.sync_all();
         }
     }
+}
+
+fn cap_max_log_size_for_partition(configured: u64, partition_total: u64) -> u64 {
+    if partition_total == 0 || configured < partition_total {
+        return configured;
+    }
+    (partition_total / 2).max(1)
 }
 
 fn list_rotated_log_files(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
@@ -993,5 +1113,86 @@ mod tests {
             Level::Error
         );
         assert_eq!(parse_line_level("FATAL: unstructured error"), Level::Error);
+    }
+
+    #[test]
+    fn test_cap_max_log_size_for_small_partitions() {
+        // 1 MiB partition with 100 MiB config must cap to 512 KiB (< 1 MiB)
+        assert_eq!(
+            cap_max_log_size_for_partition(100 * BYTES_PER_MB, BYTES_PER_MB),
+            BYTES_PER_MB / 2
+        );
+        // Tiny 128 KiB partition caps to 64 KiB (< 128 KiB)
+        assert_eq!(
+            cap_max_log_size_for_partition(BYTES_PER_MB, 128 * 1024),
+            64 * 1024
+        );
+        // Large partition keeps configured limit unchanged
+        assert_eq!(
+            cap_max_log_size_for_partition(100 * BYTES_PER_MB, 500 * BYTES_PER_MB),
+            100 * BYTES_PER_MB
+        );
+    }
+
+    #[test]
+    fn test_same_second_rotations_use_unique_filenames_without_overwriting() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "trimrouter_rot_collision_{}",
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let active_path = temp_dir.join("system.log");
+        let mut logger = Logger::new(&temp_dir, &active_path, 1, LevelFilter::Info)
+            .with_space_checker(|_| Ok(10 * BYTES_PER_MB));
+        logger.open_log_file();
+
+        let fixed_time = Utc::now();
+        logger.write_to_disk("[2026-10-04T12:00:00Z] [INFO] [init] batch-1\n");
+        logger.rotate(fixed_time);
+        logger.write_to_disk("[2026-10-04T12:00:00Z] [INFO] [init] batch-2\n");
+        logger.rotate(fixed_time);
+
+        let rotated = list_rotated_log_files(&temp_dir).unwrap();
+        assert_eq!(
+            rotated.len(),
+            2,
+            "Same-second rotations must produce distinct archive files"
+        );
+        let contents: Vec<String> = rotated
+            .iter()
+            .map(|(_, p)| fs::read_to_string(p).unwrap())
+            .collect();
+        assert!(contents.iter().any(|c| c.contains("batch-1")));
+        assert!(contents.iter().any(|c| c.contains("batch-2")));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_worker_log_level_and_log_raw_filtering() {
+        assert_eq!(parse_worker_log_level(Some("debug")), LevelFilter::Debug);
+        assert_eq!(parse_worker_log_level(Some("WARN")), LevelFilter::Warn);
+        assert_eq!(parse_worker_log_level(Some("invalid")), LevelFilter::Info);
+        assert_eq!(parse_worker_log_level(None), LevelFilter::Info);
+
+        let prev = current_log_level();
+        set_current_log_level(LevelFilter::Warn);
+        let unique_info = format!("filtered-raw-info-{}", rand::random::<u64>());
+        let unique_err = format!("kept-raw-error-{}", rand::random::<u64>());
+        log_raw(&format!("[test] {}", unique_info));
+        log_raw(&format!("[test] ERROR: {}", unique_err));
+        set_current_log_level(prev);
+
+        let recent = get_recent_logs(50, None);
+        assert!(
+            !recent.iter().any(|l| l.contains(&unique_info)),
+            "log_raw must filter out INFO lines when level is Warn"
+        );
+        assert!(
+            recent.iter().any(|l| l.contains(&unique_err)),
+            "log_raw must retain ERROR lines when level is Warn"
+        );
     }
 }
