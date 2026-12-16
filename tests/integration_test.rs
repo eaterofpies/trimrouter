@@ -170,6 +170,7 @@ async fn main() {
     let mut failed = 0;
     let mut suite_status = None;
     let mut host_verification_errors: Vec<String> = Vec::new();
+    let mut received_signals: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let result = tokio::time::timeout(test_timeout, async {
         loop {
@@ -226,11 +227,27 @@ async fn main() {
                         let _ = env.wan_cmd_tx.send("END_DNS_OUTAGE".to_string()).await;
                     } else if sig.ends_with("_FAILED") || sig.ends_with("_WRONG") {
                         host_verification_errors.push(sig);
+                    } else {
+                        received_signals.insert(sig);
                     }
                 }
             }
         }
     }).await;
+
+    // Drain any trailing verification signals emitted right as SUITE_PASSED was printed
+    // so late *_VERIFIED or *_FAILED events are never silently dropped.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while let Ok(Some(sig)) =
+        tokio::time::timeout_at(drain_deadline, env.verification_rx.recv()).await
+    {
+        println!("[test-env] Drained trailing verification signal: {}", sig);
+        if sig.ends_with("_FAILED") || sig.ends_with("_WRONG") {
+            host_verification_errors.push(sig);
+        } else if sig != "SIMULATE_DNS_OUTAGE" && sig != "END_DNS_OUTAGE" {
+            received_signals.insert(sig);
+        }
+    }
 
     let elapsed = start_time.elapsed();
 
@@ -253,6 +270,33 @@ async fn main() {
             host_verification_errors
         );
         std::process::exit(104);
+    }
+
+    const REQUIRED_HOST_SIGNALS: &[&str] = &[
+        "DISCOVER_SRC_IP_VERIFIED",
+        "REQUEST_SRC_IP_VERIFIED",
+        "WAN_DHCP_DONE",
+        "DHCP_RENEWAL_VERIFIED",
+        "ICMP_VERIFIED",
+        "DNS_VERIFIED",
+        "NTP_VERIFIED",
+        "FIREWALL_DROP_VERIFIED",
+        "FIREWALL_INVALID_DROP_VERIFIED",
+        "ANTI_SPOOFING_WAN_DROP_VERIFIED",
+        "LAN_DHCP_VERIFIED",
+        "LAN_DHCP_RENEWAL_VERIFIED",
+    ];
+    let missing_signals: Vec<&str> = REQUIRED_HOST_SIGNALS
+        .iter()
+        .copied()
+        .filter(|sig| !received_signals.contains(*sig))
+        .collect();
+    if !missing_signals.is_empty() {
+        println!(
+            "\ntest result: FAILED (Missing required host verification signals: {:?})\n",
+            missing_signals
+        );
+        std::process::exit(105);
     }
 
     // Verify system.log persists in FAT32 Partition 2 on the host disk image
@@ -893,6 +937,9 @@ async fn handle_spoofed_internal_wan_traffic(
 
     if packet_received {
         println!("[isp-test] ERROR: Router responded to spoofed internal packet arriving on WAN!");
+        let _ = verification_tx
+            .send("ANTI_SPOOFING_WAN_DROP_FAILED".to_string())
+            .await;
     } else {
         println!(
             "[isp-test] Verified: Kernel strict reverse path filter dropped spoofed internal packet on WAN."
@@ -1674,6 +1721,7 @@ async fn handle_lan_command(
     cmd: &str,
     client_mac: MacAddr,
     dns_test_phase: &mut i32,
+    pending_lan_renewal_xid: &mut Option<u32>,
 ) {
     if cmd == "TRIGGER_LAN_DHCP_HANDSHAKE" || cmd == "TRIGGER_LAN_DHCP_HANDSHAKE_CLIENT2" {
         println!(
@@ -1706,6 +1754,7 @@ async fn handle_lan_command(
             client_mac
         );
         let xid = rand::random::<u32>();
+        *pending_lan_renewal_xid = Some(xid);
         let renewal_payload =
             build_dhcp_renewal_lan(xid, client_mac, Ipv4Addr::new(192, 168, 1, 50));
         let renewal_pkt = packet::build_raw_packet(
@@ -1986,6 +2035,7 @@ async fn process_lan_dhcp(
     verification_tx: &tokio::sync::mpsc::Sender<String>,
     frame: &[u8],
     assigned_ips: &mut std::collections::HashMap<MacAddr, Ipv4Addr>,
+    pending_lan_renewal_xid: &mut Option<u32>,
 ) {
     if let Ok(dhcp_msg) = parse_dhcp_message(frame) {
         let xid = dhcp_msg.xid();
@@ -2035,6 +2085,22 @@ async fn process_lan_dhcp(
                 );
                 assigned_ips.insert(client_mac, acked_ip);
                 let _ = verification_tx.send("LAN_DHCP_VERIFIED".to_string()).await;
+                if *pending_lan_renewal_xid == Some(xid) {
+                    *pending_lan_renewal_xid = None;
+                    if acked_ip == Ipv4Addr::new(192, 168, 1, 50) {
+                        println!(
+                            "[lan-client] Verified LAN DHCP renewal DHCPACK for {} (xid: {}).",
+                            acked_ip, xid
+                        );
+                        let _ = verification_tx
+                            .send("LAN_DHCP_RENEWAL_VERIFIED".to_string())
+                            .await;
+                    } else {
+                        let _ = verification_tx
+                            .send("LAN_DHCP_RENEWAL_IP_WRONG".to_string())
+                            .await;
+                    }
+                }
             }
             _ => {}
         }
@@ -2051,14 +2117,29 @@ async fn run_mock_lan_client(
     let mut assigned_ips: std::collections::HashMap<MacAddr, Ipv4Addr> =
         std::collections::HashMap::new();
     let mut dns_test_phase = 0;
+    let mut pending_lan_renewal_xid: Option<u32> = None;
 
     loop {
         tokio::select! {
             Some(cmd) = cmd_rx.recv() => {
                 if cmd == "TRIGGER_LAN_DHCP_HANDSHAKE_CLIENT2" {
-                    handle_lan_command(&mut mock, &cmd, client_mac2, &mut dns_test_phase).await;
+                    handle_lan_command(
+                        &mut mock,
+                        &cmd,
+                        client_mac2,
+                        &mut dns_test_phase,
+                        &mut pending_lan_renewal_xid,
+                    )
+                    .await;
                 } else {
-                    handle_lan_command(&mut mock, &cmd, client_mac1, &mut dns_test_phase).await;
+                    handle_lan_command(
+                        &mut mock,
+                        &cmd,
+                        client_mac1,
+                        &mut dns_test_phase,
+                        &mut pending_lan_renewal_xid,
+                    )
+                    .await;
                 }
             }
             frame_res = mock.recv_frame() => {
@@ -2083,7 +2164,14 @@ async fn run_mock_lan_client(
                     process_lan_udp_dns(&mut mock, &verification_tx, &lan_pkt, &mut dns_test_phase).await;
                 }
 
-                process_lan_dhcp(&mut mock, &verification_tx, &frame, &mut assigned_ips).await;
+                process_lan_dhcp(
+                    &mut mock,
+                    &verification_tx,
+                    &frame,
+                    &mut assigned_ips,
+                    &mut pending_lan_renewal_xid,
+                )
+                .await;
             }
         }
     }

@@ -50,25 +50,16 @@ pub async fn test_dhcp_client_binding(
 pub async fn test_dhcp_renewal(lease_rx: WanLeaseReceiver) -> Result<(), String> {
     std::println!("[test] Starting DHCP Client renewal test...");
 
-    // With a lease time of 6 seconds, renewal (T1) happens at 3 seconds.
-    // Wait up to 8 seconds to allow renewal to trigger and complete.
-    let _start = std::time::Instant::now();
-    let mut renewed = false;
+    // With a 6-second lease, T1 renewal happens at 3s and an unrenewed lease expires
+    // and clears at 6s. Waiting 7.5s guarantees that the IP only remains bound if T1
+    // renewal actually succeeded (also verified by the host's DHCP_RENEWAL_VERIFIED signal).
+    tokio::time::sleep(Duration::from_millis(7500)).await;
 
-    // We can monitor stdout or check if the lease remains active.
-    // Since the mock ISP ACK will arrive, let's verify that the lease is still valid
-    // after the renewal window.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    if lease_rx.borrow().ip == Some(Ipv4Addr::new(10, 0, 2, 15)) {
-        renewed = true;
+    if lease_rx.borrow().ip != Some(Ipv4Addr::new(10, 0, 2, 15)) {
+        return Err("WAN lease expired or was cleared — T1 renewal did not succeed".to_string());
     }
 
-    if !renewed {
-        return Err("Lease was lost or not renewed".to_string());
-    }
-
-    std::println!("[test] DHCP Client renewal verified successfully.");
+    std::println!("[test] DHCP Client renewal verified past original 6s lease expiry.");
     Ok(())
 }
 
