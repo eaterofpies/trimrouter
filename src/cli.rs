@@ -1,40 +1,39 @@
 use clap::{Parser, Subcommand};
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 
-#[derive(Debug)]
-pub struct CliFd(pub OwnedFd);
+#[derive(Debug, Clone)]
+pub struct CliFd(Arc<OwnedFd>);
 
-impl Clone for CliFd {
-    fn clone(&self) -> Self {
-        Self(
-            self.0
-                .try_clone()
-                .expect("failed to duplicate file descriptor"),
-        )
+impl CliFd {
+    /// Extracts exclusive ownership of the underlying descriptor, duplicating it
+    /// via `try_clone()` only if another `CliFd` clone still holds a reference.
+    pub fn into_owned_fd(self) -> std::io::Result<OwnedFd> {
+        Arc::try_unwrap(self.0).or_else(|arc| arc.try_clone())
     }
 }
 
 impl From<OwnedFd> for CliFd {
     fn from(fd: OwnedFd) -> Self {
-        Self(fd)
+        Self(Arc::new(fd))
     }
 }
 
 impl From<std::net::UdpSocket> for CliFd {
     fn from(sock: std::net::UdpSocket) -> Self {
-        Self(sock.into())
+        Self(Arc::new(sock.into()))
     }
 }
 
 impl From<std::net::TcpListener> for CliFd {
     fn from(listener: std::net::TcpListener) -> Self {
-        Self(listener.into())
+        Self(Arc::new(listener.into()))
     }
 }
 
-impl From<CliFd> for OwnedFd {
-    fn from(cli_fd: CliFd) -> Self {
-        cli_fd.0
+impl From<std::os::unix::net::UnixStream> for CliFd {
+    fn from(stream: std::os::unix::net::UnixStream) -> Self {
+        Self(Arc::new(stream.into()))
     }
 }
 
@@ -72,7 +71,7 @@ fn parse_cli_fd(s: &str) -> Result<CliFd, String> {
         ));
     }
     // SAFETY: `dup_fd` is a newly created, open, exclusively owned descriptor (>= 3).
-    Ok(CliFd(unsafe { OwnedFd::from_raw_fd(dup_fd) }))
+    Ok(CliFd::from(unsafe { OwnedFd::from_raw_fd(dup_fd) }))
 }
 
 #[derive(Parser, Debug)]
@@ -360,10 +359,10 @@ mod tests {
         let (s5, _s6) = std::os::unix::net::UnixStream::pair().unwrap();
         let (s7, _s8) = std::os::unix::net::UnixStream::pair().unwrap();
 
-        let fd1 = CliFd(s1.into());
-        let fd2 = CliFd(s3.into());
-        let fd3 = CliFd(s5.into());
-        let fd4 = CliFd(s7.into());
+        let fd1 = CliFd::from(s1);
+        let fd2 = CliFd::from(s3);
+        let fd3 = CliFd::from(s5);
+        let fd4 = CliFd::from(s7);
 
         let raw1 = fd1.as_raw_fd().to_string();
         let raw2 = fd2.as_raw_fd().to_string();
@@ -372,7 +371,7 @@ mod tests {
 
         // SntpClient
         let (sntp_sock, _sntp_sock_peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let sntp_fd = CliFd(sntp_sock.into());
+        let sntp_fd = CliFd::from(sntp_sock);
         let sntp_raw = sntp_fd.as_raw_fd().to_string();
         let sntp = WorkerService::SntpClient {
             ipc_fd: fd1,
@@ -385,7 +384,7 @@ mod tests {
         let (dc1, _dc2) = std::os::unix::net::UnixStream::pair().unwrap();
         let dc_raw1 = dc1.as_raw_fd().to_string();
         let dhcp_cli = WorkerService::DhcpClient {
-            ipc_fd: CliFd(dc1.into()),
+            ipc_fd: CliFd::from(dc1),
             wan_interface: "wan0".to_string(),
         };
         assert_eq!(dhcp_cli.to_args(), vec![dc_raw1, "wan0".to_string()]);
@@ -395,7 +394,7 @@ mod tests {
         let (ds1, _ds2) = std::os::unix::net::UnixStream::pair().unwrap();
         let ds_raw1 = ds1.as_raw_fd().to_string();
         let dhcp_srv = WorkerService::DhcpServer {
-            ipc_fd: CliFd(ds1.into()),
+            ipc_fd: CliFd::from(ds1),
             wan_interface: "lan0".to_string(),
             lan_ip: "192.168.1.1/24".to_string(),
         };
@@ -407,7 +406,7 @@ mod tests {
 
         // DnsForwarder
         let dns = WorkerService::DnsForwarder {
-            ipc_fd: CliFd(std::os::unix::net::UnixStream::pair().unwrap().0.into()),
+            ipc_fd: CliFd::from(std::os::unix::net::UnixStream::pair().unwrap().0),
             dns_socket_fd: fd2,
             dns_tcp_listener_fd: fd4,
         };
@@ -417,7 +416,7 @@ mod tests {
 
         // Observability
         let obs = WorkerService::Observability {
-            ipc_fd: CliFd(std::os::unix::net::UnixStream::pair().unwrap().0.into()),
+            ipc_fd: CliFd::from(std::os::unix::net::UnixStream::pair().unwrap().0),
             http_listener_fd: fd3,
             lan_ip: "192.168.1.1/24".to_string(),
         };
@@ -441,16 +440,21 @@ mod tests {
     fn test_cli_fd_conversions_and_clone() {
         let (s1, _s2) = std::os::unix::net::UnixStream::pair().unwrap();
         let owned_fd: OwnedFd = s1.into();
+        let orig_raw = owned_fd.as_raw_fd();
         let cli_fd: CliFd = owned_fd.into();
 
-        // Clone
+        // Infallible Arc-backed clone shares the descriptor without panicking
         let cloned = cli_fd.clone();
-        assert_ne!(cli_fd.as_raw_fd(), cloned.as_raw_fd());
+        assert_eq!(cli_fd.as_raw_fd(), cloned.as_raw_fd());
         assert!(cli_fd.as_fd().as_raw_fd() >= 0);
 
-        // Convert back to OwnedFd
-        let back_to_owned: OwnedFd = cli_fd.into();
-        assert!(back_to_owned.as_raw_fd() >= 0);
+        // Extracting while shared duplicates the descriptor cleanly
+        let duplicated_owned = cli_fd.into_owned_fd().expect("into_owned_fd shared");
+        assert_ne!(duplicated_owned.as_raw_fd(), cloned.as_raw_fd());
+
+        // Extracting the last reference unwraps the original OwnedFd directly
+        let unwrapped_owned = cloned.into_owned_fd().expect("into_owned_fd unique");
+        assert_eq!(unwrapped_owned.as_raw_fd(), orig_raw);
 
         // From UdpSocket
         let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

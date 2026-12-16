@@ -13,6 +13,10 @@ use std::thread;
 
 /// Default receive buffer size (16 MiB) for the Netlink uevent socket to prevent drops during coldplug storms.
 const UEVENT_RCVBUF_SIZE: usize = 16 * 1024 * 1024;
+const UEVENT_RECV_BUF_SIZE: usize = 8192;
+const UEVENT_MULTICAST_GROUP: u32 = 1;
+const KERNEL_NETLINK_PID: u32 = 0;
+const MAX_ENOBUFS_DRAIN_PACKETS: usize = 4096;
 
 /// Tracks already-loaded kernel modules in user-space.
 /// While the Linux kernel handles duplicate loads safely by returning `EEXIST` (which we catch and ignore),
@@ -269,13 +273,18 @@ where
             }
         };
 
-        let loaded = get_loaded_modules().lock().unwrap();
+        let loaded = get_loaded_modules()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !loaded.contains(&stem) {
             drop(loaded);
             match loader(path) {
                 Ok(LoadModuleResult::Loaded) => {
                     info!("[init] Successfully loaded module {}", stem);
-                    get_loaded_modules().lock().unwrap().insert(stem.clone());
+                    get_loaded_modules()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(stem.clone());
                 }
                 Ok(LoadModuleResult::NoDevice) => {
                     // Hardware not present; signal caller to continue trying fallback candidates
@@ -305,7 +314,9 @@ fn load_module_with_dep_map(
     for actual_name in &candidates {
         let normalized = actual_name.replace('_', "-");
         {
-            let loaded = get_loaded_modules().lock().unwrap();
+            let loaded = get_loaded_modules()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if loaded.contains(&normalized) {
                 any_success = true;
                 continue;
@@ -615,36 +626,73 @@ fn handle_uevent(uevent: UEvent) {
     }
 }
 
+fn is_kernel_uevent_sender(sender: &SocketAddr) -> bool {
+    sender.port_number() == KERNEL_NETLINK_PID
+}
+
+fn drain_uevent_socket_nonblocking(socket: &mut Socket, buf: &mut [u8]) {
+    for _ in 0..MAX_ENOBUFS_DRAIN_PACKETS {
+        let mut slice = &mut buf[..];
+        match socket.recv_from(&mut slice, libc::MSG_DONTWAIT) {
+            Ok((n, sender)) if is_kernel_uevent_sender(&sender) => {
+                if let Ok(uevent) = UEvent::from_netlink_packet(&buf[..n]) {
+                    handle_uevent(uevent);
+                }
+            }
+            Ok(_) => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || e.raw_os_error() == Some(libc::ENOBUFS) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn configure_uevent_rcvbuf(socket: &Socket) {
+    if setsockopt(socket, sockopt::RcvBufForce, &UEVENT_RCVBUF_SIZE).is_err() {
+        let _ = setsockopt(socket, sockopt::RcvBuf, &UEVENT_RCVBUF_SIZE);
+    }
+}
+
 fn run_uevent_listener() -> Result<(), Box<dyn std::error::Error>> {
     debug!("[uevent] Creating Netlink socket...");
     let mut socket = Socket::new(NETLINK_KOBJECT_UEVENT)?;
-    let addr = SocketAddr::new(0, 1); // Group 1 is the standard multicast group for uevents
+    let addr = SocketAddr::new(KERNEL_NETLINK_PID, UEVENT_MULTICAST_GROUP);
     debug!("[uevent] Binding Netlink socket...");
     socket.bind(&addr)?;
-
-    // Increase socket receive buffer size to 16MB to avoid packet drops during coldplug storms
-    let _ = setsockopt(&socket, sockopt::RcvBuf, &UEVENT_RCVBUF_SIZE);
+    configure_uevent_rcvbuf(&socket);
 
     info!("[uevent] Netlink uevent listener started successfully.");
 
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; UEVENT_RECV_BUF_SIZE];
     loop {
         let mut slice = &mut buf[..];
-        let n = match socket.recv(&mut slice, 0) {
-            Ok(n) => n,
+        let (n, sender) = match socket.recv_from(&mut slice, 0) {
+            Ok(res) => res,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                 warn!(
-                    "[uevent] ENOBUFS: socket buffer overflow detected, rescanning hardware for missed devices..."
+                    "[uevent] ENOBUFS: socket buffer overflow detected, draining buffer and rescanning..."
                 );
+                drain_uevent_socket_nonblocking(&mut socket, &mut buf);
                 trigger_uevents();
                 continue;
             }
             Err(e) => return Err(e.into()),
         };
+        if !is_kernel_uevent_sender(&sender) {
+            warn!(
+                "[uevent] Ignoring non-kernel uevent packet from Netlink PID {}",
+                sender.port_number()
+            );
+            continue;
+        }
         match UEvent::from_netlink_packet(&buf[..n]) {
             Ok(uevent) => handle_uevent(uevent),
             Err(e) => {
-                // Malformed or non-UTF8 packets can occasionally arrive; log a warning but keep running
                 warn!("[uevent] Warning: Failed to parse uevent packet: {}", e);
             }
         }
@@ -970,5 +1018,18 @@ alias usb:v045Ep* usbnet\n\
         let fallback_ok =
             load_resolved_module_paths_with(&[generic_mod], |_| Ok(LoadModuleResult::Loaded));
         assert!(fallback_ok);
+    }
+
+    #[test]
+    fn test_is_kernel_uevent_sender_accepts_only_pid_zero() {
+        assert!(is_kernel_uevent_sender(&SocketAddr::new(
+            KERNEL_NETLINK_PID,
+            UEVENT_MULTICAST_GROUP
+        )));
+        assert!(!is_kernel_uevent_sender(&SocketAddr::new(
+            1,
+            UEVENT_MULTICAST_GROUP
+        )));
+        assert!(!is_kernel_uevent_sender(&SocketAddr::new(4242, 0)));
     }
 }
