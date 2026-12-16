@@ -2,6 +2,7 @@ use crate::logging::get_partition_space;
 use crate::services::ipc::{DhcpLeaseInfo, DnsStatsInfo};
 use crate::services::utils::{WanLease, WanLeaseReceiver, mask_to_prefix_len};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use tokio::sync::watch::{Receiver, Sender};
@@ -131,7 +132,7 @@ pub struct CpuTimes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuStatSnapshot {
     pub total: CpuTimes,
-    pub cores: Vec<CpuTimes>,
+    pub cores: Vec<(usize, CpuTimes)>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -144,8 +145,9 @@ pub struct CpuUsageReading {
 pub struct CpuUsageSampler {
     prev_total: Option<CpuTimes>,
     last_total_percent: f64,
-    prev_cores: Vec<CpuTimes>,
-    last_cores_percent: Vec<f64>,
+    prev_cores: HashMap<usize, CpuTimes>,
+    last_cores_percent: HashMap<usize, f64>,
+    last_ordered_cores_percent: Vec<f64>,
 }
 
 impl CpuUsageSampler {
@@ -157,7 +159,7 @@ impl CpuUsageSampler {
         let Some(curr) = current else {
             return CpuUsageReading {
                 total_percent: self.last_total_percent,
-                per_core_percent: self.last_cores_percent.clone(),
+                per_core_percent: self.last_ordered_cores_percent.clone(),
             };
         };
 
@@ -172,22 +174,27 @@ impl CpuUsageSampler {
         self.last_total_percent = total_percent;
 
         let mut per_core_percent = Vec::with_capacity(curr.cores.len());
-        for (idx, &core_curr) in curr.cores.iter().enumerate() {
-            let pct = match self.prev_cores.get(idx).copied() {
+        let mut next_prev_cores = HashMap::with_capacity(curr.cores.len());
+        let mut next_last_percent = HashMap::with_capacity(curr.cores.len());
+        for (core_idx, core_curr) in curr.cores {
+            let pct = match self.prev_cores.get(&core_idx).copied() {
                 Some(prev) if core_curr.total > prev.total => {
                     calculate_cpu_usage_percent(prev, core_curr)
                 }
                 Some(_) => self
                     .last_cores_percent
-                    .get(idx)
+                    .get(&core_idx)
                     .copied()
                     .unwrap_or(CPU_USAGE_MIN_PERCENT),
                 None => CPU_USAGE_MIN_PERCENT,
             };
             per_core_percent.push(pct);
+            next_prev_cores.insert(core_idx, core_curr);
+            next_last_percent.insert(core_idx, pct);
         }
-        self.prev_cores = curr.cores;
-        self.last_cores_percent = per_core_percent.clone();
+        self.prev_cores = next_prev_cores;
+        self.last_cores_percent = next_last_percent;
+        self.last_ordered_cores_percent = per_core_percent.clone();
 
         CpuUsageReading {
             total_percent,
@@ -337,10 +344,9 @@ pub fn parse_proc_stat_all(content: &str) -> Option<CpuStatSnapshot> {
     }
 
     indexed_cores.sort_by_key(|(idx, _)| *idx);
-    let cores = indexed_cores.into_iter().map(|(_, times)| times).collect();
     Some(CpuStatSnapshot {
         total: total?,
-        cores,
+        cores: indexed_cores,
     })
 }
 
@@ -866,14 +872,20 @@ intr 12345
         assert_eq!(
             snapshot.cores,
             vec![
-                CpuTimes {
-                    total: 600,
-                    idle: 480
-                },
-                CpuTimes {
-                    total: 400,
-                    idle: 320
-                },
+                (
+                    0,
+                    CpuTimes {
+                        total: 600,
+                        idle: 480
+                    }
+                ),
+                (
+                    1,
+                    CpuTimes {
+                        total: 400,
+                        idle: 320
+                    }
+                ),
             ]
         );
         assert_eq!(parse_proc_stat_cpu(stat), Some(snapshot.total));
@@ -924,44 +936,62 @@ intr 12345
         let snap0 = CpuStatSnapshot {
             total: t0,
             cores: vec![
-                CpuTimes {
-                    total: 500,
-                    idle: 400,
-                },
-                CpuTimes {
-                    total: 500,
-                    idle: 400,
-                },
+                (
+                    0,
+                    CpuTimes {
+                        total: 500,
+                        idle: 400,
+                    },
+                ),
+                (
+                    1,
+                    CpuTimes {
+                        total: 500,
+                        idle: 400,
+                    },
+                ),
             ],
         };
         let snap1 = CpuStatSnapshot {
             total: t1,
             cores: vec![
                 // Core 0: +200 total, +100 idle => 50.0%
-                CpuTimes {
-                    total: 700,
-                    idle: 500,
-                },
+                (
+                    0,
+                    CpuTimes {
+                        total: 700,
+                        idle: 500,
+                    },
+                ),
                 // Core 1: +200 total, +200 idle => 0.0%
-                CpuTimes {
-                    total: 700,
-                    idle: 600,
-                },
+                (
+                    1,
+                    CpuTimes {
+                        total: 700,
+                        idle: 600,
+                    },
+                ),
             ],
         };
         let snap2 = CpuStatSnapshot {
             total: t2,
             cores: vec![
                 // Core 0: +200 total, +0 idle => 100.0%
-                CpuTimes {
-                    total: 900,
-                    idle: 500,
-                },
+                (
+                    0,
+                    CpuTimes {
+                        total: 900,
+                        idle: 500,
+                    },
+                ),
                 // Core 1: +200 total, +0 idle => 100.0%
-                CpuTimes {
-                    total: 900,
-                    idle: 600,
-                },
+                (
+                    1,
+                    CpuTimes {
+                        total: 900,
+                        idle: 600,
+                    },
+                ),
             ],
         };
 
@@ -1023,5 +1053,69 @@ intr 12345
         }
         let entries = parse_arp_cache_str(&content);
         assert_eq!(entries.len(), MAX_ARP_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn test_cpu_sampler_tracks_deltas_by_core_id_when_core_goes_offline() {
+        let mut sampler = CpuUsageSampler::new();
+        // Baseline with cpu0, cpu1, cpu2 online (distinct baselines)
+        let snap_initial = CpuStatSnapshot {
+            total: CpuTimes {
+                total: 3000,
+                idle: 2400,
+            },
+            cores: vec![
+                (
+                    0,
+                    CpuTimes {
+                        total: 1000,
+                        idle: 800,
+                    },
+                ),
+                (
+                    1,
+                    CpuTimes {
+                        total: 500,
+                        idle: 400,
+                    },
+                ),
+                (
+                    2,
+                    CpuTimes {
+                        total: 1500,
+                        idle: 1200,
+                    },
+                ),
+            ],
+        };
+        sampler.sample_from_snapshot(Some(snap_initial));
+
+        // cpu1 goes offline; cpu2 shifts into positional index 1.
+        // cpu0: +100 total, +50 idle => 50.0%
+        // cpu2: +200 total, +150 idle => 25.0% (must compare against cpu2's 1500/1200, NOT cpu1's 500/400!)
+        let snap_after_offline = CpuStatSnapshot {
+            total: CpuTimes {
+                total: 3300,
+                idle: 2600,
+            },
+            cores: vec![
+                (
+                    0,
+                    CpuTimes {
+                        total: 1100,
+                        idle: 850,
+                    },
+                ),
+                (
+                    2,
+                    CpuTimes {
+                        total: 1700,
+                        idle: 1350,
+                    },
+                ),
+            ],
+        };
+        let reading = sampler.sample_from_snapshot(Some(snap_after_offline));
+        assert_eq!(reading.per_core_percent, vec![50.0, 25.0]);
     }
 }

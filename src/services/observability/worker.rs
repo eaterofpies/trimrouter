@@ -168,12 +168,8 @@ mod tests {
         let mut initial_status =
             collect_status_response(&ObservabilityReceivers::default(), "lan", "192.168.1.1/24");
         initial_status.system.uptime_seconds = 1234;
-        parent_ipc
-            .send(&ObservabilityParentToWorkerMsg::StatusSnapshot(Box::new(
-                initial_status.clone(),
-            )))
-            .await
-            .unwrap();
+        // Send initial LogBatch BEFORE StatusSnapshot (matching parent startup sequence)
+        // so the HTTP server already has initial log history on the first request.
         parent_ipc
             .send(&ObservabilityParentToWorkerMsg::LogBatch {
                 lines: vec![
@@ -181,6 +177,12 @@ mod tests {
                     "[2026-12-13T19:00:01Z] [ERROR] [net] sample err\n".to_string(),
                 ],
             })
+            .await
+            .unwrap();
+        parent_ipc
+            .send(&ObservabilityParentToWorkerMsg::StatusSnapshot(Box::new(
+                initial_status.clone(),
+            )))
             .await
             .unwrap();
         parent_ipc

@@ -142,8 +142,23 @@ async fn push_status_snapshot(
     lan_ip: &str,
     cpu_sampler: &mut CpuUsageSampler,
 ) -> Result<(), IoError> {
-    let cpu_reading = cpu_sampler.sample();
-    let status = collect_status_response_with_cpu(receivers, lan_interface, lan_ip, &cpu_reading);
+    let mut sampler = std::mem::take(cpu_sampler);
+    let receivers_owned = receivers.clone();
+    let lan_iface = lan_interface.to_string();
+    let lan_ip_owned = lan_ip.to_string();
+    let (updated_sampler, status) = tokio::task::spawn_blocking(move || {
+        let cpu_reading = sampler.sample();
+        let status = collect_status_response_with_cpu(
+            &receivers_owned,
+            &lan_iface,
+            &lan_ip_owned,
+            &cpu_reading,
+        );
+        (sampler, status)
+    })
+    .await
+    .map_err(|e| IoError::other(format!("observability status collector task failed: {}", e)))?;
+    *cpu_sampler = updated_sampler;
     ipc.send(&ObservabilityParentToWorkerMsg::StatusSnapshot(Box::new(
         status,
     )))
@@ -235,6 +250,15 @@ async fn sync_initial_observability_state(
     params: &ObservabilityMonitorParams,
     cpu_sampler: &mut CpuUsageSampler,
 ) -> bool {
+    // Push initial log history BEFORE the initial StatusSnapshot so the worker
+    // populates its log ring buffer before starting the HTTP server.
+    if let Err(e) = push_initial_logs(ipc).await {
+        error!(
+            "[observability-parent] Failed to send initial log history: {}",
+            e
+        );
+        return false;
+    }
     if let Err(e) = push_status_snapshot(
         ipc,
         &params.receivers,
@@ -249,12 +273,6 @@ async fn sync_initial_observability_state(
             e
         );
         return false;
-    }
-    if let Err(e) = push_initial_logs(ipc).await {
-        warn!(
-            "[observability-parent] Failed to send initial log history: {}",
-            e
-        );
     }
     true
 }
