@@ -103,7 +103,12 @@ impl ServiceController {
         if let Some(tx) = tx {
             let _ = tx.send(true);
         }
-        let _ = handle.await;
+        if let Err(e) = handle.await {
+            error!(
+                "[supervisor] Managed service task exited abnormally during stop: {:?}",
+                e
+            );
+        }
         Ok(())
     }
 }

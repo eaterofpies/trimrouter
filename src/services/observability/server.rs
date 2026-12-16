@@ -510,6 +510,26 @@ pub fn is_allowed_host(host_header: &str, lan_ip: &str) -> bool {
     !ip_only.is_empty() && host.eq_ignore_ascii_case(ip_only)
 }
 
+const MAX_LOGGED_HOST_HEADER_LEN: usize = 128;
+
+fn sanitize_header_for_log(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_LOGGED_HOST_HEADER_LEN));
+    for ch in raw.chars() {
+        if out.len() >= MAX_LOGGED_HOST_HEADER_LEN {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_ascii_graphic() || ch == ' ' {
+            out.push(ch);
+        } else {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        }
+    }
+    out
+}
+
 pub async fn validate_host_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -522,7 +542,8 @@ pub async fn validate_host_middleware(
         .unwrap_or_default();
 
     if !is_allowed_host(host_header, &state.lan_ip) {
-        warn!("[observability] Rejected request with invalid Host header: '{host_header}'");
+        let safe_host = sanitize_header_for_log(host_header);
+        warn!("[observability] Rejected request with invalid Host header: '{safe_host}'");
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -1217,5 +1238,20 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    }
+
+    #[test]
+    fn test_sanitize_header_for_log_escapes_controls_and_truncates() {
+        let forged = "evil.com\r\n[INFO] forged\x1b[31m";
+        let sanitized = sanitize_header_for_log(forged);
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(sanitized.contains("\\r\\n"));
+
+        let overlong = "a".repeat(MAX_LOGGED_HOST_HEADER_LEN + 50);
+        let truncated = sanitize_header_for_log(&overlong);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= MAX_LOGGED_HOST_HEADER_LEN + 3);
     }
 }

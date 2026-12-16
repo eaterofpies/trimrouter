@@ -548,23 +548,28 @@ pub fn collect_wan_status(wan_lease: &WanLease, wan_iface: &str) -> WanStatus {
     }
 }
 
-pub fn collect_lan_status(lan_iface: &str, current_lan_ip_str: &str) -> LanStatus {
+pub fn collect_lan_status(
+    lan_iface: &str,
+    current_lan_ip_str: &str,
+    is_backup_mode: bool,
+) -> LanStatus {
     let lan_mac = read_interface_mac(lan_iface);
     let (rx_bytes, tx_bytes, rx_packets, tx_packets) = read_interface_traffic(lan_iface);
-    let lan_net = current_lan_ip_str
-        .parse::<ipnet::Ipv4Net>()
-        .unwrap_or_else(|_| "192.168.1.1/24".parse().unwrap());
-    let mode = if current_lan_ip_str.starts_with("192.168.1.") {
-        "primary".to_string()
-    } else {
+    let (ip, prefix_len) = match current_lan_ip_str.parse::<ipnet::Ipv4Net>() {
+        Ok(lan_net) => (lan_net.addr().to_string(), lan_net.prefix_len()),
+        Err(_) => ("0.0.0.0".to_string(), 0),
+    };
+    let mode = if is_backup_mode {
         "backup".to_string()
+    } else {
+        "primary".to_string()
     };
 
     LanStatus {
         interface: lan_iface.to_string(),
         mac: lan_mac,
-        ip: lan_net.addr().to_string(),
-        prefix_len: lan_net.prefix_len(),
+        ip,
+        prefix_len,
         mode,
         rx_bytes,
         tx_bytes,
@@ -602,10 +607,11 @@ pub fn collect_network_status(
     wan_iface: &str,
     lan_iface: &str,
     current_lan_ip_str: &str,
+    is_backup_mode: bool,
 ) -> NetworkStatus {
     NetworkStatus {
         wan: collect_wan_status(wan_lease, wan_iface),
-        lan: collect_lan_status(lan_iface, current_lan_ip_str),
+        lan: collect_lan_status(lan_iface, current_lan_ip_str, is_backup_mode),
         arp_cache: collect_arp_cache(PROC_NET_ARP_PATH),
     }
 }
@@ -657,6 +663,7 @@ pub fn collect_status_response(
         receivers,
         lan_interface,
         lan_ip,
+        false,
         &CpuUsageReading::default(),
     )
 }
@@ -665,6 +672,7 @@ pub fn collect_status_response_with_cpu(
     receivers: &ObservabilityReceivers,
     lan_interface: &str,
     lan_ip: &str,
+    is_backup_mode: bool,
     cpu: &CpuUsageReading,
 ) -> StatusResponse {
     // Snapshot watch channels and release all read guards before performing
@@ -678,7 +686,13 @@ pub fn collect_status_response_with_cpu(
     );
 
     let system = collect_system_status(watchdog_active, cpu);
-    let network = collect_network_status(&wan_lease, DEFAULT_WAN_INTERFACE, lan_interface, lan_ip);
+    let network = collect_network_status(
+        &wan_lease,
+        DEFAULT_WAN_INTERFACE,
+        lan_interface,
+        lan_ip,
+        is_backup_mode,
+    );
     let dhcp_server = collect_dhcp_status(&dhcp_leases);
     let dns_forwarder = collect_dns_status(&dns_stats);
     let sntp_status = collect_sntp_status(&sntp);
@@ -801,8 +815,18 @@ Cached:            65536 kB
             total_percent: 37.5,
             per_core_percent: vec![50.0, 25.0],
         };
-        let status = collect_status_response_with_cpu(&receivers, "lan", "192.168.1.1/24", &cpu);
+        let status =
+            collect_status_response_with_cpu(&receivers, "lan", "10.20.0.1/24", false, &cpu);
+        assert_eq!(status.network.lan.mode, "primary");
+        assert_eq!(status.network.lan.ip, "10.20.0.1");
         assert!(status.system.watchdog_active);
+
+        let backup_lan = collect_lan_status("lan", "192.168.1.1/24", true);
+        assert_eq!(backup_lan.mode, "backup");
+        let invalid_lan = collect_lan_status("lan", "not-a-cidr", false);
+        assert_eq!(invalid_lan.ip, "0.0.0.0");
+        assert_eq!(invalid_lan.prefix_len, 0);
+        assert_eq!(invalid_lan.mode, "primary");
         assert_eq!(status.system.cpu_usage_percent, 37.5);
         assert_eq!(status.system.cpu_cores_percent, vec![50.0, 25.0]);
         assert_eq!(status.dns_forwarder.queries_total, 100);

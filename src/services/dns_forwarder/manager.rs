@@ -11,7 +11,7 @@ use crate::services::ipc::{
 use crate::services::observability::{DnsStatsSender, null_dns_stats_sender};
 use crate::services::supervisor::{ExternalWorker, Service, ServiceError};
 use crate::services::utils::{DNS_PORT, WanLeaseReceiver, is_valid_upstream_resolver};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::io::Error as IoError;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
@@ -434,12 +434,25 @@ fn spawn_upstream_udp_relay(
     tokio::spawn(async move {
         let _permit = permit;
         let dest = SocketAddr::new(IpAddr::V4(server), DNS_PORT);
-        if let Ok(reply) = relay_upstream_udp_query(dest, &query, UPSTREAM_UDP_TIMEOUT).await {
-            let _ = tx.try_send(DnsParentToWorkerMsg::UpstreamUdpReply {
-                request_id,
-                from_server: server,
-                reply,
-            });
+        match relay_upstream_udp_query(dest, &query, UPSTREAM_UDP_TIMEOUT).await {
+            Ok(reply) => {
+                if let Err(e) = tx.try_send(DnsParentToWorkerMsg::UpstreamUdpReply {
+                    request_id,
+                    from_server: server,
+                    reply,
+                }) {
+                    warn!(
+                        "[dns-forwarder-parent] Dropping upstream UDP reply {} from {}: {}",
+                        request_id, server, e
+                    );
+                }
+            }
+            Err(e) => {
+                debug!(
+                    "[dns-forwarder-parent] Upstream UDP relay {} to {} failed: {}",
+                    request_id, server, e
+                );
+            }
         }
     });
 }

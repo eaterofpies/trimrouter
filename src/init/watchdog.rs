@@ -16,7 +16,7 @@ pub const DEFAULT_HEARTBEAT_TIMEOUT_SECS: u64 = 30;
 pub const HEARTBEAT_CHANNEL_CAPACITY: usize = 64;
 pub const KEEPALIVE_BYTE: u8 = b'\0';
 pub const MAGIC_CLOSE_BYTE: u8 = b'V';
-pub const MONITORED_SERVICE_COUNT: usize = 4;
+pub const MONITORED_SERVICE_COUNT: usize = 5;
 const WDIOC_GETTIMEOUT: u32 = 0x8004_5707;
 const DISARM_MAX_RETRIES: u32 = 10;
 const DISARM_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -27,6 +27,7 @@ pub enum MonitoredService {
     InterfaceMonitor = 1,
     DhcpClient = 2,
     LanManager = 3,
+    DhcpServer = 4,
 }
 
 impl MonitoredService {
@@ -35,6 +36,7 @@ impl MonitoredService {
         MonitoredService::InterfaceMonitor,
         MonitoredService::DhcpClient,
         MonitoredService::LanManager,
+        MonitoredService::DhcpServer,
     ];
 
     /// Services always active regardless of physical NIC presence.
@@ -53,6 +55,7 @@ impl MonitoredService {
             MonitoredService::InterfaceMonitor => "interface-monitor",
             MonitoredService::DhcpClient => "dhcp-client",
             MonitoredService::LanManager => "lan-manager",
+            MonitoredService::DhcpServer => "dhcp-server",
         }
     }
 }
@@ -667,6 +670,7 @@ pub mod tests {
         );
         assert_eq!(MonitoredService::DhcpClient.as_str(), "dhcp-client");
         assert_eq!(MonitoredService::LanManager.as_str(), "lan-manager");
+        assert_eq!(MonitoredService::DhcpServer.as_str(), "dhcp-server");
 
         assert_eq!(
             format!("{}", MonitoredService::DnsForwarder),
@@ -678,6 +682,7 @@ pub mod tests {
         );
         assert_eq!(format!("{}", MonitoredService::DhcpClient), "dhcp-client");
         assert_eq!(format!("{}", MonitoredService::LanManager), "lan-manager");
+        assert_eq!(format!("{}", MonitoredService::DhcpServer), "dhcp-server");
     }
 
     #[test]

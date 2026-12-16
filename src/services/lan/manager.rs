@@ -403,12 +403,14 @@ impl LanRunner {
 
     async fn restart_observability_on_subnet(&mut self) {
         info!("[lan-manager] Restarting Observability service on new subnet...");
+        let is_backup_mode = self.current_ip != self.initial_ip;
         self.observability_service = ObservabilityService::new(
             self.lan_interface.clone(),
             self.current_ip.clone(),
             self.receivers.clone(),
             crate::services::observability::HTTP_PORT,
-        );
+        )
+        .with_backup_mode(is_backup_mode);
         if let Err(e) = self.observability_service.start().await {
             error!("[lan-manager] Failed to start Observability service: {}", e);
         }

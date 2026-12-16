@@ -76,7 +76,7 @@ pub const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <header>
     <div class="brand">
       <div class="logo">trimrouter</div>
-      <span class="badge" id="version-badge">v0.3.0</span>
+      <span class="badge" id="version-badge">v--</span>
       <span class="badge" id="sha-badge">git: ...</span>
     </div>
     <div style="display: flex; gap: 0.75rem; align-items: center;">

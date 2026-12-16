@@ -320,7 +320,12 @@ impl ClientOrigin {
                     Some(cap) => prepare_client_response(response, cap),
                     None => response,
                 };
-                let _ = dns_socket.send_to(&final_response, src).await;
+                if let Err(e) = dns_socket.send_to(&final_response, src).await {
+                    debug!(
+                        "[dns-forwarder-worker] Failed to send UDP reply to {}: {}",
+                        src, e
+                    );
+                }
             }
             Self::Tcp { reply_tx, .. } => {
                 let _ = reply_tx.send(response);
@@ -629,6 +634,24 @@ fn spawn_worker_ipc_writer(
     })
 }
 
+async fn handle_udp_recv_result(
+    recv_res: std::io::Result<(usize, SocketAddr)>,
+    client_buf: &[u8],
+    state: &mut ForwarderState,
+    dns_socket: &UdpSocket,
+) {
+    match recv_res {
+        Ok((len, src)) => {
+            state
+                .dispatch_client_query(&client_buf[..len], ClientOrigin::Udp(src), dns_socket)
+                .await;
+        }
+        Err(e) => {
+            warn!("[dns-forwarder-worker] UDP recv_from error: {}", e);
+        }
+    }
+}
+
 async fn run_forwarder_loop(
     dns_socket: UdpSocket,
     dns_tcp_listener: TcpListener,
@@ -670,8 +693,8 @@ async fn run_forwarder_loop(
             ipc_msg = ipc.recv() => {
                 if !state.handle_parent_ipc(ipc_msg, &dns_socket).await { break; }
             }
-            Ok((len, src)) = dns_socket.recv_from(&mut client_buf) => {
-                state.dispatch_client_query(&client_buf[..len], ClientOrigin::Udp(src), &dns_socket).await;
+            recv_res = dns_socket.recv_from(&mut client_buf) => {
+                handle_udp_recv_result(recv_res, &client_buf, &mut state, &dns_socket).await;
             }
             accept_res = dns_tcp_listener.accept(), if tcp_enabled => {
                 handle_tcp_accept_result(accept_res, &tcp_sem, &tcp_ip_tracker, &tcp_query_tx, &mut accept_backoff);
@@ -765,20 +788,47 @@ struct ForwardableQuery {
     question: QuestionKey,
     cacheable: bool,
     client_max_payload: usize,
+    client_has_edns: bool,
+}
+
+fn strip_edns_opt_record(response: Vec<u8>) -> Vec<u8> {
+    let Ok(mut msg) = Message::from_bytes(&response) else {
+        return response;
+    };
+    if msg.edns.is_none()
+        && !msg
+            .additionals
+            .iter()
+            .any(|r| r.record_type() == RecordType::OPT)
+    {
+        return response;
+    }
+    msg.edns = None;
+    msg.additionals
+        .retain(|r| r.record_type() != RecordType::OPT);
+    let mut buf = Vec::with_capacity(response.len());
+    let mut encoder = BinEncoder::new(&mut buf);
+    if msg.emit(&mut encoder).is_ok() {
+        buf
+    } else {
+        response
+    }
 }
 
 async fn try_serve_cached_query(
     query: &[u8],
-    question: &QuestionKey,
-    client_max_payload: usize,
+    fwd: &ForwardableQuery,
     origin_opt: &mut Option<ClientOrigin>,
     ctx: &ForwarderContext<'_>,
     cache: &mut DnsCache,
     stats: &mut DnsStatsInfo,
 ) -> bool {
-    let Some(mut response) = cache.lookup(question) else {
+    let Some(mut response) = cache.lookup(&fwd.question) else {
         return false;
     };
+    if !fwd.client_has_edns {
+        response = strip_edns_opt_record(response);
+    }
     stats.cache_hits_total = stats.cache_hits_total.saturating_add(1);
     response[0] = query[0];
     response[1] = query[1];
@@ -786,7 +836,7 @@ async fn try_serve_cached_query(
         return true;
     };
     origin
-        .send_reply(response, ctx.dns_socket, Some(client_max_payload))
+        .send_reply(response, ctx.dns_socket, Some(fwd.client_max_payload))
         .await;
     true
 }
@@ -832,6 +882,7 @@ async fn prepare_forwardable_query(
         question,
         cacheable: is_cacheable_query(&query_msg),
         client_max_payload,
+        client_has_edns: query_msg.edns.is_some(),
     })
 }
 
@@ -854,16 +905,7 @@ async fn handle_incoming_query(
     };
 
     if fwd.cacheable
-        && try_serve_cached_query(
-            query,
-            &fwd.question,
-            fwd.client_max_payload,
-            &mut origin_opt,
-            ctx,
-            cache,
-            stats,
-        )
-        .await
+        && try_serve_cached_query(query, &fwd, &mut origin_opt, ctx, cache, stats).await
     {
         return;
     }
@@ -4118,5 +4160,35 @@ mod tests {
             ip_a,
             MAX_TCP_CLIENTS_PER_IP
         ));
+    }
+
+    #[test]
+    fn test_strip_edns_opt_record_removes_opt_for_non_edns_client() {
+        let mut msg = Message::response(0x1234, OpCode::Query);
+        let name = Name::from_ascii("example.com.").unwrap();
+        msg.add_query(hickory_proto::op::Query::query(name.clone(), RecordType::A));
+        msg.add_answer(Record::from_rdata(
+            name,
+            300,
+            RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+        ));
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_max_payload(1232);
+        msg.set_edns(edns);
+
+        let raw = msg.to_bytes().unwrap();
+        let parsed_before = Message::from_bytes(&raw).unwrap();
+        assert!(parsed_before.edns.is_some());
+
+        let stripped = strip_edns_opt_record(raw);
+        let parsed_after = Message::from_bytes(&stripped).unwrap();
+        assert!(parsed_after.edns.is_none());
+        assert!(
+            !parsed_after
+                .additionals
+                .iter()
+                .any(|r| r.record_type() == RecordType::OPT)
+        );
+        assert_eq!(parsed_after.answers.len(), 1);
     }
 }

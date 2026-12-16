@@ -60,7 +60,10 @@ pub const MDNS_DOMAIN: &str = "local";
 pub const ROUTER_HOSTNAME: &str = "router";
 
 pub fn is_valid_routable_unicast_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_unspecified()
+    let first_octet = ip.octets()[0];
+    first_octet != 0
+        && first_octet < 240
+        && !ip.is_unspecified()
         && !ip.is_broadcast()
         && !ip.is_loopback()
         && !ip.is_multicast()
@@ -854,6 +857,24 @@ pub async fn handle_supervisor_restart_delay(
     true
 }
 
+fn is_worker_reaped(pid: nix::unistd::Pid) -> bool {
+    match nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+        Ok(
+            nix::sys::wait::WaitStatus::Exited(_, _)
+            | nix::sys::wait::WaitStatus::Signaled(_, _, _),
+        )
+        | Err(nix::errno::Errno::ECHILD) => true,
+        Ok(_) | Err(nix::errno::Errno::EINTR) => false,
+        Err(e) => {
+            warn!(
+                "[utils] Unexpected waitpid error for worker process {}: {}",
+                pid, e
+            );
+            true
+        }
+    }
+}
+
 pub async fn terminate_worker(pid: u32) {
     let Ok(raw_pid) = i32::try_from(pid) else {
         warn!(
@@ -881,9 +902,7 @@ pub async fn terminate_worker(pid: u32) {
     let start = std::time::Instant::now();
     let mut sigkill_sent = false;
 
-    while let Ok(nix::sys::wait::WaitStatus::StillAlive) =
-        nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG))
-    {
+    while !is_worker_reaped(pid) {
         if !sigkill_sent && start.elapsed() > std::time::Duration::from_secs(1) {
             sigkill_sent = true;
             if let Err(e) = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL)
@@ -1073,7 +1092,9 @@ mod tests {
         assert!(is_valid_upstream_resolver(Ipv4Addr::new(9, 9, 9, 9)));
 
         assert!(!is_valid_upstream_resolver(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_valid_upstream_resolver(Ipv4Addr::new(0, 1, 2, 3)));
         assert!(!is_valid_upstream_resolver(Ipv4Addr::BROADCAST));
+        assert!(!is_valid_upstream_resolver(Ipv4Addr::new(240, 0, 0, 1)));
         assert!(!is_valid_upstream_resolver(Ipv4Addr::new(127, 0, 0, 1)));
         assert!(!is_valid_upstream_resolver(Ipv4Addr::new(224, 0, 0, 1)));
         assert!(!is_valid_upstream_resolver(Ipv4Addr::new(169, 254, 1, 1)));

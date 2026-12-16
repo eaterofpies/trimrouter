@@ -43,6 +43,7 @@ const IPC_LOG_LINE_OVERHEAD_BYTES: usize = 8;
 pub struct ObservabilityService {
     lan_interface: String,
     lan_ip: String,
+    is_backup_mode: bool,
     receivers: ObservabilityReceivers,
     port: u16,
     state: ExternalWorker,
@@ -58,10 +59,16 @@ impl ObservabilityService {
         Self {
             lan_interface,
             lan_ip,
+            is_backup_mode: false,
             receivers,
             port,
             state: ExternalWorker::new(OBSERVABILITY_SERVICE_NAME),
         }
+    }
+
+    pub fn with_backup_mode(mut self, is_backup_mode: bool) -> Self {
+        self.is_backup_mode = is_backup_mode;
+        self
     }
 
     pub fn get_worker_pid(&self) -> u32 {
@@ -137,21 +144,21 @@ fn truncate_log_line(mut line: String) -> String {
 
 async fn push_status_snapshot(
     ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
-    receivers: &ObservabilityReceivers,
-    lan_interface: &str,
-    lan_ip: &str,
+    params: &ObservabilityMonitorParams,
     cpu_sampler: &mut CpuUsageSampler,
 ) -> Result<(), IoError> {
     let mut sampler = std::mem::take(cpu_sampler);
-    let receivers_owned = receivers.clone();
-    let lan_iface = lan_interface.to_string();
-    let lan_ip_owned = lan_ip.to_string();
+    let receivers_owned = params.receivers.clone();
+    let lan_iface = params.lan_interface.clone();
+    let lan_ip_owned = params.lan_ip.clone();
+    let is_backup_mode = params.is_backup_mode;
     let (updated_sampler, status) = tokio::task::spawn_blocking(move || {
         let cpu_reading = sampler.sample();
         let status = collect_status_response_with_cpu(
             &receivers_owned,
             &lan_iface,
             &lan_ip_owned,
+            is_backup_mode,
             &cpu_reading,
         );
         (sampler, status)
@@ -205,6 +212,7 @@ struct ObservabilityMonitorParams {
     child_pid: u32,
     lan_interface: String,
     lan_ip: String,
+    is_backup_mode: bool,
     receivers: ObservabilityReceivers,
     shutdown_rx: Receiver<bool>,
 }
@@ -259,15 +267,7 @@ async fn sync_initial_observability_state(
         );
         return false;
     }
-    if let Err(e) = push_status_snapshot(
-        ipc,
-        &params.receivers,
-        &params.lan_interface,
-        &params.lan_ip,
-        cpu_sampler,
-    )
-    .await
-    {
+    if let Err(e) = push_status_snapshot(ipc, params, cpu_sampler).await {
         error!(
             "[observability-parent] Failed to send initial status snapshot: {}",
             e
@@ -299,13 +299,13 @@ async fn run_parent_observability_monitor(
         tokio::select! {
             _ = params.shutdown_rx.changed() => break,
             _ = status_timer.tick() => {
-                if let Err(e) = push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip, &mut cpu_sampler).await {
+                if let Err(e) = push_status_snapshot(&ipc, &params, &mut cpu_sampler).await {
                     warn!("[observability-parent] Failed to push status snapshot: {}", e);
                     break;
                 }
             }
             () = wait_any_status_change(&mut params.receivers) => {
-                if push_status_snapshot(&ipc, &params.receivers, &params.lan_interface, &params.lan_ip, &mut cpu_sampler).await.is_err() {
+                if push_status_snapshot(&ipc, &params, &mut cpu_sampler).await.is_err() {
                     break;
                 }
             }
@@ -313,7 +313,7 @@ async fn run_parent_observability_monitor(
                 if !forward_log_broadcast(log_res, &ipc).await { break; }
             }
             ipc_res = ipc.recv() => match ipc_res {
-                Ok(Some(ObservabilityWorkerToParentMsg::Heartbeat)) => {}
+                Ok(Some(never)) => match never {},
                 Ok(None) | Err(_) => {
                     info!("[observability-parent] Worker closed IPC. Shutting down monitor.");
                     break;
@@ -369,6 +369,7 @@ impl Service for ObservabilityService {
     async fn start(&mut self) -> Result<(), ServiceError> {
         let lan_interface = self.lan_interface.clone();
         let lan_ip = self.lan_ip.clone();
+        let is_backup_mode = self.is_backup_mode;
         let port = self.port;
         let setup_iface = lan_interface.clone();
         let setup_ip = lan_ip.clone();
@@ -381,6 +382,7 @@ impl Service for ObservabilityService {
                     child_pid,
                     lan_interface: lan_interface.clone(),
                     lan_ip: lan_ip.clone(),
+                    is_backup_mode,
                     receivers: receivers.clone(),
                     shutdown_rx,
                 };
@@ -427,22 +429,25 @@ mod tests {
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         let (_lease_tx, lease_rx) = watch::channel(crate::services::WanLease::default());
-        let receivers = ObservabilityReceivers::from_wan_lease(lease_rx);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let params = ObservabilityMonitorParams {
+            child_pid: 0,
+            lan_interface: "lan".to_string(),
+            lan_ip: "192.168.1.1/24".to_string(),
+            is_backup_mode: true,
+            receivers: ObservabilityReceivers::from_wan_lease(lease_rx),
+            shutdown_rx,
+        };
         let mut cpu_sampler = CpuUsageSampler::new();
-        push_status_snapshot(
-            &parent_ipc,
-            &receivers,
-            "lan",
-            "192.168.1.1/24",
-            &mut cpu_sampler,
-        )
-        .await
-        .unwrap();
+        push_status_snapshot(&parent_ipc, &params, &mut cpu_sampler)
+            .await
+            .unwrap();
 
         match child_ipc.recv().await.unwrap() {
             Some(ObservabilityParentToWorkerMsg::StatusSnapshot(status)) => {
                 assert_eq!(status.network.lan.ip, "192.168.1.1");
                 assert_eq!(status.network.lan.prefix_len, 24);
+                assert_eq!(status.network.lan.mode, "backup");
                 assert!((0.0..=100.0).contains(&status.system.cpu_usage_percent));
                 assert!(!status.system.cpu_cores_percent.is_empty());
                 assert!(

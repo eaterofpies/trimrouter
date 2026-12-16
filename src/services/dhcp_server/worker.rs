@@ -215,10 +215,33 @@ async fn run_server_loop(
 }
 
 async fn handle_dhcp_release(
+    config: &ServerConfig,
+    dhcp: &Message,
     client_mac: MacAddr,
     leases: &LeaseHandle,
     ipc_tx: &tokio::sync::mpsc::Sender<DhcpServerWorkerToParentMsg>,
 ) {
+    let server_id = match dhcp.opts().get(OptionCode::ServerIdentifier) {
+        Some(DhcpOption::ServerIdentifier(ip)) => Some(*ip),
+        _ => None,
+    };
+    if server_id != Some(config.server_ip) {
+        warn!(
+            "[dhcp-server] Ignoring DHCPRELEASE from {} with missing or non-matching ServerIdentifier.",
+            client_mac
+        );
+        return;
+    }
+
+    let ciaddr = dhcp.ciaddr();
+    if ciaddr.is_unspecified() || leases.get_existing_ip(client_mac).await != Some(ciaddr) {
+        warn!(
+            "[dhcp-server] Ignoring DHCPRELEASE from {} with unspecified or mismatched ciaddr {}.",
+            client_mac, ciaddr
+        );
+        return;
+    }
+
     let Some((ip, maybe_name)) = leases.release(client_mac).await else {
         return;
     };
@@ -273,7 +296,9 @@ async fn process_incoming_packet(
         MessageType::Decline => {
             handle_dhcp_decline(&config, &dhcp, client_mac, leases, &ipc_tx).await;
         }
-        MessageType::Release => handle_dhcp_release(client_mac, &leases, &ipc_tx).await,
+        MessageType::Release => {
+            handle_dhcp_release(&config, &dhcp, client_mac, &leases, &ipc_tx).await;
+        }
         _ => {}
     }
 }
@@ -307,34 +332,44 @@ fn should_process_request_server_id(dhcp: &Message, server_ip: Ipv4Addr) -> bool
     }
 }
 
-pub(crate) fn build_dhcp_reply_payload(
-    msg_type: MessageType,
-    client_mac: MacAddr,
-    xid: u32,
-    broadcast: bool,
-    leased_ip: Ipv4Addr,
-    server_ip: Ipv4Addr,
-    subnet_mask: Ipv4Addr,
-) -> Result<Vec<u8>, String> {
+pub(crate) struct DhcpReplyParams {
+    pub msg_type: MessageType,
+    pub client_mac: MacAddr,
+    pub xid: u32,
+    pub broadcast: bool,
+    pub ciaddr: Ipv4Addr,
+    pub leased_ip: Ipv4Addr,
+    pub server_ip: Ipv4Addr,
+    pub subnet_mask: Ipv4Addr,
+}
+
+pub(crate) fn build_dhcp_reply_payload(params: DhcpReplyParams) -> Result<Vec<u8>, String> {
     let mut reply = Message::default();
     reply.set_opcode(Opcode::BootReply);
-    reply.set_xid(xid);
-    if broadcast {
+    reply.set_xid(params.xid);
+    if params.broadcast {
         reply.set_flags(dhcproto::v4::Flags::default().set_broadcast());
     }
-    reply.set_yiaddr(leased_ip);
-    reply.set_siaddr(server_ip);
-    reply.set_chaddr(&client_mac.octets());
+    reply.set_ciaddr(params.ciaddr);
+    reply.set_yiaddr(params.leased_ip);
+    reply.set_siaddr(params.server_ip);
+    reply.set_chaddr(&params.client_mac.octets());
 
-    reply.opts_mut().insert(DhcpOption::MessageType(msg_type));
     reply
         .opts_mut()
-        .insert(DhcpOption::ServerIdentifier(server_ip));
-    reply.opts_mut().insert(DhcpOption::SubnetMask(subnet_mask));
-    reply.opts_mut().insert(DhcpOption::Router(vec![server_ip]));
+        .insert(DhcpOption::MessageType(params.msg_type));
     reply
         .opts_mut()
-        .insert(DhcpOption::DomainNameServer(vec![server_ip]));
+        .insert(DhcpOption::ServerIdentifier(params.server_ip));
+    reply
+        .opts_mut()
+        .insert(DhcpOption::SubnetMask(params.subnet_mask));
+    reply
+        .opts_mut()
+        .insert(DhcpOption::Router(vec![params.server_ip]));
+    reply
+        .opts_mut()
+        .insert(DhcpOption::DomainNameServer(vec![params.server_ip]));
     reply
         .opts_mut()
         .insert(DhcpOption::AddressLeaseTime(LAN_LEASE_SECS));
@@ -632,6 +667,7 @@ async fn confirm_and_ack_dhcp_request(
         .send(DhcpServerWorkerToParentMsg::SendAck {
             client_mac,
             xid: dhcp.xid(),
+            ciaddr: dhcp.ciaddr(),
             leased_ip,
             broadcast: dhcp.flags().broadcast(),
         })
@@ -1331,19 +1367,21 @@ mod tests {
         let leased_ip = Ipv4Addr::new(192, 168, 1, 100);
 
         // Test Offer payload
-        let offer_bytes = build_dhcp_reply_payload(
-            MessageType::Offer,
+        let offer_bytes = build_dhcp_reply_payload(DhcpReplyParams {
+            msg_type: MessageType::Offer,
             client_mac,
             xid,
-            false,
+            broadcast: false,
+            ciaddr: Ipv4Addr::UNSPECIFIED,
             leased_ip,
             server_ip,
             subnet_mask,
-        )
+        })
         .unwrap();
         let offer_msg = Message::decode(&mut Decoder::new(&offer_bytes)).unwrap();
         assert_eq!(offer_msg.opcode(), Opcode::BootReply);
         assert_eq!(offer_msg.xid(), 0x1234);
+        assert_eq!(offer_msg.ciaddr(), Ipv4Addr::UNSPECIFIED);
         assert_eq!(offer_msg.yiaddr(), leased_ip);
         assert_eq!(offer_msg.siaddr(), server_ip);
         assert_eq!(
@@ -1355,18 +1393,20 @@ mod tests {
             Some(&DhcpOption::SubnetMask(subnet_mask))
         );
 
-        // Test Ack payload
-        let ack_bytes = build_dhcp_reply_payload(
-            MessageType::Ack,
+        // Test Ack payload preserves client's ciaddr per RFC 2131 Table 3
+        let ack_bytes = build_dhcp_reply_payload(DhcpReplyParams {
+            msg_type: MessageType::Ack,
             client_mac,
             xid,
-            false,
+            broadcast: false,
+            ciaddr: leased_ip,
             leased_ip,
             server_ip,
             subnet_mask,
-        )
+        })
         .unwrap();
         let ack_msg = Message::decode(&mut Decoder::new(&ack_bytes)).unwrap();
+        assert_eq!(ack_msg.ciaddr(), leased_ip);
         assert_eq!(
             ack_msg.opts().get(OptionCode::MessageType),
             Some(&DhcpOption::MessageType(MessageType::Ack))
@@ -1527,6 +1567,7 @@ mod tests {
             DhcpServerWorkerToParentMsg::SendAck {
                 client_mac,
                 xid: 12345,
+                ciaddr: Ipv4Addr::UNSPECIFIED,
                 leased_ip,
                 broadcast: false,
             }
@@ -1572,6 +1613,7 @@ mod tests {
             DhcpServerWorkerToParentMsg::SendAck {
                 client_mac,
                 xid: 54321,
+                ciaddr: renewing_ip,
                 leased_ip: renewing_ip,
                 broadcast: false,
             }
@@ -1855,5 +1897,65 @@ mod tests {
             .await
             .expect_err("EOF must fail closed");
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn test_handle_dhcp_release_validates_server_id_and_ciaddr() {
+        let config = make_config("192.168.1.1/24");
+        let leases = spawn_lease_actor();
+        let client_mac = MacAddr::new(0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x11);
+        let leased_ip = Ipv4Addr::new(192, 168, 1, 42);
+        let (ipc_tx, mut ipc_rx) = tokio::sync::mpsc::channel(8);
+
+        leases
+            .validate_and_confirm_request(
+                client_mac,
+                Some(leased_ip),
+                config.server_ip,
+                config.net,
+                Duration::from_secs(3600),
+                Some("host-a".to_string()),
+            )
+            .await
+            .expect("lease should confirm");
+
+        // 1. Missing ServerIdentifier is ignored
+        let mut missing_sid = Message::default();
+        missing_sid.set_ciaddr(leased_ip);
+        handle_dhcp_release(&config, &missing_sid, client_mac, &leases, &ipc_tx).await;
+        assert_eq!(leases.get_existing_ip(client_mac).await, Some(leased_ip));
+
+        // 2. Wrong ServerIdentifier is ignored
+        let mut wrong_sid = Message::default();
+        wrong_sid.set_ciaddr(leased_ip);
+        wrong_sid
+            .opts_mut()
+            .insert(DhcpOption::ServerIdentifier(Ipv4Addr::new(192, 168, 1, 99)));
+        handle_dhcp_release(&config, &wrong_sid, client_mac, &leases, &ipc_tx).await;
+        assert_eq!(leases.get_existing_ip(client_mac).await, Some(leased_ip));
+
+        // 3. Unspecified or mismatched ciaddr is ignored
+        let mut bad_ciaddr = Message::default();
+        bad_ciaddr.set_ciaddr(Ipv4Addr::new(192, 168, 1, 43));
+        bad_ciaddr
+            .opts_mut()
+            .insert(DhcpOption::ServerIdentifier(config.server_ip));
+        handle_dhcp_release(&config, &bad_ciaddr, client_mac, &leases, &ipc_tx).await;
+        assert_eq!(leases.get_existing_ip(client_mac).await, Some(leased_ip));
+
+        // 4. Matching ServerIdentifier + ciaddr releases lease and deregisters hostname
+        let mut valid_release = Message::default();
+        valid_release.set_ciaddr(leased_ip);
+        valid_release
+            .opts_mut()
+            .insert(DhcpOption::ServerIdentifier(config.server_ip));
+        handle_dhcp_release(&config, &valid_release, client_mac, &leases, &ipc_tx).await;
+        assert_eq!(leases.get_existing_ip(client_mac).await, None);
+        assert_eq!(
+            ipc_rx.recv().await,
+            Some(DhcpServerWorkerToParentMsg::DeregisterLocalHost {
+                name: "host-a".to_string(),
+            })
+        );
     }
 }

@@ -153,9 +153,7 @@ pub enum ObservabilityParentToWorkerMsg {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub enum ObservabilityWorkerToParentMsg {
-    Heartbeat,
-}
+pub enum ObservabilityWorkerToParentMsg {}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DhcpLeaseInfo {
@@ -197,6 +195,7 @@ pub enum DhcpServerWorkerToParentMsg {
     SendAck {
         client_mac: MacAddr,
         xid: u32,
+        ciaddr: Ipv4Addr,
         leased_ip: Ipv4Addr,
         broadcast: bool,
     },
@@ -504,6 +503,7 @@ mod tests {
         let ack_msg = DhcpServerWorkerToParentMsg::SendAck {
             client_mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
             xid: 0x87654321,
+            ciaddr: Ipv4Addr::new(192, 168, 1, 150),
             leased_ip: Ipv4Addr::new(192, 168, 1, 150),
             broadcast: false,
         };

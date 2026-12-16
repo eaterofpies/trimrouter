@@ -1,5 +1,8 @@
 use crate::config::StaticLease;
-use crate::init::watchdog::{HeartbeatSender, MonitoredService, send_service_heartbeat};
+use crate::init::watchdog::{
+    HeartbeatSender, MonitoredService, register_monitored_service, send_service_heartbeat,
+    unregister_monitored_service,
+};
 use crate::packet::build_raw_packet;
 use crate::services::DHCP_SERVER_SERVICE_NAME;
 use crate::services::ipc::{
@@ -172,10 +175,28 @@ fn validate_lease_reply_target(
     true
 }
 
+fn validate_lease_reply(config: &ServerNetworkConfig, label: &str, reply: &LeaseReplyArgs) -> bool {
+    if !validate_lease_reply_target(config, label, reply.client_mac, reply.target_ip) {
+        return false;
+    }
+    if reply.msg_type == MessageType::Ack
+        && !reply.ciaddr.is_unspecified()
+        && reply.ciaddr != reply.target_ip
+    {
+        warn!(
+            "[dhcp-server-parent] Rejected mismatched ciaddr {} for leased IP {} in SendAck",
+            reply.ciaddr, reply.target_ip
+        );
+        return false;
+    }
+    true
+}
+
 struct LeaseReplyArgs {
     msg_type: MessageType,
     client_mac: MacAddr,
     xid: u32,
+    ciaddr: Ipv4Addr,
     target_ip: Ipv4Addr,
     broadcast: bool,
 }
@@ -190,26 +211,26 @@ async fn handle_send_lease_reply(
         MessageType::Ack => "SendAck",
         _ => "SendReply",
     };
-    if !validate_lease_reply_target(config, label, reply.client_mac, reply.target_ip) {
+    if !validate_lease_reply(config, label, &reply) {
         return;
     }
-    let payload = match super::worker::build_dhcp_reply_payload(
-        reply.msg_type,
-        reply.client_mac,
-        reply.xid,
-        reply.broadcast,
-        reply.target_ip,
-        config.server_ip,
-        config.subnet_mask,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            error!(
-                "[dhcp-server-parent] Failed to build {} payload: {}",
-                label, e
-            );
-            return;
-        }
+    let params = super::worker::DhcpReplyParams {
+        msg_type: reply.msg_type,
+        client_mac: reply.client_mac,
+        xid: reply.xid,
+        broadcast: reply.broadcast,
+        ciaddr: reply.ciaddr,
+        leased_ip: reply.target_ip,
+        server_ip: config.server_ip,
+        subnet_mask: config.subnet_mask,
+    };
+    let Ok(payload) = super::worker::build_dhcp_reply_payload(params).inspect_err(|e| {
+        error!(
+            "[dhcp-server-parent] Failed to build {} payload: {}",
+            label, e
+        );
+    }) else {
+        return;
     };
     let (dest_mac, dest_ip) = get_dest_mac_ip(reply.broadcast, reply.client_mac, reply.target_ip);
     match build_raw_packet(
@@ -297,7 +318,8 @@ fn create_arp_probe_socket(
 }
 
 async fn handle_probe_arp(
-    probe_sock: Option<&TokioUdpSocket>,
+    probe_sock: &mut Option<TokioUdpSocket>,
+    lan_interface: &str,
     server_ip: Ipv4Addr,
     lan_net: &Ipv4Net,
     target_ip: Ipv4Addr,
@@ -309,19 +331,28 @@ async fn handle_probe_arp(
         );
         return;
     }
-    let Some(sock) = probe_sock else {
-        warn!(
-            "[dhcp-server-parent] ARP probe socket unavailable; skipping probe for {}",
-            target_ip
-        );
+    if probe_sock.is_none() {
+        match create_arp_probe_socket(lan_interface, server_ip) {
+            Ok(sock) => *probe_sock = Some(sock),
+            Err(e) => {
+                warn!(
+                    "[dhcp-server-parent] Failed to bind kernel ARP probe socket on {} ({}): {}",
+                    lan_interface, server_ip, e
+                );
+                return;
+            }
+        }
+    }
+    let Some(sock) = probe_sock.as_ref() else {
         return;
     };
     let dest = SocketAddr::new(IpAddr::V4(target_ip), super::worker::DISCARD_PORT);
     if let Err(e) = sock.send_to(&[0u8], dest).await {
         warn!(
-            "[dhcp-server-parent] Failed to send kernel ARP probe UDP datagram to {}: {}",
+            "[dhcp-server-parent] Failed to send kernel ARP probe UDP datagram to {}: {}; resetting probe socket",
             target_ip, e
         );
+        *probe_sock = None;
     }
 }
 
@@ -400,44 +431,51 @@ async fn handle_deregister_local_host_ipc(params: &DhcpMonitorParams, name: &str
     }
 }
 
-async fn handle_worker_packet_ipc_msg(
+fn lease_reply_from_ipc(
     msg: DhcpServerWorkerToParentMsg,
-    config: &ServerNetworkConfig,
-    raw_sock: &RawPacketSocket,
-    probe_sock: Option<&TokioUdpSocket>,
-) {
+) -> Result<LeaseReplyArgs, DhcpServerWorkerToParentMsg> {
     match msg {
         DhcpServerWorkerToParentMsg::SendOffer {
             client_mac,
             xid,
             offered_ip,
             broadcast,
-        } => {
-            let reply = LeaseReplyArgs {
-                msg_type: MessageType::Offer,
-                client_mac,
-                xid,
-                target_ip: offered_ip,
-                broadcast,
-            };
-            handle_send_lease_reply(raw_sock, config, reply).await;
-        }
+        } => Ok(LeaseReplyArgs {
+            msg_type: MessageType::Offer,
+            client_mac,
+            xid,
+            ciaddr: Ipv4Addr::UNSPECIFIED,
+            target_ip: offered_ip,
+            broadcast,
+        }),
         DhcpServerWorkerToParentMsg::SendAck {
             client_mac,
             xid,
+            ciaddr,
             leased_ip,
             broadcast,
-        } => {
-            let reply = LeaseReplyArgs {
-                msg_type: MessageType::Ack,
-                client_mac,
-                xid,
-                target_ip: leased_ip,
-                broadcast,
-            };
-            handle_send_lease_reply(raw_sock, config, reply).await;
-        }
-        DhcpServerWorkerToParentMsg::SendNak { client_mac, xid } => {
+        } => Ok(LeaseReplyArgs {
+            msg_type: MessageType::Ack,
+            client_mac,
+            xid,
+            ciaddr,
+            target_ip: leased_ip,
+            broadcast,
+        }),
+        other => Err(other),
+    }
+}
+
+async fn handle_worker_packet_ipc_msg(
+    msg: DhcpServerWorkerToParentMsg,
+    config: &ServerNetworkConfig,
+    lan_interface: &str,
+    raw_sock: &RawPacketSocket,
+    probe_sock: &mut Option<TokioUdpSocket>,
+) {
+    match lease_reply_from_ipc(msg) {
+        Ok(reply) => handle_send_lease_reply(raw_sock, config, reply).await,
+        Err(DhcpServerWorkerToParentMsg::SendNak { client_mac, xid }) => {
             handle_send_nak(
                 raw_sock,
                 config.server_mac,
@@ -447,10 +485,17 @@ async fn handle_worker_packet_ipc_msg(
             )
             .await;
         }
-        DhcpServerWorkerToParentMsg::ProbeArpConflict { target_ip } => {
-            handle_probe_arp(probe_sock, config.server_ip, &config.lan_net, target_ip).await;
+        Err(DhcpServerWorkerToParentMsg::ProbeArpConflict { target_ip }) => {
+            handle_probe_arp(
+                probe_sock,
+                lan_interface,
+                config.server_ip,
+                &config.lan_net,
+                target_ip,
+            )
+            .await;
         }
-        _ => unreachable!("handled in handle_worker_ipc_msg"),
+        Err(_) => unreachable!("handled in handle_worker_ipc_msg"),
     }
 }
 
@@ -487,7 +532,7 @@ async fn handle_worker_ipc_msg(
     msg: DhcpServerWorkerToParentMsg,
     params: &DhcpMonitorParams,
     raw_sock: &RawPacketSocket,
-    probe_sock: Option<&TokioUdpSocket>,
+    probe_sock: &mut Option<TokioUdpSocket>,
     server_mac: MacAddr,
     lan_net: &Ipv4Net,
 ) {
@@ -500,7 +545,7 @@ async fn handle_worker_ipc_msg(
     };
     match msg {
         DhcpServerWorkerToParentMsg::Heartbeat { leases } => {
-            send_service_heartbeat(params.heartbeat_tx.as_ref(), MonitoredService::LanManager);
+            send_service_heartbeat(params.heartbeat_tx.as_ref(), MonitoredService::DhcpServer);
             let sanitized = sanitize_reported_leases(leases, lan_net, server_ip);
             let _ = params.leases_tx.send(sanitized);
         }
@@ -510,7 +555,16 @@ async fn handle_worker_ipc_msg(
         DhcpServerWorkerToParentMsg::DeregisterLocalHost { name } => {
             handle_deregister_local_host_ipc(params, &name).await;
         }
-        other => handle_worker_packet_ipc_msg(other, &config, raw_sock, probe_sock).await,
+        other => {
+            handle_worker_packet_ipc_msg(
+                other,
+                &config,
+                &params.lan_interface,
+                raw_sock,
+                probe_sock,
+            )
+            .await;
+        }
     }
 }
 
@@ -636,7 +690,7 @@ async fn handle_server_ipc_event(
     ipc_msg: std::io::Result<Option<DhcpServerWorkerToParentMsg>>,
     params: &DhcpMonitorParams,
     raw_sock: &RawPacketSocket,
-    rt: &DhcpServerMonitorRuntime,
+    rt: &mut DhcpServerMonitorRuntime,
 ) -> bool {
     match ipc_msg {
         Ok(Some(msg)) => {
@@ -644,7 +698,7 @@ async fn handle_server_ipc_event(
                 msg,
                 params,
                 raw_sock,
-                rt.probe_sock.as_ref(),
+                &mut rt.probe_sock,
                 rt.server_mac,
                 &rt.lan_net,
             )
@@ -685,7 +739,7 @@ async fn run_parent_dhcp_server_monitor(
     };
     let conn_handle = tokio::spawn(connection);
 
-    let Some(rt) = init_dhcp_server_monitor(&ipc, &params, &handle).await else {
+    let Some(mut rt) = init_dhcp_server_monitor(&ipc, &params, &handle).await else {
         conn_handle.abort();
         return;
     };
@@ -706,7 +760,7 @@ async fn run_parent_dhcp_server_monitor(
                 if !forward_raw_server_read(res, &raw_buf, &ipc, &mut backoff).await { break; }
             }
             ipc_msg = ipc.recv() => {
-                if !handle_server_ipc_event(ipc_msg, &params, &raw_sock, &rt).await { break; }
+                if !handle_server_ipc_event(ipc_msg, &params, &raw_sock, &mut rt).await { break; }
             }
             next_msg = messages.next() => match next_msg {
                 Some((msg, _)) => {
@@ -814,7 +868,7 @@ impl Service for DhcpServer {
         let leases_tx = self.leases_tx.clone();
         let static_leases = self.static_leases.clone();
 
-        self.state.start_supervised(
+        let res = self.state.start_supervised(
             move || setup_dhcp_server_attempt(&lan_interface, &lan_ip),
             move |(parent_ipc, raw_sock), child_pid, shutdown_rx| {
                 let params = DhcpMonitorParams {
@@ -829,10 +883,17 @@ impl Service for DhcpServer {
                 };
                 start_parent_arp_listener(parent_ipc, raw_sock, params)
             },
-        )
+        );
+        if res.is_ok() {
+            register_monitored_service(self.heartbeat_tx.as_ref(), MonitoredService::DhcpServer)
+                .await;
+        }
+        res
     }
 
     async fn stop(&mut self) -> Result<(), ServiceError> {
+        unregister_monitored_service(self.heartbeat_tx.as_ref(), MonitoredService::DhcpServer)
+            .await;
         self.state.stop().await
     }
 }
@@ -1132,13 +1193,29 @@ mod tests {
 
         // Invalid probe IP (gateway/broadcast) returns cleanly without error
         let lan_net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let mut probe_opt = Some(probe_sock);
         handle_probe_arp(
-            Some(&probe_sock),
+            &mut probe_opt,
+            "",
             Ipv4Addr::new(192, 168, 1, 1),
             &lan_net,
             Ipv4Addr::new(192, 168, 1, 255),
         )
         .await;
+        assert!(probe_opt.is_some());
+
+        // Lazy rebind: starting from None recovers socket on demand for a valid target
+        let mut lazy_probe = None;
+        let lo_net: Ipv4Net = "127.0.0.0/24".parse().unwrap();
+        handle_probe_arp(
+            &mut lazy_probe,
+            "",
+            Ipv4Addr::LOCALHOST,
+            &lo_net,
+            Ipv4Addr::new(127, 0, 0, 2),
+        )
+        .await;
+        assert!(lazy_probe.is_some());
     }
 
     #[test]
