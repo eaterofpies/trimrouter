@@ -254,35 +254,39 @@ pub fn attach_dhcp_bpf_filter(fd: RawFd, target_port: u16) -> Result<(), std::io
 }
 
 pub fn open_raw_socket(ifname: &str, target_port: u16) -> Result<RawPacketSocket, String> {
-    // Create the packet raw socket
+    // Open with protocol 0 so the kernel delivers zero packets until the BPF filter is
+    // attached and the socket is bound to the target interface and ETH_P_IP.
     let socket = Socket::new(
         Domain::from(libc::AF_PACKET),
         Type::RAW,
-        Some(Protocol::from((libc::ETH_P_IP as u16).to_be() as i32)),
+        Some(Protocol::from(0)),
     )
     .map_err(|e| format!("socket(AF_PACKET) failed: {}", e))?;
 
-    // Enable nonblocking mode in pure Rust
     socket
         .set_nonblocking(true)
         .map_err(|e| format!("Failed to set nonblocking mode: {}", e))?;
 
-    // Resolve interface name to its index
+    attach_dhcp_bpf_filter(socket.as_raw_fd(), target_port)
+        .map_err(|e| format!("SO_ATTACH_FILTER failed: {}", e))?;
+
     let c_ifname =
         std::ffi::CString::new(ifname).map_err(|e| format!("Invalid interface name: {}", e))?;
+    // SAFETY: `c_ifname` is a valid NUL-terminated C string.
     let if_index = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) };
     if if_index == 0 {
         return Err(format!("Interface not found: {}", ifname));
     }
 
-    // Set up Link-Layer address struct
+    // SAFETY: `libc::sockaddr_ll` is a plain-old-data C struct valid when zero-initialized.
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     addr.sll_family = libc::AF_PACKET as u16;
     addr.sll_protocol = (libc::ETH_P_IP as u16).to_be();
     addr.sll_ifindex = if_index as i32;
 
-    // Wrap in SockAddr and bind
     let mut storage = socket2::SockAddrStorage::zeroed();
+    // SAFETY: `sockaddr_ll` fits within `SockAddrStorage` (verified by `size_of` at bind)
+    // and both pointers are valid, non-overlapping stack allocations.
     let sockaddr = unsafe {
         let storage_ptr = &mut storage as *mut socket2::SockAddrStorage as *mut u8;
         std::ptr::copy_nonoverlapping(
@@ -299,9 +303,6 @@ pub fn open_raw_socket(ifname: &str, target_port: u16) -> Result<RawPacketSocket
     socket
         .bind(&sockaddr)
         .map_err(|e| format!("bind(AF_PACKET) failed: {}", e))?;
-
-    attach_dhcp_bpf_filter(socket.as_raw_fd(), target_port)
-        .map_err(|e| format!("SO_ATTACH_FILTER failed: {}", e))?;
 
     RawPacketSocket::from_socket(socket)
         .map_err(|e| format!("AsyncFd::register(AF_PACKET) failed: {}", e))

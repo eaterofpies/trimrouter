@@ -46,6 +46,12 @@ fn write_packet_headers(
     udp.set_destination(endpoints.dest_port);
     udp.set_length((udp_header_len + payload.len()) as u16);
     udp.set_payload(payload);
+    let udp_checksum = pnet::packet::udp::ipv4_checksum(
+        &udp.to_immutable(),
+        &endpoints.src_ip,
+        &endpoints.dest_ip,
+    );
+    udp.set_checksum(udp_checksum);
 
     Some(())
 }
@@ -163,6 +169,9 @@ mod tests {
         assert_eq!(udp.get_destination(), dest_port);
         assert_eq!(udp.get_length() as usize, 8 + payload.len());
         assert_eq!(udp.payload(), payload);
+        assert_ne!(udp.get_checksum(), 0);
+        let expected_udp_checksum = pnet::packet::udp::ipv4_checksum(&udp, &src_ip, &dest_ip);
+        assert_eq!(udp.get_checksum(), expected_udp_checksum);
     }
 
     #[test]
