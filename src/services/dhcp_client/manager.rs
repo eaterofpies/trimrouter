@@ -146,7 +146,7 @@ struct DhcpClientMonitorParams {
 }
 
 fn start_parent_supervisor_task(
-    parent_ipc: IpcEndpoint<DhcpClientToParentMsg>,
+    parent_ipc: IpcEndpoint<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>,
     raw_sock: RawPacketSocket,
     params: DhcpClientMonitorParams,
 ) -> Result<JoinHandle<()>, ServiceError> {
@@ -295,7 +295,7 @@ async fn handle_send_request(
 }
 
 async fn handle_apply_wan_lease_ipc(
-    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
+    ipc: &IpcEndpoint<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>,
     lease_tx: &WanLeaseSender,
     wan_interface: &str,
     ip_address: Ipv4Addr,
@@ -338,7 +338,7 @@ async fn handle_apply_wan_lease_ipc(
 
 async fn handle_client_ipc_msg(
     msg: DhcpClientToParentMsg,
-    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
+    ipc: &IpcEndpoint<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>,
     raw_sock: &RawPacketSocket,
     renew_udp_sock: &mut Option<(Ipv4Addr, TokioUdpSocket)>,
     wan_mac: MacAddr,
@@ -397,7 +397,7 @@ async fn handle_client_ipc_msg(
 async fn forward_raw_client_read(
     read_res: std::io::Result<usize>,
     raw_buf: &[u8],
-    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
+    ipc: &IpcEndpoint<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>,
     backoff: &mut RawSocketErrorBackoff,
 ) -> bool {
     match read_res {
@@ -430,7 +430,7 @@ async fn sleep_optional_backoff(deadline: Option<tokio::time::Instant>) {
 
 async fn handle_client_ipc_event(
     ipc_msg: std::io::Result<Option<DhcpClientToParentMsg>>,
-    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
+    ipc: &IpcEndpoint<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>,
     raw_sock: &RawPacketSocket,
     renew_udp_sock: &mut Option<(Ipv4Addr, TokioUdpSocket)>,
     wan_mac: MacAddr,
@@ -453,7 +453,7 @@ async fn handle_client_ipc_event(
 }
 
 async fn run_parent_dhcp_monitor(
-    ipc: IpcEndpoint<DhcpClientToParentMsg>,
+    ipc: IpcEndpoint<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>,
     raw_sock: RawPacketSocket,
     mut params: DhcpClientMonitorParams,
 ) {
@@ -498,12 +498,14 @@ async fn run_parent_dhcp_monitor(
     }
 }
 
+type DhcpClientParentIpc = IpcEndpoint<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>;
+
 fn setup_dhcp_client_attempt(
     wan_interface: &str,
 ) -> Result<
     (
         crate::cli::WorkerService,
-        (IpcEndpoint<DhcpClientToParentMsg>, RawPacketSocket),
+        (DhcpClientParentIpc, RawPacketSocket),
     ),
     ServiceError,
 > {
@@ -785,9 +787,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_apply_wan_lease_ipc_sends_lease_rejected_on_invalid_or_failed_apply() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpClientToParentMsg,
+            DhcpClientParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let (lease_tx, lease_rx) = tokio::sync::watch::channel(WanLease::default());
 

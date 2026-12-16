@@ -11,14 +11,15 @@ use tokio_seqpacket::UnixSeqpacket;
 
 /// Represents a strongly-typed bidirectional Unix domain SEQPACKET IPC channel.
 ///
-/// Features native datagram message boundaries with connection lifecycle & EOF detection.
-pub struct IpcEndpoint<InMsg> {
-    pub socket: UnixSeqpacket,
+/// Features native datagram message boundaries with connection lifecycle & EOF detection
+/// and compile-time enforcement of both inbound (`InMsg`) and outbound (`OutMsg`) message types.
+pub struct IpcEndpoint<InMsg, OutMsg> {
+    socket: UnixSeqpacket,
     recv_buf: Mutex<Vec<u8>>,
-    _phantom: PhantomData<fn() -> InMsg>,
+    _phantom: PhantomData<fn(OutMsg) -> InMsg>,
 }
 
-impl<InMsg: for<'a> Deserialize<'a>> IpcEndpoint<InMsg> {
+impl<InMsg: for<'a> Deserialize<'a>, OutMsg: Serialize> IpcEndpoint<InMsg, OutMsg> {
     pub fn new(socket: UnixSeqpacket) -> Self {
         Self {
             socket,
@@ -59,7 +60,7 @@ impl<InMsg: for<'a> Deserialize<'a>> IpcEndpoint<InMsg> {
         Ok(Some(msg))
     }
 
-    pub async fn send<OutMsg: Serialize>(&self, msg: &OutMsg) -> Result<(), IoError> {
+    pub async fn send(&self, msg: &OutMsg) -> Result<(), IoError> {
         let serialized =
             postcard::to_stdvec(msg).map_err(|e| IoError::new(ErrorKind::InvalidData, e))?;
         if serialized.len() > MAX_IPC_MSG_LEN {
@@ -77,8 +78,8 @@ impl<InMsg: for<'a> Deserialize<'a>> IpcEndpoint<InMsg> {
     }
 }
 
-pub fn create_ipc_channel<InMsg: for<'a> Deserialize<'a>>()
--> Result<(IpcEndpoint<InMsg>, OwnedFd), IoError> {
+pub fn create_ipc_channel<InMsg: for<'a> Deserialize<'a>, OutMsg: Serialize>()
+-> Result<(IpcEndpoint<InMsg, OutMsg>, OwnedFd), IoError> {
     let (s1, s2) = UnixSeqpacket::pair()?;
     // SAFETY: `into_raw_fd()` consumes `s2` and transfers sole ownership of the valid,
     // open Unix SEQPACKET file descriptor to `OwnedFd` without closing it.
@@ -264,8 +265,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_roundtrip_all_message_types() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         // 1. DhcpClientToParentMsg::ApplyWanLease (with gateway and routerless)
@@ -297,9 +299,12 @@ mod tests {
 
         // 3. DhcpServerParentToWorkerMsg
         let (parent_server_ipc, child_server_fd) =
-            create_ipc_channel::<DhcpServerWorkerToParentMsg>().unwrap();
-        let child_server_ipc: IpcEndpoint<DhcpServerParentToWorkerMsg> =
-            IpcEndpoint::from_owned_fd(child_server_fd).unwrap();
+            create_ipc_channel::<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>()
+                .unwrap();
+        let child_server_ipc: IpcEndpoint<
+            DhcpServerParentToWorkerMsg,
+            DhcpServerWorkerToParentMsg,
+        > = IpcEndpoint::from_owned_fd(child_server_fd).unwrap();
 
         let server_msg = DhcpServerParentToWorkerMsg::AddNeighbor {
             ip_address: Ipv4Addr::new(192, 168, 1, 10),
@@ -322,8 +327,9 @@ mod tests {
         assert_eq!(received, static_leases_msg);
 
         // 4. DnsParentToWorkerMsg::SetUpstreamResolvers
-        let (parent_dns_ipc, child_dns_fd) = create_ipc_channel::<DnsWorkerToParentMsg>().unwrap();
-        let child_dns_ipc: IpcEndpoint<DnsParentToWorkerMsg> =
+        let (parent_dns_ipc, child_dns_fd) =
+            create_ipc_channel::<DnsWorkerToParentMsg, DnsParentToWorkerMsg>().unwrap();
+        let child_dns_ipc: IpcEndpoint<DnsParentToWorkerMsg, DnsWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_dns_fd).unwrap();
 
         let dns_msg = DnsParentToWorkerMsg::SetUpstreamResolvers {
@@ -372,8 +378,8 @@ mod tests {
 
         // 5. SntpClientToParentMsg::SetSystemTime
         let (parent_sntp_ipc, child_sntp_fd) =
-            create_ipc_channel::<SntpClientToParentMsg>().unwrap();
-        let child_sntp_ipc: IpcEndpoint<SntpParentToClientMsg> =
+            create_ipc_channel::<SntpClientToParentMsg, SntpParentToClientMsg>().unwrap();
+        let child_sntp_ipc: IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_sntp_fd).unwrap();
 
         let sntp_msg = SntpClientToParentMsg::SetSystemTime {
@@ -387,9 +393,12 @@ mod tests {
 
         // 6. ObservabilityParentToWorkerMsg::LogBatch & LogLine
         let (parent_obs_ipc, child_obs_fd) =
-            create_ipc_channel::<ObservabilityWorkerToParentMsg>().unwrap();
-        let child_obs_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg> =
-            IpcEndpoint::from_owned_fd(child_obs_fd).unwrap();
+            create_ipc_channel::<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>()
+                .unwrap();
+        let child_obs_ipc: IpcEndpoint<
+            ObservabilityParentToWorkerMsg,
+            ObservabilityWorkerToParentMsg,
+        > = IpcEndpoint::from_owned_fd(child_obs_fd).unwrap();
 
         let batch_msg = ObservabilityParentToWorkerMsg::LogBatch {
             lines: vec![
@@ -471,8 +480,8 @@ mod tests {
         assert_eq!(received, req_msg);
 
         let (parent_wan_ipc, child_wan_fd) =
-            create_ipc_channel::<DhcpClientParentToWorkerMsg>().unwrap();
-        let child_wan_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+            create_ipc_channel::<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>().unwrap();
+        let child_wan_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_wan_fd).unwrap();
         let raw_pkt_msg = DhcpClientParentToWorkerMsg::RawPacket {
             frame: vec![1, 2, 3, 4, 5],
@@ -527,8 +536,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_endpoint_cancellation_safety() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientToParentMsg> =
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         // 1. Poll recv() inside select with immediate timeout: must cancel cleanly without hanging
@@ -553,7 +563,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_recv_eof_returns_none() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>().unwrap();
         drop(child_fd); // Close child socket immediately
 
         let res: Option<DhcpClientToParentMsg> = parent_ipc.recv().await.unwrap();
@@ -562,7 +573,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_recv_corrupted_payload_returns_err() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>().unwrap();
         let child_socket = UnixSeqpacket::try_from(child_fd).unwrap();
 
         // Send invalid postcard payload
@@ -575,7 +587,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_send_oversized_payload_rejected() {
-        let (parent_ipc, _child_fd) = create_ipc_channel::<DnsParentToWorkerMsg>().unwrap();
+        let (parent_ipc, _child_fd) =
+            create_ipc_channel::<DnsWorkerToParentMsg, DnsParentToWorkerMsg>().unwrap();
 
         // Create an oversized message with > 64KB of DNS servers
         let oversized_servers: Vec<Ipv4Addr> =
@@ -593,7 +606,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_recv_rejects_trailing_bytes_and_reuses_buffer() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DhcpClientToParentMsg, DhcpClientParentToWorkerMsg>().unwrap();
         let child_socket = UnixSeqpacket::try_from(child_fd).unwrap();
 
         let initial_ptr = parent_ipc.recv_buf.lock().await.as_ptr();

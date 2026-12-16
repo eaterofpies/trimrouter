@@ -56,7 +56,7 @@ pub fn run_dhcp_server_worker(
         DHCP_SERVER_UID,
         DHCP_SERVER_GID,
         ipc_fd,
-        |ipc: IpcEndpoint<DhcpServerParentToWorkerMsg>| async move {
+        |ipc: IpcEndpoint<DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg>| async move {
             let leases = spawn_lease_actor();
             sync_initial_static_leases(&ipc, &leases).await?;
 
@@ -69,7 +69,7 @@ pub fn run_dhcp_server_worker(
 }
 
 async fn sync_initial_static_leases(
-    ipc: &IpcEndpoint<DhcpServerParentToWorkerMsg>,
+    ipc: &IpcEndpoint<DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg>,
     leases: &LeaseHandle,
 ) -> Result<(), std::io::Error> {
     match ipc.recv().await {
@@ -113,7 +113,7 @@ async fn sync_initial_static_leases(
 
 async fn send_worker_heartbeat_and_evictions(
     leases: &LeaseHandle,
-    ipc: &IpcEndpoint<DhcpServerParentToWorkerMsg>,
+    ipc: &IpcEndpoint<DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg>,
 ) {
     let active_leases = leases.get_active_leases().await;
     if let Err(e) = ipc
@@ -183,7 +183,7 @@ async fn handle_server_parent_msg(
 async fn run_server_loop(
     config: Arc<ServerConfig>,
     leases: LeaseHandle,
-    ipc: IpcEndpoint<DhcpServerParentToWorkerMsg>,
+    ipc: IpcEndpoint<DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg>,
 ) -> Result<(), std::io::Error> {
     let mut heartbeat_timer = interval(SERVER_HEARTBEAT_INTERVAL);
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<DhcpServerWorkerToParentMsg>(32);
@@ -1410,9 +1410,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_initial_static_leases_success() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpServerWorkerToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpServerParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpServerWorkerToParentMsg,
+            DhcpServerParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         let leases = spawn_lease_actor();
@@ -1439,9 +1442,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_initial_static_leases_eof_fails() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpServerWorkerToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpServerParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpServerWorkerToParentMsg,
+            DhcpServerParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         drop(parent_ipc);
 
@@ -1786,8 +1792,14 @@ mod tests {
     async fn test_sync_initial_static_leases_fails_closed_on_unexpected_message_or_eof() {
         // 1. Unexpected AddNeighbor before SetStaticLeases must return InvalidData
         let (parent_sock, worker_sock) = tokio_seqpacket::UnixSeqpacket::pair().unwrap();
-        let parent_ipc = IpcEndpoint::<DhcpServerWorkerToParentMsg>::new(parent_sock);
-        let worker_ipc = IpcEndpoint::<DhcpServerParentToWorkerMsg>::new(worker_sock);
+        let parent_ipc =
+            IpcEndpoint::<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>::new(
+                parent_sock,
+            );
+        let worker_ipc =
+            IpcEndpoint::<DhcpServerParentToWorkerMsg, DhcpServerWorkerToParentMsg>::new(
+                worker_sock,
+            );
         let leases = spawn_lease_actor();
 
         parent_ipc

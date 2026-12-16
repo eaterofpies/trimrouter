@@ -136,7 +136,7 @@ fn truncate_log_line(mut line: String) -> String {
 }
 
 async fn push_status_snapshot(
-    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
     receivers: &ObservabilityReceivers,
     lan_interface: &str,
     lan_ip: &str,
@@ -191,7 +191,7 @@ fn chunk_log_lines_for_ipc(lines: Vec<String>, max_batch_bytes: usize) -> Vec<Ve
 }
 
 async fn push_initial_logs(
-    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
 ) -> Result<(), IoError> {
     let recent = get_recent_logs(MAX_RING_BUFFER_LINES, None);
     for lines in chunk_log_lines_for_ipc(recent, MAX_IPC_LOG_BATCH_BYTES) {
@@ -227,7 +227,7 @@ async fn wait_any_status_change(receivers: &mut ObservabilityReceivers) {
 
 async fn forward_log_broadcast(
     log_res: Result<String, RecvError>,
-    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
 ) -> bool {
     match log_res {
         Ok(line) => {
@@ -246,7 +246,7 @@ async fn forward_log_broadcast(
 }
 
 async fn sync_initial_observability_state(
-    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    ipc: &IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
     params: &ObservabilityMonitorParams,
     cpu_sampler: &mut CpuUsageSampler,
 ) -> bool {
@@ -278,7 +278,7 @@ async fn sync_initial_observability_state(
 }
 
 async fn run_parent_observability_monitor(
-    ipc: IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    ipc: IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
     mut params: ObservabilityMonitorParams,
 ) {
     info!(
@@ -330,7 +330,13 @@ fn setup_observability_attempt(
     lan_interface: &str,
     lan_ip: &str,
     port: u16,
-) -> Result<(WorkerService, IpcEndpoint<ObservabilityWorkerToParentMsg>), ServiceError> {
+) -> Result<
+    (
+        WorkerService,
+        IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
+    ),
+    ServiceError,
+> {
     let listener = create_bound_std_tcp_listener(lan_interface, lan_ip, port)?;
     let bind_addr = listener.local_addr().map_err(ServiceError::Io)?;
     let (parent_ipc, child_ipc) = create_ipc_channel()?;
@@ -351,7 +357,7 @@ fn setup_observability_attempt(
 }
 
 fn start_parent_observability_monitor(
-    parent_ipc: IpcEndpoint<ObservabilityWorkerToParentMsg>,
+    parent_ipc: IpcEndpoint<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>,
     params: ObservabilityMonitorParams,
 ) -> Result<JoinHandle<()>, ServiceError> {
     Ok(tokio::spawn(run_parent_observability_monitor(
@@ -415,8 +421,9 @@ mod tests {
     #[tokio::test]
     async fn test_push_status_snapshot_and_truncate_log_line() {
         let (parent_ipc, child_fd) =
-            create_ipc_channel::<ObservabilityWorkerToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg> =
+            create_ipc_channel::<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>()
+                .unwrap();
+        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         let (_lease_tx, lease_rx) = watch::channel(crate::services::WanLease::default());
@@ -534,8 +541,9 @@ mod tests {
     #[tokio::test]
     async fn test_chunk_log_lines_for_ipc_stays_within_max_ipc_msg_len() {
         let (parent_ipc, child_fd) =
-            create_ipc_channel::<ObservabilityWorkerToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg> =
+            create_ipc_channel::<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>()
+                .unwrap();
+        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         // 20 max-length (4096-byte) lines total ~82 KB > MAX_IPC_MSG_LEN (66,560 bytes)

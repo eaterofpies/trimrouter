@@ -95,7 +95,7 @@ enum ParseAckResult {
 
 pub(crate) struct DhcpClientInternal {
     mac: MacAddr,
-    ipc: IpcEndpoint<DhcpClientParentToWorkerMsg>,
+    ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg>,
 }
 
 impl DhcpClientInternal {
@@ -586,7 +586,7 @@ pub fn run_dhcp_client_worker(
         DHCP_CLIENT_UID,
         DHCP_CLIENT_GID,
         ipc_fd,
-        |ipc: IpcEndpoint<DhcpClientParentToWorkerMsg>| async move {
+        |ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg>| async move {
             let client = DhcpClientInternal { mac, ipc };
             client.run().await;
             Ok(())
@@ -1367,9 +1367,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_recv_dhcp_packet_emits_periodic_heartbeats_during_long_wait() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpClientToParentMsg,
+            DhcpClientParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         let client = DhcpClientInternal {
@@ -1400,9 +1403,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_apply_lease_config_rejects_bad_mask_and_preserves_routerless_gateway() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpClientToParentMsg,
+            DhcpClientParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let client = DhcpClientInternal {
             mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
@@ -1460,9 +1466,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_bound_interval_aborts_on_parent_lease_rejected() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpClientToParentMsg,
+            DhcpClientParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let client = DhcpClientInternal {
             mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
@@ -1500,9 +1509,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_bound_interval_ignores_stray_packets_until_deadline() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpClientToParentMsg,
+            DhcpClientParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let client = DhcpClientInternal {
             mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
@@ -1532,9 +1544,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_restart_delay_bounded_under_raw_packets() {
-        let (parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+        let (parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            DhcpClientToParentMsg,
+            DhcpClientParentToWorkerMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg, DhcpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let client = DhcpClientInternal {
             mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),

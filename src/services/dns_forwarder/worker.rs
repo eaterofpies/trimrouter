@@ -6,8 +6,8 @@ use crate::services::dns_forwarder::{
 };
 use crate::services::ipc::{DnsParentToWorkerMsg, DnsStatsInfo, DnsWorkerToParentMsg, IpcEndpoint};
 use crate::services::utils::{
-    DNS_FORWARDER_GID, DNS_FORWARDER_UID, LOCAL_DOMAIN, MDNS_DOMAIN, async_tcp_listener,
-    async_udp_socket, run_sandboxed_worker,
+    DNS_FORWARDER_GID, DNS_FORWARDER_UID, LOCAL_DOMAIN, MDNS_DOMAIN, SeccompProfile,
+    async_tcp_listener, async_udp_socket, run_sandboxed_worker_with_profile,
 };
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::A, rdata::PTR};
@@ -358,12 +358,13 @@ pub fn run_dns_forwarder_worker(
     dns_socket_fd: OwnedFd,
     dns_tcp_listener_fd: OwnedFd,
 ) -> Result<(), IoError> {
-    run_sandboxed_worker(
+    run_sandboxed_worker_with_profile(
         DNS_FORWARDER_SERVICE_NAME,
         DNS_FORWARDER_UID,
         DNS_FORWARDER_GID,
+        SeccompProfile::TcpServer,
         ipc_fd,
-        |ipc: IpcEndpoint<DnsParentToWorkerMsg>| async move {
+        |ipc: IpcEndpoint<DnsParentToWorkerMsg, DnsWorkerToParentMsg>| async move {
             let dns_socket = async_udp_socket(dns_socket_fd)?;
             let dns_tcp_listener = async_tcp_listener(dns_tcp_listener_fd)?;
             run_forwarder_loop(dns_socket, dns_tcp_listener, ipc).await;
@@ -373,7 +374,7 @@ pub fn run_dns_forwarder_worker(
 }
 
 async fn wait_for_initial_dns_config(
-    ipc: &IpcEndpoint<DnsParentToWorkerMsg>,
+    ipc: &IpcEndpoint<DnsParentToWorkerMsg, DnsWorkerToParentMsg>,
     upstream_servers: &mut Vec<Ipv4Addr>,
     local_hosts: &mut HashMap<String, Ipv4Addr>,
     local_ips: &mut HashMap<Ipv4Addr, String>,
@@ -612,7 +613,7 @@ async fn sleep_tcp_accept_backoff(until: Option<Instant>) {
 }
 
 fn spawn_worker_ipc_writer(
-    ipc: Arc<IpcEndpoint<DnsParentToWorkerMsg>>,
+    ipc: Arc<IpcEndpoint<DnsParentToWorkerMsg, DnsWorkerToParentMsg>>,
     mut upstream_req_rx: MpscReceiver<DnsWorkerToParentMsg>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -631,7 +632,7 @@ fn spawn_worker_ipc_writer(
 async fn run_forwarder_loop(
     dns_socket: UdpSocket,
     dns_tcp_listener: TcpListener,
-    ipc: IpcEndpoint<DnsParentToWorkerMsg>,
+    ipc: IpcEndpoint<DnsParentToWorkerMsg, DnsWorkerToParentMsg>,
 ) {
     let (upstream_req_tx, upstream_req_rx) =
         mpsc_channel::<DnsWorkerToParentMsg>(UPSTREAM_IPC_CHANNEL_CAPACITY);
@@ -3881,9 +3882,11 @@ mod tests {
     #[tokio::test]
     async fn test_wait_for_initial_dns_config_applies_resolvers_and_hosts_before_ready() {
         let (parent_ipc, worker_fd) =
-            create_ipc_channel::<DnsWorkerToParentMsg>().expect("create_ipc_channel");
+            create_ipc_channel::<DnsWorkerToParentMsg, DnsParentToWorkerMsg>()
+                .expect("create_ipc_channel");
         let worker_ipc =
-            IpcEndpoint::<DnsParentToWorkerMsg>::from_owned_fd(worker_fd).expect("worker ipc");
+            IpcEndpoint::<DnsParentToWorkerMsg, DnsWorkerToParentMsg>::from_owned_fd(worker_fd)
+                .expect("worker ipc");
 
         let resolver = Ipv4Addr::new(1, 1, 1, 1);
         let host_ip = Ipv4Addr::new(192, 168, 1, 42);
@@ -3928,9 +3931,11 @@ mod tests {
     #[tokio::test]
     async fn test_wait_for_initial_dns_config_returns_false_on_early_eof() {
         let (parent_ipc, worker_fd) =
-            create_ipc_channel::<DnsWorkerToParentMsg>().expect("create_ipc_channel");
+            create_ipc_channel::<DnsWorkerToParentMsg, DnsParentToWorkerMsg>()
+                .expect("create_ipc_channel");
         let worker_ipc =
-            IpcEndpoint::<DnsParentToWorkerMsg>::from_owned_fd(worker_fd).expect("worker ipc");
+            IpcEndpoint::<DnsParentToWorkerMsg, DnsWorkerToParentMsg>::from_owned_fd(worker_fd)
+                .expect("worker ipc");
         drop(parent_ipc);
 
         let mut resolvers = Vec::new();

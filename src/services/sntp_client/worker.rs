@@ -110,7 +110,7 @@ pub fn run_sntp_client_worker(ipc_fd: OwnedFd, ntp_socket_fd: OwnedFd) -> Result
         SNTP_UID,
         SNTP_GID,
         ipc_fd,
-        |ipc: IpcEndpoint<SntpParentToClientMsg>| async move {
+        |ipc: IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg>| async move {
             let ntp_socket = crate::services::utils::async_udp_socket(ntp_socket_fd)?;
             run_sntp_worker_loop(ipc, &ntp_socket).await;
             Ok(())
@@ -118,7 +118,10 @@ pub fn run_sntp_client_worker(ipc_fd: OwnedFd, ntp_socket_fd: OwnedFd) -> Result
     )
 }
 
-async fn run_sntp_worker_loop(ipc: IpcEndpoint<SntpParentToClientMsg>, ntp_socket: &UdpSocket) {
+async fn run_sntp_worker_loop(
+    ipc: IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg>,
+    ntp_socket: &UdpSocket,
+) {
     let mut current_retry_delay = RETRY_INTERVAL;
     // `tokio::time::interval` ticks immediately at t=0, triggering the initial startup sync
     // without duplicating `ResolveTimeServer`.
@@ -166,7 +169,7 @@ fn retry_sync_schedule(current_retry_delay: Duration) -> SyncScheduleResult {
 
 async fn handle_time_server_resolved(
     result: Result<std::net::Ipv4Addr, String>,
-    ipc: &IpcEndpoint<SntpParentToClientMsg>,
+    ipc: &IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg>,
     ntp_socket: &UdpSocket,
     current_retry_delay: Duration,
 ) -> SyncScheduleResult {
@@ -228,7 +231,7 @@ fn datetime_to_time_components(chrono_dt: DateTime<Utc>) -> Option<TimeComponent
 }
 
 async fn send_time_to_parent(
-    ipc: &IpcEndpoint<SntpParentToClientMsg>,
+    ipc: &IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg>,
     chrono_dt: DateTime<Utc>,
     stratum: u8,
 ) {
@@ -364,9 +367,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_time_server_resolved_error_schedules_retry() {
-        let (_parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<SntpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<SntpParentToClientMsg> =
+        let (_parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            SntpClientToParentMsg,
+            SntpParentToClientMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
@@ -431,9 +437,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_time_server_resolved_invalid_ip() {
-        let (_parent_ipc, child_fd) =
-            crate::services::ipc::create_ipc_channel::<SntpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<SntpParentToClientMsg> =
+        let (_parent_ipc, child_fd) = crate::services::ipc::create_ipc_channel::<
+            SntpClientToParentMsg,
+            SntpParentToClientMsg,
+        >()
+        .unwrap();
+        let child_ipc: IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 

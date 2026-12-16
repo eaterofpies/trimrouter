@@ -1,9 +1,12 @@
-use crate::services::ipc::{IpcEndpoint, ObservabilityParentToWorkerMsg};
+use crate::services::ipc::{
+    IpcEndpoint, ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg,
+};
 use crate::services::observability::OBSERVABILITY_SERVICE_NAME;
 use crate::services::observability::server::{HttpServer, WorkerLogStore};
 use crate::services::observability::status::StatusResponse;
 use crate::services::utils::{
-    OBSERVABILITY_GID, OBSERVABILITY_UID, async_tcp_listener, run_sandboxed_worker,
+    OBSERVABILITY_GID, OBSERVABILITY_UID, SeccompProfile, async_tcp_listener,
+    run_sandboxed_worker_with_profile,
 };
 use log::{info, warn};
 use std::io::Error as IoError;
@@ -17,12 +20,13 @@ pub fn run_observability_worker(
     http_listener_fd: OwnedFd,
     lan_ip: String,
 ) -> Result<(), IoError> {
-    run_sandboxed_worker(
+    run_sandboxed_worker_with_profile(
         OBSERVABILITY_SERVICE_NAME,
         OBSERVABILITY_UID,
         OBSERVABILITY_GID,
+        SeccompProfile::TcpServer,
         ipc_fd,
-        |ipc: IpcEndpoint<ObservabilityParentToWorkerMsg>| async move {
+        |ipc: IpcEndpoint<ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg>| async move {
             let listener = async_tcp_listener(http_listener_fd)?;
             run_observability_loop(listener, lan_ip, ipc).await;
             Ok(())
@@ -31,7 +35,7 @@ pub fn run_observability_worker(
 }
 
 async fn wait_for_initial_snapshot(
-    ipc: &IpcEndpoint<ObservabilityParentToWorkerMsg>,
+    ipc: &IpcEndpoint<ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg>,
     log_store: &WorkerLogStore,
 ) -> Option<StatusResponse> {
     loop {
@@ -82,7 +86,7 @@ fn apply_parent_msg(
 pub(super) async fn run_observability_loop(
     listener: TcpListener,
     lan_ip: String,
-    ipc: IpcEndpoint<ObservabilityParentToWorkerMsg>,
+    ipc: IpcEndpoint<ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg>,
 ) {
     let log_store = Arc::new(WorkerLogStore::new());
     let Some(initial_status) = wait_for_initial_snapshot(&ipc, &log_store).await else {
@@ -122,7 +126,7 @@ pub(super) async fn run_observability_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::ipc::{ObservabilityWorkerToParentMsg, create_ipc_channel};
+    use crate::services::ipc::create_ipc_channel;
     use crate::services::observability::status::{
         LogsResponse, ObservabilityReceivers, collect_status_response,
     };
@@ -152,8 +156,9 @@ mod tests {
     #[tokio::test]
     async fn test_observability_worker_loop_serves_pushed_status_and_logs() {
         let (parent_ipc, child_fd) =
-            create_ipc_channel::<ObservabilityWorkerToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg> =
+            create_ipc_channel::<ObservabilityWorkerToParentMsg, ObservabilityParentToWorkerMsg>()
+                .unwrap();
+        let child_ipc: IpcEndpoint<ObservabilityParentToWorkerMsg, ObservabilityWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

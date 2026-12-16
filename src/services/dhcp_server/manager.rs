@@ -69,7 +69,7 @@ impl DhcpServer {
 }
 
 fn start_parent_arp_listener(
-    parent_ipc: IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    parent_ipc: IpcEndpoint<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>,
     raw_sock: RawPacketSocket,
     params: DhcpMonitorParams,
 ) -> Result<JoinHandle<()>, ServiceError> {
@@ -327,7 +327,7 @@ async fn handle_probe_arp(
 
 async fn sync_initial_lan_neighbors(
     handle: &Handle,
-    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>,
     lan_ifindex: Option<u32>,
     lan_net: &Ipv4Net,
     lan_gateway_ip: Ipv4Addr,
@@ -517,7 +517,7 @@ async fn handle_worker_ipc_msg(
 async fn forward_raw_server_read(
     read_res: std::io::Result<usize>,
     raw_buf: &[u8],
-    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>,
     backoff: &mut RawSocketErrorBackoff,
 ) -> bool {
     match read_res {
@@ -547,7 +547,7 @@ async fn forward_neighbor_update(
     lan_ifindex: Option<u32>,
     lan_net: &Ipv4Net,
     lan_gateway_ip: Ipv4Addr,
-    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>,
 ) -> bool {
     let Some((ip, mac)) =
         parse_neighbor_update(payload, lan_ifindex, Some(lan_net), Some(lan_gateway_ip))
@@ -577,7 +577,7 @@ struct DhcpServerMonitorRuntime {
 }
 
 async fn init_dhcp_server_monitor(
-    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    ipc: &IpcEndpoint<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>,
     params: &DhcpMonitorParams,
     handle: &Handle,
 ) -> Option<DhcpServerMonitorRuntime> {
@@ -669,7 +669,7 @@ async fn sleep_optional_deadline(deadline: Option<tokio::time::Instant>) {
 }
 
 async fn run_parent_dhcp_server_monitor(
-    ipc: IpcEndpoint<DhcpServerWorkerToParentMsg>,
+    ipc: IpcEndpoint<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>,
     raw_sock: RawPacketSocket,
     mut params: DhcpMonitorParams,
 ) {
@@ -779,13 +779,15 @@ pub fn parse_neighbor_update(
     parse_neighbour_message(msg, lan_ifindex, lan_net, lan_gateway_ip)
 }
 
+type DhcpServerParentIpc = IpcEndpoint<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>;
+
 fn setup_dhcp_server_attempt(
     lan_interface: &str,
     lan_ip: &str,
 ) -> Result<
     (
         crate::cli::WorkerService,
-        (IpcEndpoint<DhcpServerWorkerToParentMsg>, RawPacketSocket),
+        (DhcpServerParentIpc, RawPacketSocket),
     ),
     ServiceError,
 > {
@@ -1155,7 +1157,10 @@ mod tests {
     async fn test_init_dhcp_server_monitor_fails_closed_when_static_lease_send_fails() {
         let (parent_sock, worker_sock) = tokio_seqpacket::UnixSeqpacket::pair().unwrap();
         drop(worker_sock); // Close peer so SetStaticLeases IPC send fails immediately
-        let parent_ipc = IpcEndpoint::<DhcpServerWorkerToParentMsg>::new(parent_sock);
+        let parent_ipc =
+            IpcEndpoint::<DhcpServerWorkerToParentMsg, DhcpServerParentToWorkerMsg>::new(
+                parent_sock,
+            );
         let (_conn, handle, _msgs) = rtnetlink::new_connection().unwrap();
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (leases_tx, _leases_rx) = tokio::sync::watch::channel(Vec::new());

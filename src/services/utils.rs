@@ -5,8 +5,9 @@ use dhcproto::{Decodable, Decoder};
 use futures_util::TryStreamExt;
 use libc::{SO_ATTACH_FILTER, SOL_SOCKET, sock_filter, sock_fprog, socklen_t};
 use log::{debug, info, warn};
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
-use nix::unistd::{Gid, Uid, chdir, chroot, setgroups, setresgid, setresuid};
+use nix::fcntl::{FcntlArg, OFlag, fcntl, open};
+use nix::sys::stat::{Mode, fchmod};
+use nix::unistd::{Gid, Uid, chdir, chroot, fchdir, setgroups, setresgid, setresuid};
 use pktbaffle::{LinkType, Program, Target, compile};
 use pnet::packet::Packet;
 use pnet::packet::ethernet::{EtherTypes, EthernetPacket};
@@ -19,14 +20,13 @@ use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::BTreeMap;
 use std::convert::TryInto;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
@@ -511,7 +511,15 @@ const ALLOWED_PRCTL_OPTIONS: &[libc::c_int] = &[
     libc::PR_GET_SECCOMP,
 ];
 
-const ALLOWED_SYSCALLS: &[libc::c_long] = &[
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeccompProfile {
+    /// Minimal syscall set for UDP/IPC-only workers (SNTP, DHCP client/server).
+    Base,
+    /// Extends `Base` with TCP listener syscalls (`accept`, `accept4`, `getpeername`).
+    TcpServer,
+}
+
+const BASE_ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_read,
     libc::SYS_write,
     libc::SYS_close,
@@ -529,10 +537,6 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_fcntl,
     libc::SYS_getsockopt,
     libc::SYS_setsockopt,
-    #[cfg(not(target_arch = "aarch64"))]
-    libc::SYS_accept,
-    libc::SYS_accept4,
-    libc::SYS_getpeername,
     libc::SYS_getsockname,
     #[cfg(not(target_arch = "aarch64"))]
     libc::SYS_epoll_create,
@@ -563,7 +567,6 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_rt_sigprocmask,
     libc::SYS_rt_sigreturn,
     libc::SYS_sigaltstack,
-    libc::SYS_rt_sigqueueinfo,
     libc::SYS_getpid,
     libc::SYS_getuid,
     libc::SYS_geteuid,
@@ -571,9 +574,13 @@ const ALLOWED_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_getegid,
     libc::SYS_getrandom,
     libc::SYS_uname,
+];
+
+const TCP_SERVER_EXTRA_SYSCALLS: &[libc::c_long] = &[
     #[cfg(not(target_arch = "aarch64"))]
-    libc::SYS_pipe,
-    libc::SYS_pipe2,
+    libc::SYS_accept,
+    libc::SYS_accept4,
+    libc::SYS_getpeername,
 ];
 
 fn build_no_exec_prot_rule(arg_idx: u8) -> Result<SeccompRule, std::io::Error> {
@@ -604,10 +611,15 @@ fn build_allowed_prctl_rules() -> Result<Vec<SeccompRule>, std::io::Error> {
 }
 
 #[allow(clippy::useless_conversion)]
-pub fn build_seccomp_program() -> Result<BpfProgram, std::io::Error> {
+pub fn build_seccomp_program_for(profile: SeccompProfile) -> Result<BpfProgram, std::io::Error> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for &syscall in ALLOWED_SYSCALLS {
+    for &syscall in BASE_ALLOWED_SYSCALLS {
         rules.insert(i64::from(syscall), vec![]);
+    }
+    if profile == SeccompProfile::TcpServer {
+        for &syscall in TCP_SERVER_EXTRA_SYSCALLS {
+            rules.insert(i64::from(syscall), vec![]);
+        }
     }
 
     // Disallow executable mappings (W^X / no-exec) on mmap and mprotect
@@ -635,27 +647,51 @@ pub fn build_seccomp_program() -> Result<BpfProgram, std::io::Error> {
     filter.try_into().map_err(std::io::Error::other)
 }
 
-pub fn apply_seccomp() -> Result<(), std::io::Error> {
-    let prog = build_seccomp_program()?;
+pub fn build_seccomp_program() -> Result<BpfProgram, std::io::Error> {
+    build_seccomp_program_for(SeccompProfile::Base)
+}
+
+pub fn apply_seccomp_for(profile: SeccompProfile) -> Result<(), std::io::Error> {
+    let prog = build_seccomp_program_for(profile)?;
     seccompiler::apply_filter_all_threads(&prog).map_err(std::io::Error::other)?;
     Ok(())
 }
 
-pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), std::io::Error> {
+pub fn apply_seccomp() -> Result<(), std::io::Error> {
+    apply_seccomp_for(SeccompProfile::Base)
+}
+
+fn enter_chroot_jail() -> Result<(), std::io::Error> {
     fs::create_dir_all(CHROOT_JAIL_PATH)?;
-    let sym_meta = fs::symlink_metadata(CHROOT_JAIL_PATH)?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
+    // Open jail with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC so symlink or non-dir races
+    // fail atomically before fchmod/fchdir/chroot.
+    let jail_fd = open(
+        CHROOT_JAIL_PATH,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    fchmod(&jail_fd, Mode::from_bits_truncate(0o555)).map_err(std::io::Error::from)?;
+    fchdir(&jail_fd).map_err(std::io::Error::from)?;
+    chroot(".").map_err(std::io::Error::from)?;
+    chdir("/").map_err(std::io::Error::from)?;
+    drop(jail_fd);
+    Ok(())
+}
+
+pub fn drop_privileges_with_profile(
+    uid: u32,
+    gid: u32,
+    profile: SeccompProfile,
+) -> Result<(), std::io::Error> {
+    if uid == 0 || gid == 0 {
         return Err(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("Chroot jail '{}' is not a real directory", CHROOT_JAIL_PATH),
+            ErrorKind::InvalidInput,
+            "Refusing to drop worker privileges to root UID or GID 0",
         ));
     }
-    let mut perms = sym_meta.permissions();
-    perms.set_mode(0o555);
-    fs::set_permissions(CHROOT_JAIL_PATH, perms)?;
 
-    chroot(CHROOT_JAIL_PATH).map_err(std::io::Error::from)?;
-    chdir("/").map_err(std::io::Error::from)?;
+    enter_chroot_jail()?;
 
     caps::clear(None, caps::CapSet::Bounding).map_err(std::io::Error::other)?;
     caps::clear(None, caps::CapSet::Ambient).map_err(std::io::Error::other)?;
@@ -676,30 +712,36 @@ pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), std::io::Error> {
         return Err(std::io::Error::last_os_error());
     }
 
-    apply_seccomp()?;
+    apply_seccomp_for(profile)?;
 
     Ok(())
 }
 
+pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), std::io::Error> {
+    drop_privileges_with_profile(uid, gid, SeccompProfile::Base)
+}
+
 /// Runs an asynchronous worker function in an unprivileged sandboxed process environment.
 ///
-/// Drops privileges (chroot, supplementary groups, UID/GID, capabilities, NO_NEW_PRIVS,
-/// and seccomp-BPF) synchronously while single-threaded **before** creating a current-thread
-/// Tokio runtime, guaranteeing every thread in the worker is strictly sandboxed.
+/// Builds a single-threaded Tokio runtime first so Tokio can initialize its internal
+/// epoll/eventfd descriptors, then drops privileges synchronously while strictly
+/// single-threaded before executing `worker_fn`.
 ///
 /// NOTE: The provided `IpcEndpoint` must remain in scope for the worker's entire execution.
 /// Dropping it closes the Unix SEQPACKET socket, which the parent supervisor detects as EOF
 /// and terminates the worker.
-pub fn run_sandboxed_worker<InMsg, F, Fut>(
+pub fn run_sandboxed_worker_with_profile<InMsg, OutMsg, F, Fut>(
     service_name: &str,
     uid: u32,
     gid: u32,
+    profile: SeccompProfile,
     ipc_fd: OwnedFd,
     worker_fn: F,
 ) -> Result<(), std::io::Error>
 where
     InMsg: for<'a> Deserialize<'a>,
-    F: FnOnce(IpcEndpoint<InMsg>) -> Fut,
+    OutMsg: Serialize,
+    F: FnOnce(IpcEndpoint<InMsg, OutMsg>) -> Fut,
     Fut: std::future::Future<Output = Result<(), std::io::Error>>,
 {
     info!("[{}-worker] Starting unprivileged worker...", service_name);
@@ -709,7 +751,8 @@ where
     // while keeping the process strictly single-threaded during privilege drop.
     let rt = Builder::new_current_thread().enable_all().build()?;
 
-    drop_privileges(uid, gid).map_err(|e| std::io::Error::new(ErrorKind::PermissionDenied, e))?;
+    drop_privileges_with_profile(uid, gid, profile)
+        .map_err(|e| std::io::Error::new(ErrorKind::PermissionDenied, e))?;
     info!(
         "[{}-worker] Privileges dropped successfully (running as {} inside chroot jail).",
         service_name, service_name
@@ -721,10 +764,33 @@ where
     })
 }
 
-pub fn setup_worker_sockets<InMsg: for<'a> Deserialize<'a>>(
+pub fn run_sandboxed_worker<InMsg, OutMsg, F, Fut>(
+    service_name: &str,
+    uid: u32,
+    gid: u32,
+    ipc_fd: OwnedFd,
+    worker_fn: F,
+) -> Result<(), std::io::Error>
+where
+    InMsg: for<'a> Deserialize<'a>,
+    OutMsg: Serialize,
+    F: FnOnce(IpcEndpoint<InMsg, OutMsg>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), std::io::Error>>,
+{
+    run_sandboxed_worker_with_profile(
+        service_name,
+        uid,
+        gid,
+        SeccompProfile::Base,
+        ipc_fd,
+        worker_fn,
+    )
+}
+
+pub fn setup_worker_sockets<InMsg: for<'a> Deserialize<'a>, OutMsg: Serialize>(
     interface: &str,
     target_port: u16,
-) -> std::io::Result<(RawPacketSocket, IpcEndpoint<InMsg>, OwnedFd)> {
+) -> std::io::Result<(RawPacketSocket, IpcEndpoint<InMsg, OutMsg>, OwnedFd)> {
     let raw_socket = open_raw_socket(interface, target_port).map_err(std::io::Error::other)?;
     let (endpoint, child_fd) = create_ipc_channel()?;
     Ok((raw_socket, endpoint, child_fd))
@@ -1399,5 +1465,24 @@ mod tests {
         backoff.record_success();
         assert!(!backoff.is_paused());
         assert_eq!(backoff.record_error(), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn test_drop_privileges_rejects_root_uid_or_gid() {
+        let err_uid = drop_privileges(0, SNTP_GID).expect_err("UID 0 must be rejected");
+        assert_eq!(err_uid.kind(), ErrorKind::InvalidInput);
+        let err_gid = drop_privileges(SNTP_UID, 0).expect_err("GID 0 must be rejected");
+        assert_eq!(err_gid.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn test_seccomp_profiles_differentiate_base_and_tcp_server() {
+        assert!(!BASE_ALLOWED_SYSCALLS.contains(&libc::SYS_rt_sigqueueinfo));
+        assert!(!BASE_ALLOWED_SYSCALLS.contains(&libc::SYS_accept4));
+        assert!(!BASE_ALLOWED_SYSCALLS.contains(&libc::SYS_pipe2));
+        assert!(TCP_SERVER_EXTRA_SYSCALLS.contains(&libc::SYS_accept4));
+        let base_prog = build_seccomp_program_for(SeccompProfile::Base).unwrap();
+        let tcp_prog = build_seccomp_program_for(SeccompProfile::TcpServer).unwrap();
+        assert!(tcp_prog.len() > base_prog.len());
     }
 }

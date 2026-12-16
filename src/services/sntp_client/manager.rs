@@ -71,7 +71,11 @@ async fn resolve_time_server_ip() -> Result<Ipv4Addr, String> {
     }
 }
 
-type ActiveSntpWorker = (u32, IpcEndpoint<SntpClientToParentMsg>, Instant);
+type ActiveSntpWorker = (
+    u32,
+    IpcEndpoint<SntpClientToParentMsg, SntpParentToClientMsg>,
+    Instant,
+);
 
 enum SntpIpcOutcome {
     Continue,
@@ -517,8 +521,9 @@ mod tests {
         ));
 
         // Rate-limited ResolveTimeServer returns error immediately over IPC without DNS lookup
-        let (parent_ipc, child_fd) = create_ipc_channel::<SntpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<SntpParentToClientMsg> =
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<SntpClientToParentMsg, SntpParentToClientMsg>().unwrap();
+        let child_ipc: IpcEndpoint<SntpParentToClientMsg, SntpClientToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
         let (_lease_tx, mut lease_rx) =
             tokio::sync::watch::channel(crate::services::WanLease::default());

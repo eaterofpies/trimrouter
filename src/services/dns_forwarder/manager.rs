@@ -131,7 +131,7 @@ struct UpstreamRelayContext {
 }
 
 async fn sync_initial_dns_worker_state(
-    ipc: &IpcEndpoint<DnsWorkerToParentMsg>,
+    ipc: &IpcEndpoint<DnsWorkerToParentMsg, DnsParentToWorkerMsg>,
     params: &mut DnsMonitorParams,
 ) -> Option<Vec<Ipv4Addr>> {
     let initial_servers = if !params.custom_dns.is_empty() {
@@ -224,7 +224,7 @@ fn handle_dns_worker_ipc_event(
 }
 
 fn spawn_parent_ipc_writer(
-    ipc: Arc<IpcEndpoint<DnsWorkerToParentMsg>>,
+    ipc: Arc<IpcEndpoint<DnsWorkerToParentMsg, DnsParentToWorkerMsg>>,
     mut outbound_rx: MpscReceiver<DnsParentToWorkerMsg>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -309,7 +309,7 @@ async fn handle_local_host_event(
 }
 
 async fn run_parent_dns_monitor(
-    ipc: IpcEndpoint<DnsWorkerToParentMsg>,
+    ipc: IpcEndpoint<DnsWorkerToParentMsg, DnsParentToWorkerMsg>,
     mut params: DnsMonitorParams,
 ) {
     info!(
@@ -514,7 +514,7 @@ fn spawn_upstream_tcp_relay(
 }
 
 async fn update_upstream_resolvers(
-    ipc: &IpcEndpoint<DnsWorkerToParentMsg>,
+    ipc: &IpcEndpoint<DnsWorkerToParentMsg, DnsParentToWorkerMsg>,
     servers: &[Ipv4Addr],
 ) -> Result<(), IoError> {
     info!(
@@ -528,15 +528,20 @@ async fn update_upstream_resolvers(
 }
 
 fn start_parent_dns_monitor(
-    parent_ipc: IpcEndpoint<DnsWorkerToParentMsg>,
+    parent_ipc: IpcEndpoint<DnsWorkerToParentMsg, DnsParentToWorkerMsg>,
     params: DnsMonitorParams,
 ) -> Result<JoinHandle<()>, ServiceError> {
     let handle = tokio::spawn(run_parent_dns_monitor(parent_ipc, params));
     Ok(handle)
 }
 
-fn setup_dns_forwarder_attempt()
--> Result<(crate::cli::WorkerService, IpcEndpoint<DnsWorkerToParentMsg>), ServiceError> {
+fn setup_dns_forwarder_attempt() -> Result<
+    (
+        crate::cli::WorkerService,
+        IpcEndpoint<DnsWorkerToParentMsg, DnsParentToWorkerMsg>,
+    ),
+    ServiceError,
+> {
     let (parent_ipc, child_ipc) = create_ipc_channel()?;
     // Bind wildcard port 53 so both `lo` (`127.0.0.1` in `/etc/resolv.conf`) and `lan`
     // (including across dynamic LAN subnet conflict shifts) are served; the default-drop
@@ -616,8 +621,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_upstream_resolvers_ipc_message() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DnsWorkerToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DnsParentToWorkerMsg> =
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DnsWorkerToParentMsg, DnsParentToWorkerMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DnsParentToWorkerMsg, DnsWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         let servers = vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(8, 8, 4, 4)];
@@ -899,7 +905,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_initial_dns_worker_state_fails_closed_on_ipc_error() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DnsWorkerToParentMsg>().unwrap();
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DnsWorkerToParentMsg, DnsParentToWorkerMsg>().unwrap();
         drop(child_fd);
 
         let (_lease_tx, lease_rx) = tokio::sync::watch::channel(WanLease::default());
@@ -927,8 +934,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_bidirectional_ipc_writer_tasks_do_not_deadlock_under_large_burst() {
-        let (parent_ipc, child_fd) = create_ipc_channel::<DnsWorkerToParentMsg>().unwrap();
-        let worker_ipc: IpcEndpoint<DnsParentToWorkerMsg> =
+        let (parent_ipc, child_fd) =
+            create_ipc_channel::<DnsWorkerToParentMsg, DnsParentToWorkerMsg>().unwrap();
+        let worker_ipc: IpcEndpoint<DnsParentToWorkerMsg, DnsWorkerToParentMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
         let parent_ipc = Arc::new(parent_ipc);
