@@ -3,6 +3,9 @@
 # Initramfs Packager (Supports prod/test modes and all architectures)
 # =========================================================================
 set -euo pipefail
+umask 022
+export TZ=UTC
+export LC_ALL=C
 
 ARCH=${1:-}
 MODE=${2:-prod} # "prod" or "test"
@@ -10,6 +13,13 @@ if [ -z "$ARCH" ]; then
     echo "Usage: $0 <arch> [prod|test]"
     exit 1
 fi
+case "$MODE" in
+    prod|test) ;;
+    *)
+        echo "[build] ERROR: Unsupported initramfs mode: '$MODE' (expected 'prod' or 'test')"
+        exit 1
+        ;;
+esac
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
 
 case "$ARCH" in
@@ -75,12 +85,8 @@ else
     ln -sf ../init "$STAGING/bin/trimrouter"
 fi
 
-# Seed minimal /dev nodes only when building as root; unprivileged builds rely on
-# devtmpfs mounted onto /dev by PID 1 at early boot.
-if [ "$(id -u)" -eq 0 ]; then
-    mknod -m 600 "$STAGING/dev/console" c 5 1
-    mknod -m 666 "$STAGING/dev/null" c 1 3
-fi
+# Rely on devtmpfs mounted onto /dev by PID 1 at early boot (avoiding root-only
+# mknod calls so root and non-root builds produce identical reproducible archives).
 ln -sf ../init "${STAGING}/sbin/modprobe"
 
 if [ "$MODE" = "test" ]; then
@@ -91,8 +97,12 @@ fi
 
 echo "[build] Packaging initramfs into target/${ARCH}/${INITRAMFS_NAME}..."
 find "$STAGING" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+TMP_OUT=$(mktemp "target/${ARCH}/${INITRAMFS_NAME}.tmp.XXXXXX")
+trap 'rm -f "$TMP_OUT"' EXIT
 (
     cd "$STAGING"
-    LC_ALL=C find . -print0 | LC_ALL=C sort -z | cpio --null -o --reproducible --owner=0:0 --format=newc 2>/dev/null | gzip -9 -n > "../${INITRAMFS_NAME}"
+    LC_ALL=C find . -print0 | LC_ALL=C sort -z | cpio --null -o --reproducible --owner=0:0 --format=newc 2>/dev/null | gzip -9 -n > "${OLDPWD}/${TMP_OUT}"
 )
+mv -f "$TMP_OUT" "target/${ARCH}/${INITRAMFS_NAME}"
+trap - EXIT
 echo "[build] Initramfs archived successfully at: target/${ARCH}/${INITRAMFS_NAME}"

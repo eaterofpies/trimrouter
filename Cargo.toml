@@ -9,7 +9,7 @@ name = "integration_test"
 harness = false
 
 [dependencies]
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "process"] }
 nix = { version = "0.32.0", features = ["fs", "mount", "signal", "process", "reboot", "kmod", "time", "user", "socket"] }
 libc = "0.2.191"
 futures-util = "0.3.34"
@@ -39,11 +39,11 @@ clap = { version = "4.6.10", features = ["derive"] }
 seccompiler = "0.5.0"
 fatfs = "0.3.6"
 mbrman = "0.7.0"
-log = { version = "0.4.35", features = ["serde"] }
+log = "0.4.35"
 pktbaffle = "0.2.0"
 
 [build-dependencies]
-vergen-gitcl = { version = "10.1.0", features = ["build", "cargo"] }
+vergen-gitcl = { version = "10.1.0", features = ["build"] }
 
 [profile.release]
 opt-level = "s"      # Optimize for size

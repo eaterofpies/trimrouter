@@ -9,19 +9,31 @@ if [ -z "$ARCH" ]; then
     echo "Usage: $0 <arch>"
     exit 1
 fi
+case "$ARCH" in
+    x86_64|arm64) ;;
+    *)
+        echo "[build] ERROR: Unsupported architecture: $ARCH (expected x86_64 or arm64)"
+        exit 1
+        ;;
+esac
 
 CURDIR=$(pwd)
 TEST_BOOT="target/${ARCH}/test_boot"
 STAGED_MODULES="target/${ARCH}/staged_modules"
 STAMP_FILE="target/${ARCH}/.modules_staged"
-DIRECT_DEPS=(
+# Core routing, firewall, and storage modules required for every bootable image.
+CRITICAL_DEPS=(
+    erofs nft_masq nft_chain_nat nft_ct fat vfat
+    nls_cp437 nls_ascii nls_utf8 nls_iso8859_1
+)
+# Hardware-specific drivers (optional across architectures/kernels).
+OPTIONAL_DEPS=(
     virtio_net virtio_pci virtio_mmio virtio_blk virtio_scsi
     usb_storage uas xhci_pci xhci_pci_renesas xhci_hcd ehci_pci ehci_hcd uhci_hcd ohci_pci ohci_hcd
     sd_mod scsi_mod mmc_block sdhci sdhci_pci sdhci_acpi rtsx_pci_sdmmc rtsx_usb_sdmmc
     ahci libahci ata_piix ata_generic sata_nv sata_via sata_sis sata_sil sata_sil24 pata_acpi pata_amd
     nvme nvme_core
     crc32_generic crc32-pclmul crc32c_generic crc32c-intel libcrc32c
-    erofs nft_masq nft_chain_nat nft_ct fat vfat nls_cp437 nls_ascii nls_utf8 nls_iso8859_1
 )
 
 if [ ! -d "${TEST_BOOT}/lib/modules" ]; then
@@ -49,17 +61,29 @@ fi
 
 stage_module_with_deps() {
     local mod_name=$1
-    local path rel_path
+    local required=${2:-0}
+    local mod_output path rel_path
+    if ! mod_output=$(modprobe -d "${CURDIR}/${TEST_BOOT}" -S "$KVER" --show-depends "$mod_name" 2>&1); then
+        if [ "$required" -eq 1 ]; then
+            echo "[build] ERROR: Required kernel module '${mod_name}' not found for ${ARCH} (${KVER}): ${mod_output}"
+            exit 1
+        fi
+        return 0
+    fi
     while IFS= read -r path; do
         [ -n "$path" ] || continue
         rel_path=${path#"${CURDIR}/${TEST_BOOT}/lib/modules/${KVER}/"}
         mkdir -p "${STAGED_MODULES}/lib/modules/${KVER}/$(dirname "${rel_path}")"
         cp "$path" "${STAGED_MODULES}/lib/modules/${KVER}/${rel_path}"
-    done < <(modprobe -d "${CURDIR}/${TEST_BOOT}" -S "$KVER" --show-depends "$mod_name" 2>/dev/null | awk '/^insmod/ {print $2}' || true)
+    done < <(printf '%s\n' "$mod_output" | awk '/^insmod/ {print $2}')
 }
 
-for dep in "${DIRECT_DEPS[@]}"; do
-    stage_module_with_deps "$dep"
+for dep in "${CRITICAL_DEPS[@]}"; do
+    stage_module_with_deps "$dep" 1
+done
+
+for dep in "${OPTIONAL_DEPS[@]}"; do
+    stage_module_with_deps "$dep" 0
 done
 
 if [ -d "${TEST_BOOT}/lib/modules/${KVER}/kernel/drivers/net/usb" ]; then

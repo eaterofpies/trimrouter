@@ -2,8 +2,11 @@
 # trimrouter main Makefile (Supports separate targets for each architecture)
 # =========================================================================
 
+.DELETE_ON_ERROR:
+
 .PHONY: all clean help \
         initramfs-x86_64 initramfs-arm64 \
+        initramfs-test-x86_64 initramfs-test-arm64 \
         image-x86_64 image-arm64 \
         upgrade-x86_64 upgrade-arm64 \
         qemu-x86_64 qemu-arm64 \
@@ -22,12 +25,14 @@ RUST_TARGET_arm64  := aarch64-unknown-linux-musl
 # Configuration override path (defaults to config/trimrouter.toml)
 TRIMROUTER_CONFIG ?= config/trimrouter.toml
 
-# Track changes in TRIMROUTER_CONFIG path variable
+# Track changes in TRIMROUTER_CONFIG path variable (skip directory creation for help/clean)
 CONFIG_PATH_TRACKER := target/.config_path
+ifeq (,$(filter clean help,$(MAKECMDGOALS)))
 $(shell mkdir -p target)
-OLD_CONFIG_PATH := $(shell cat $(CONFIG_PATH_TRACKER) 2>/dev/null)
+OLD_CONFIG_PATH := $(shell cat "$(CONFIG_PATH_TRACKER)" 2>/dev/null)
 ifneq ($(OLD_CONFIG_PATH),$(TRIMROUTER_CONFIG))
-$(shell echo "$(TRIMROUTER_CONFIG)" > $(CONFIG_PATH_TRACKER))
+$(shell printf '%s\n' "$(TRIMROUTER_CONFIG)" > "$(CONFIG_PATH_TRACKER)")
+endif
 endif
 
 # Convenience default targets for host (x86_64)
@@ -73,25 +78,25 @@ test-$(1): target/$(1)/trimrouter-test.img
 	@TEST_ARCH=$(1) cargo test --test integration_test -- --nocapture
 
 # Rule for building the target static binary
-target/$(RUST_TARGET_$(1))/release/trimrouter: Cargo.toml Cargo.lock $(SRCS)
+target/$(RUST_TARGET_$(1))/release/trimrouter: Cargo.toml Cargo.lock build.rs $(SRCS)
 	@echo "[build] Ensuring $(RUST_TARGET_$(1)) target is installed..."
 	@rustup target add $(RUST_TARGET_$(1))
 	@echo "[build] Compiling trimrouter (Static $(1) Release)..."
 	@RUSTFLAGS="-C linker-flavor=ld.lld -C linker=rust-lld" cargo build --release --target $(RUST_TARGET_$(1))
 
-target/$(RUST_TARGET_$(1))/release/integration_test: Cargo.toml Cargo.lock $(SRCS)
+target/$(RUST_TARGET_$(1))/release/integration_test: Cargo.toml Cargo.lock build.rs $(SRCS)
 	@echo "[build] Ensuring $(RUST_TARGET_$(1)) target is installed..."
 	@rustup target add $(RUST_TARGET_$(1))
 	@echo "[build] Compiling integration_test (Static $(1) Release)..."
 	@RUSTFLAGS="-C linker-flavor=ld.lld -C linker=rust-lld" cargo build --release --bin integration_test --target $(RUST_TARGET_$(1))
 
-target/$(RUST_TARGET_$(1))/test-fast/trimrouter: Cargo.toml Cargo.lock $(SRCS)
+target/$(RUST_TARGET_$(1))/test-fast/trimrouter: Cargo.toml Cargo.lock build.rs $(SRCS)
 	@echo "[build] Ensuring $(RUST_TARGET_$(1)) target is installed..."
 	@rustup target add $(RUST_TARGET_$(1))
 	@echo "[build] Compiling trimrouter (Static $(1) Fast Test)..."
 	@RUSTFLAGS="-C linker-flavor=ld.lld -C linker=rust-lld" cargo build --profile test-fast --target $(RUST_TARGET_$(1))
 
-target/$(RUST_TARGET_$(1))/test-fast/integration_test: Cargo.toml Cargo.lock $(SRCS)
+target/$(RUST_TARGET_$(1))/test-fast/integration_test: Cargo.toml Cargo.lock build.rs $(SRCS)
 	@echo "[build] Ensuring $(RUST_TARGET_$(1)) target is installed..."
 	@rustup target add $(RUST_TARGET_$(1))
 	@echo "[build] Compiling integration_test (Static $(1) Fast Test)..."
@@ -108,7 +113,11 @@ target/$(1)/.modules_staged: target/$(1)/test_boot/.kernel_extracted scripts/sta
 # Rule for building the EROFS full module filesystem
 target/$(1)/modules.erofs: target/$(1)/test_boot/.kernel_extracted
 	@echo "[build] Building EROFS kernel module image for $(1)..."
-	@mkfs.erofs -zlz4hc -T "$${SOURCE_DATE_EPOCH:-0}" --all-root $$@ target/$(1)/test_boot/lib/modules
+	@tmp=$$(mktemp "$$@.tmp.XXXXXX") && \
+		trap 'rm -f "$$tmp"' EXIT && \
+		mkfs.erofs -zlz4hc -U clear -T "$${SOURCE_DATE_EPOCH:-0}" --all-root "$$tmp" target/$(1)/test_boot/lib/modules && \
+		mv -f "$$tmp" "$$@" && \
+		trap - EXIT
 	@ls -lh $$@ | awk '{print "  EROFS image:", $$$$5, $$$$9}'
 
 # Rule for building the target initramfs cpio archive
@@ -120,7 +129,7 @@ target/$(1)/initramfs-test.cpio.gz: target/$(RUST_TARGET_$(1))/test-fast/trimrou
 
 # Rule for building the raw disk/SD image
 target/$(1)/trimrouter.img: target/$(1)/initramfs.cpio.gz target/$(1)/modules.erofs scripts/build_image.sh $(TRIMROUTER_CONFIG) $(CONFIG_PATH_TRACKER)
-	@./scripts/build_image.sh $(1) $(TRIMROUTER_CONFIG) trimrouter.img
+	@./scripts/build_image.sh $(1) "$(TRIMROUTER_CONFIG)" trimrouter.img
 
 # Rule for building the boot-partition upgrade archive (excludes config/trimrouter.toml)
 target/$(1)/trimrouter-upgrade.tar.xz: target/$(1)/initramfs.cpio.gz target/$(1)/modules.erofs scripts/build_image.sh
