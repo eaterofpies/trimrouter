@@ -9,7 +9,7 @@ The DNS Forwarder is a local DNS proxy service in `trimrouter` that resolves DNS
 
 ## 1. Network & Socket Architecture
 
-*   **Service Binding**: Binds to port `53` (both UDP and TCP per RFC 7766) on the LAN interface to accept client queries.
+*   **Service Binding**: Binds to `0.0.0.0:53` (both UDP and TCP per RFC 7766) to serve LAN clients and local loopback (`/etc/resolv.conf` -> `127.0.0.1`), while `nftables` `filter_input` drops all unsolicited port 53 traffic arriving on WAN.
 *   **TCP DNS Framing & Connection Lifecycle (RFC 7766)**:
     *   Accepts inbound TCP connections on port 53.
     *   Frames queries and replies using a 2-byte big-endian unsigned length prefix.

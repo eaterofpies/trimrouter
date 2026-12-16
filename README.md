@@ -37,7 +37,7 @@ You need a Rust toolchain and the target `x86_64-unknown-linux-musl` installed:
 ```bash
 rustup target add x86_64-unknown-linux-musl
 ```
-You will also need `cpio`, `qemu-system-x86_64`, `parted`, `mtools`, `binutils`, `systemd-boot-efi`, `ovmf`, `erofs-utils` (for `mkfs.erofs`), `zstd`, and `make`.
+You will also need `cpio`, `kmod` (`depmod`/`modprobe`), `xz-utils`, `zstd`, `qemu-system-x86_64`, `parted`, `mtools`, `binutils`, `systemd-boot-efi`, `ovmf`, `erofs-utils` (for `mkfs.erofs`), `clang` (for host/cross tooling), and `make` (plus `raspi-firmware` and `qemu-system-aarch64` when building/testing `arm64` images).
 
 ### Building and Packaging
 
@@ -70,7 +70,10 @@ Configuration is read from the TOML configuration file `/boot/config/trimrouter.
 # The MAC addresses used to map the WAN and LAN interfaces (Required)
 wan_mac = "52:54:00:12:34:56"
 lan_mac = "52:54:00:12:34:57"
-# dns_servers = ["1.1.1.1", "1.0.0.1"]
+# dns_servers = ["1.1.1.1", "1.0.0.1"] # Or configure via dedicated [dns] section below
+
+# [dns]
+# servers = ["1.1.1.1", "1.0.0.1"]
 
 [lan]
 # Primary and fallback network addressing (gateway derived automatically as .1)
@@ -110,15 +113,19 @@ To run unit tests on the host:
 cargo test --lib
 ```
 
-To run the automated integration tests that boot the x86_64 UEFI image inside a micro-QEMU VM to verify routing, DNS forwarding, firewall drops, and DHCP renewals:
+To run the automated integration tests that boot the test image inside a micro-QEMU VM to verify routing, DNS forwarding, firewall drops, observability, and DHCP renewals:
 ```bash
 make test-x86_64
+# On an aarch64 host/container:
+make test-arm64
 ```
 
 #### 2. Interactive QEMU Emulation
-To boot the x86_64 image interactively inside QEMU and inspect console output:
+To boot the image interactively inside QEMU and inspect console output:
 ```bash
 make qemu-x86_64
+# Or for ARM64:
+make qemu-arm64
 ```
 * Once booted, open `http://localhost:8080` in your host browser to access the live Web Dashboard and JSON API.
 * Press `Ctrl+A` then `X` to exit the QEMU console.

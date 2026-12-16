@@ -221,11 +221,11 @@ The creation step runs when partition 2 does **not** exist on the parent disk id
 
 ### 5.2 Creation Operations
 
-The creation sequence executes synchronously, after the boot partition is mounted but before any services start:
+The creation sequence executes synchronously during early boot before any services start:
 
-1. **Write MBR partition 2 entry**: Use the `mbrman` crate to parse the existing MBR, reject GPT protective MBRs (`0xEE`), verify slot 2 is empty and non-overlapping with slots 3–4, validate that remaining disk capacity meets the minimum FAT32 size (`32 MiB`), insert a new FAT32 LBA partition entry (`type 0x0C`) starting at the 1 MiB-aligned LBA immediately after Partition 1 (sector `491520`, i.e., `240 MiB`) extending to the last usable sector of the disk, write the updated MBR back to disk, and issue `BLKRRPART` to instruct the kernel to re-read the partition table.
-2. **Format as FAT32**: Attempt to mount the partition. Only if mounting fails with `EINVAL` **and** probing the partition finds no existing valid FAT boot sector, format it as FAT32 using the `fatfs` crate and retry the mount. Any other mount failure (e.g., `EIO`, `EBUSY`, missing driver) degrades safely to console-only logging without destroying existing data. The partition is created at its full final size so no later resize step is ever needed.
-3. **Mount**: Mount the newly formatted partition read-write at `/var/log`.
+1. **Write MBR partition 2 entry (before mounting `/boot`)**: Use the `mbrman` crate to parse the existing MBR, reject GPT protective MBRs (`0xEE`), verify slot 2 is empty and non-overlapping with slots 3–4, validate that remaining disk capacity meets the minimum partition size (`1 MiB` / `2048` sectors so compact test images are also supported), insert a new FAT32 LBA partition entry (`type 0x0C`) starting at the 1 MiB-aligned LBA immediately after Partition 1 extending to the last usable sector of the disk, write the updated MBR back to disk, and issue `BLKRRPART` to instruct the kernel to re-read the partition table while no partition on the disk is mounted.
+2. **Mount `/boot` and format Partition 2 if unformatted**: After mounting `/boot` read-only and activating `modules.erofs`, attempt to mount Partition 2 at `/var/log`. Only if mounting fails with `EINVAL` **and** probing the partition finds no existing valid FAT boot sector, format it as FAT32 using the `fatfs` crate and retry the mount. Any other mount failure (e.g., `EIO`, `EBUSY`, missing driver) degrades safely to console-only logging without destroying existing data. The partition is created at its full final size so no later resize step is ever needed.
+3. **Mount**: Mount the partition read-write at `/var/log` and replay early ring-buffer logs to `/var/log/system.log`.
 
 > [!IMPORTANT]
 > If either step 1 or step 2 fails, `trimrouter` logs a warning and continues booting without a log partition. Persistent logging is degraded to console-only for that session. The operation must not corrupt or modify partition 1 (the boot partition) in any way.

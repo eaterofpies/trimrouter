@@ -35,7 +35,7 @@ This design combines instantaneous event-driven response with periodic hardware 
       [ Yes ]        [ No ]                             [ Yes ]        [ No ]
          |             |                                   |             |
   +------v------+   +--v----------+                 +------v------+    +--v---+
-  | Is active?  |   | Does name   |                 | Stop & drop |    | Ignore|
+  | Is active?  |   | Does name   |                 | Stop active |    | Ignore|
   +------+------+   | collide?    |                 | services,   |    +------+
          |          +------+------+                 | clear index |
      +---+---+             |                        +-------------+
@@ -44,14 +44,13 @@ This design combines instantaneous event-driven response with periodic hardware 
      |       |      +------v-------+
 +----v----+  |      | Rename other |
 |Watchdog:|  |      | interface to |
-|Configure|  |      | "<name>_old" |
-|Link/IP  |  |      +--------------+
+|Ensure   |  |      | "<name>_old" |
+|Link UP  |  |      +--------------+
 +---------+  |
      +-------v-------------------------+
      | Rename interface to target name |
-     | Configure Link state & IP       |
-     | Instantiate services via DI     |
-     | Start all active services       |
+     | Bring interface Link UP         |
+     | Start injected services         |
      | Save active_index = index       |
      +---------------------------------+
 ```
@@ -100,7 +99,7 @@ Each interface task transitions through the following state machine:
             +------------------------+                       | (Interface
             |        PRESENT         |                       |  removed/
             +-----------+------------+                       |  unplugged)
-                        | (Link UP & IP assigned)            |
+                        | (Link UP)                          |
                         v                                    |
             +------------------------+                       |
             |       CONFIGURED       | ----------------------+
@@ -114,22 +113,21 @@ Each interface task transitions through the following state machine:
 
 > [!NOTE]
 > In the implementation, these states are represented implicitly rather than via an explicit Rust state `enum`:
-> * **`ABSENT`**: Indicated by `active_index` being `None` and `active_services` being empty.
-> * **`ACTIVE`**: Indicated by `active_index` being `Some(index)` and `active_services` containing the active, running service wrappers.
+> * **`ABSENT`**: Indicated by `active_index` being `None` (injected service instances are stopped and idle, ready to restart on hot-replug).
+> * **`ACTIVE`**: Indicated by `active_index` being `Some(index)` with the interface's injected `services` running.
 > * **`PRESENT` / `CONFIGURED`**: Transient states handled sequentially inside the linear asynchronous execution of the `activate_interface` helper function.
 
 ### Action Table
 
 - **MAC Detected**:
-  1. Verify the interface matches the target name.
-  2. If a different interface currently has the target name (e.g. name collision), rename the colliding interface to `<name>_old_<idx>`.
-  3. Rename the matching interface to the target name.
-  4. Bring the interface link `UP` and assign the IP address if a static CIDR is configured.
-  5. Instantiate the interface's relevant services and call `.start().await` on each.
-- **MAC Disappeared**:
-  1. Invoke `.stop().await` on all active services.
-  2. Drop the services (deleting the instances from memory).
-  3. Reset state flags to wait for re-detection.
+  1. Match the interface's MAC against configured `ManagedInterface` entries first (avoiding collision renames against already-matched managed NICs).
+  2. If an unmanaged interface currently holds the target name, rename the colliding interface to `<name>_old_<idx>`.
+  3. Rename the matching interface to the target name (bringing the link back `UP` if rename fails).
+  4. Ensure the interface link is `UP` (IP configuration is delegated to `DhcpClient` on WAN and `LanManager` on LAN).
+  5. Call `.start().await` on each injected service and record `active_index = Some(index)`.
+- **MAC Disappeared (`DelLink`) or Clean Shutdown**:
+  1. Invoke `.stop().await` on all active services (reaping child workers and clearing lease state).
+  2. Reset `active_index = None` while retaining the injected service handles so hot-replugging the NIC cleanly restarts them.
 
 ---
 
