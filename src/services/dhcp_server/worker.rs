@@ -82,11 +82,14 @@ async fn sync_initial_static_leases(
             Ok(())
         }
         Ok(Some(other)) => {
-            warn!(
-                "[dhcp-server-worker] Unexpected initial message: {:?}",
+            error!(
+                "[dhcp-server-worker] Unexpected initial IPC message (expected SetStaticLeases): {:?}",
                 other
             );
-            Ok(())
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Expected initial SetStaticLeases message from parent",
+            ))
         }
         Ok(None) => {
             error!("[dhcp-server-worker] Parent closed IPC before sending initial static leases");
@@ -1777,5 +1780,68 @@ mod tests {
                 .await,
             Some(unleased_ip)
         );
+    }
+
+    #[tokio::test]
+    async fn test_sync_initial_static_leases_fails_closed_on_unexpected_message_or_eof() {
+        // 1. Unexpected AddNeighbor before SetStaticLeases must return InvalidData
+        let (parent_sock, worker_sock) = tokio_seqpacket::UnixSeqpacket::pair().unwrap();
+        let parent_ipc = IpcEndpoint::<DhcpServerWorkerToParentMsg>::new(parent_sock);
+        let worker_ipc = IpcEndpoint::<DhcpServerParentToWorkerMsg>::new(worker_sock);
+        let leases = spawn_lease_actor();
+
+        parent_ipc
+            .send(&DhcpServerParentToWorkerMsg::AddNeighbor {
+                ip_address: Ipv4Addr::new(192, 168, 1, 20),
+                mac_address: MacAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x20),
+            })
+            .await
+            .unwrap();
+        let err = sync_initial_static_leases(&worker_ipc, &leases)
+            .await
+            .expect_err("Unexpected initial AddNeighbor must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 2. Unexpected RawPacket before SetStaticLeases must also return InvalidData
+        parent_ipc
+            .send(&DhcpServerParentToWorkerMsg::RawPacket {
+                frame: vec![0u8; 64],
+            })
+            .await
+            .unwrap();
+        let err = sync_initial_static_leases(&worker_ipc, &leases)
+            .await
+            .expect_err("Unexpected initial RawPacket must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 3. Valid SetStaticLeases succeeds and installs reservations
+        let reserved_mac = MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55);
+        parent_ipc
+            .send(&DhcpServerParentToWorkerMsg::SetStaticLeases {
+                leases: vec![crate::config::StaticLease {
+                    mac: reserved_mac,
+                    ip: Ipv4Addr::new(192, 168, 1, 50),
+                    hostname: Some("printer".to_string()),
+                }],
+            })
+            .await
+            .unwrap();
+        sync_initial_static_leases(&worker_ipc, &leases)
+            .await
+            .expect("SetStaticLeases should succeed");
+        let config = make_config("192.168.1.1/24");
+        assert_eq!(
+            leases
+                .allocate_candidate(reserved_mac, config.net, config.server_ip)
+                .await,
+            Some(Ipv4Addr::new(192, 168, 1, 50))
+        );
+
+        // 4. EOF before SetStaticLeases returns UnexpectedEof
+        drop(parent_ipc);
+        let err = sync_initial_static_leases(&worker_ipc, &leases)
+            .await
+            .expect_err("EOF must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

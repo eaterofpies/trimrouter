@@ -559,6 +559,7 @@ async fn init_dhcp_server_monitor(
             "[dhcp-server-parent] Failed to send static leases to worker: {}",
             e
         );
+        return None;
     }
 
     let Ok(lan_net) = params.lan_ip.parse::<Ipv4Net>() else {
@@ -1112,5 +1113,37 @@ mod tests {
         assert!(!is_valid_unicast_client_mac(MacAddr::new(
             0x01, 0x00, 0x5e, 0x00, 0x00, 0x01
         )));
+    }
+
+    #[tokio::test]
+    async fn test_init_dhcp_server_monitor_fails_closed_when_static_lease_send_fails() {
+        let (parent_sock, worker_sock) = tokio_seqpacket::UnixSeqpacket::pair().unwrap();
+        drop(worker_sock); // Close peer so SetStaticLeases IPC send fails immediately
+        let parent_ipc = IpcEndpoint::<DhcpServerWorkerToParentMsg>::new(parent_sock);
+        let (_conn, handle, _msgs) = rtnetlink::new_connection().unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (leases_tx, _leases_rx) = tokio::sync::watch::channel(Vec::new());
+        let (host_tx, _host_rx) = tokio::sync::mpsc::channel(4);
+        let params = DhcpMonitorParams {
+            lan_interface: "lo".to_string(),
+            lan_ip: "192.168.1.1/24".to_string(),
+            static_leases: vec![StaticLease {
+                mac: MacAddr::new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55),
+                ip: Ipv4Addr::new(192, 168, 1, 50),
+                hostname: Some("nas".to_string()),
+            }],
+            leases_tx,
+            local_hosts_tx: Some(host_tx),
+            heartbeat_tx: None,
+            shutdown_rx,
+            child_pid: 1234,
+        };
+
+        assert!(
+            init_dhcp_server_monitor(&parent_ipc, &params, &handle)
+                .await
+                .is_none(),
+            "Parent monitor must abort startup when initial SetStaticLeases IPC send fails"
+        );
     }
 }
