@@ -1,12 +1,15 @@
+use crate::observability::verify_worker_sandbox;
 use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, PTR};
 use hickory_proto::rr::{Name, RData, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use trimrouter::services::utils::{ROUTER_HOSTNAME, WanLeaseReceiver};
+use trimrouter::services::utils::{
+    DNS_FORWARDER_GID, DNS_FORWARDER_UID, ROUTER_HOSTNAME, WanLeaseReceiver,
+};
 use trimrouter::services::{DnsForwarder, LocalHostEvent, Service};
 
 const DNS_TCP_ADDR: &str = "192.168.1.1:53";
@@ -38,7 +41,21 @@ pub async fn test_dns_forwarding(lease_rx: WanLeaseReceiver) -> Result<DnsForwar
     // Wait for the worker to drop privileges, set up Seccomp, and bind UDP & TCP port 53
     std::thread::sleep(Duration::from_millis(STARTUP_WAIT_MS));
 
-    // 2. Verify inbound TCP DNS resolution on port 53
+    let dns_pid = dns_forwarder.get_worker_pid();
+    if dns_pid == 0 {
+        let _ = dns_forwarder.stop().await;
+        return Err("DNS Forwarder worker PID is 0 after startup".to_string());
+    }
+    if let Err(e) = verify_worker_sandbox(dns_pid, DNS_FORWARDER_UID, DNS_FORWARDER_GID) {
+        let _ = dns_forwarder.stop().await;
+        return Err(e);
+    }
+
+    // 2. Verify inbound UDP & TCP local .lan DNS resolution on port 53
+    if let Err(e) = verify_udp_local_dns_resolution() {
+        let _ = dns_forwarder.stop().await;
+        return Err(format!("UDP local .lan DNS resolution failed: {}", e));
+    }
     if let Err(e) = verify_tcp_dns_resolution().await {
         let _ = dns_forwarder.stop().await;
         return Err(format!("TCP DNS resolution failed: {}", e));
@@ -79,14 +96,57 @@ pub async fn verify_tcp_dns_resolution() -> Result<(), String> {
     Ok(())
 }
 
-fn build_a_query(id: u16, name_str: &str) -> Result<Vec<u8>, String> {
+fn build_dns_query(id: u16, name_str: &str, rtype: RecordType) -> Result<Vec<u8>, String> {
     let mut query = Message::new(id, hickory_proto::op::MessageType::Query, OpCode::Query);
     let qname = Name::from_ascii(name_str).map_err(|e| e.to_string())?;
-    query.add_query(Query::query(qname, RecordType::A));
+    query.add_query(Query::query(qname, rtype));
     let mut query_bytes = Vec::new();
     let mut enc = BinEncoder::new(&mut query_bytes);
     query.emit(&mut enc).map_err(|e| e.to_string())?;
     Ok(query_bytes)
+}
+
+fn verify_udp_local_dns_resolution() -> Result<(), String> {
+    let sock = UdpSocket::bind("192.168.1.1:0").map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+
+    // A record lookup for router.lan
+    let a_query = build_dns_query(0x2345, ROUTER_QUERY_HOST, RecordType::A)?;
+    sock.send_to(&a_query, DNS_TCP_ADDR)
+        .map_err(|e| e.to_string())?;
+    let mut buf = [0u8; UDP_BUF_SIZE];
+    let (n, _) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
+    let a_resp = Message::from_bytes(&buf[..n]).map_err(|e| e.to_string())?;
+    validate_router_a_record(&a_resp, 0x2345)?;
+
+    // PTR reverse lookup for 1.1.168.192.in-addr.arpa -> router.lan.
+    let ptr_query = build_dns_query(0x3456, "1.1.168.192.in-addr.arpa.", RecordType::PTR)?;
+    sock.send_to(&ptr_query, DNS_TCP_ADDR)
+        .map_err(|e| e.to_string())?;
+    let (n, _) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
+    let ptr_resp = Message::from_bytes(&buf[..n]).map_err(|e| e.to_string())?;
+    if ptr_resp.id != 0x3456
+        || ptr_resp.response_code != ResponseCode::NoError
+        || !ptr_resp.answers.iter().any(|rec| {
+            matches!(
+                &rec.data,
+                RData::PTR(PTR(name)) if name.to_ascii().eq_ignore_ascii_case(ROUTER_QUERY_HOST)
+            )
+        })
+    {
+        return Err(format!(
+            "Unexpected PTR response for router.lan: {:?}",
+            ptr_resp
+        ));
+    }
+
+    std::println!("[test] UDP local .lan A and PTR DNS resolution verified successfully.");
+    Ok(())
+}
+
+fn build_a_query(id: u16, name_str: &str) -> Result<Vec<u8>, String> {
+    build_dns_query(id, name_str, RecordType::A)
 }
 
 async fn query_tcp_stream(
