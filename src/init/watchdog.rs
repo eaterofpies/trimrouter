@@ -188,8 +188,7 @@ impl WatchdogDevice for LinuxWatchdog {
                 "Watchdog device is closed",
             ));
         };
-        file.write_all(&[KEEPALIVE_BYTE])?;
-        file.flush()
+        write_byte_with_retry(file, KEEPALIVE_BYTE)
     }
 
     fn disarm(&mut self) -> io::Result<()> {

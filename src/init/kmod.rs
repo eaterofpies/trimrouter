@@ -1,14 +1,16 @@
 use kobject_uevent::{ActionType, UEvent};
 use log::{debug, error, info, warn};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_KOBJECT_UEVENT};
+use nix::fcntl::{OFlag, open};
 use nix::mount::MsFlags;
 use nix::sys::socket::{setsockopt, sockopt};
+use nix::sys::stat::Mode;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 /// Default receive buffer size (16 MiB) for the Netlink uevent socket to prevent drops during coldplug storms.
@@ -40,13 +42,19 @@ fn get_kernel_release() -> String {
 fn find_module_recursive(dir: &Path, base_name: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir()
+        if ft.is_dir()
             && let Some(found) = find_module_recursive(&path, base_name)
         {
             return Some(found);
         }
-        if !path.is_dir()
+        if ft.is_file()
             && let Some(file_name_str) = path.file_name().and_then(|n| n.to_str())
         {
             let stem = file_name_str
@@ -97,10 +105,23 @@ pub enum LoadModuleResult {
 /// Flag to finit_module indicating that the file is compressed and the kernel should decompress it.
 const MODULE_INIT_COMPRESSED_FILE: u32 = 0x0004;
 
-fn load_module(path: &Path) -> Result<LoadModuleResult, io::Error> {
+fn load_module_with_params(path: &Path, params: &[String]) -> Result<LoadModuleResult, io::Error> {
     debug!("[init] Loading kernel module: {:?}", path);
-    let file = fs::File::open(path)?;
-    let param = CString::default();
+    // Open with O_NOFOLLOW | O_CLOEXEC so symlinks in /lib/modules are rejected atomically.
+    let fd = open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let file = fs::File::from(fd);
+    let param_str = params.join(" ");
+    let param = CString::new(param_str).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Module parameter contains NUL byte",
+        )
+    })?;
 
     let mut flags = nix::kmod::ModuleInitFlags::empty();
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
@@ -125,7 +146,10 @@ fn load_module(path: &Path) -> Result<LoadModuleResult, io::Error> {
     }
 }
 
-fn load_single_module(mod_name: &str) -> Result<LoadModuleResult, io::Error> {
+fn load_single_module_with_params(
+    mod_name: &str,
+    params: &[String],
+) -> Result<LoadModuleResult, io::Error> {
     let path = match find_module_file(mod_name) {
         Some(p) => p,
         None => {
@@ -137,7 +161,7 @@ fn load_single_module(mod_name: &str) -> Result<LoadModuleResult, io::Error> {
         }
     };
 
-    match load_module(&path) {
+    match load_module_with_params(&path, params) {
         Ok(LoadModuleResult::Loaded) => {
             info!("[init] Successfully loaded module {}", mod_name);
             Ok(LoadModuleResult::Loaded)
@@ -300,14 +324,18 @@ where
     all_loaded
 }
 
-fn load_resolved_module_paths(resolved: &[PathBuf]) -> bool {
-    load_resolved_module_paths_with(resolved, load_module)
+fn load_resolved_module_paths(resolved: &[PathBuf], params: &[String]) -> bool {
+    let last_path = resolved.last();
+    load_resolved_module_paths_with(resolved, |path| {
+        if last_path.is_some_and(|p| p.as_path() == path) {
+            load_module_with_params(path, params)
+        } else {
+            load_module_with_params(path, &[])
+        }
+    })
 }
 
-fn load_module_with_dep_map(
-    mod_name: &str,
-    dep_map: &HashMap<String, (PathBuf, Vec<String>)>,
-) -> bool {
+fn load_module_with_dep_map(mod_name: &str, dep_map: &DepMap, params: &[String]) -> bool {
     let candidates = resolve_alias(mod_name);
     let mut any_success = false;
 
@@ -330,7 +358,7 @@ fn load_module_with_dep_map(
         if resolved.is_empty() {
             if !actual_name.contains(':')
                 && matches!(
-                    load_single_module(actual_name),
+                    load_single_module_with_params(actual_name, params),
                     Ok(LoadModuleResult::Loaded)
                 )
             {
@@ -339,7 +367,7 @@ fn load_module_with_dep_map(
             continue;
         }
 
-        if load_resolved_module_paths(&resolved) {
+        if load_resolved_module_paths(&resolved, params) {
             any_success = true;
             break; // Successfully loaded this candidate module, stop trying other candidates!
         }
@@ -349,21 +377,29 @@ fn load_module_with_dep_map(
 }
 
 pub fn load_module_with_dependencies(mod_name: &str) {
+    let _ = load_module_with_dependencies_and_params(mod_name, &[]);
+}
+
+pub fn load_module_with_dependencies_and_params(mod_name: &str, params: &[String]) -> bool {
     if let Some(dep_map) = get_or_load_dep_map() {
+        let loaded = load_module_with_dep_map(mod_name, &dep_map, params);
         // Suppress errors for raw hardware modaliases (contain ':') that don't match any kernel module
-        if !load_module_with_dep_map(mod_name, &dep_map) && !mod_name.contains(':') {
+        if !loaded && !mod_name.contains(':') {
             error!(
                 "[init] ERROR: All candidate modules for {} failed to load!",
                 mod_name
             );
         }
-        return;
+        return loaded;
     }
 
     let candidates = resolve_alias(mod_name);
     let mut any_success = false;
     for actual_name in &candidates {
-        if load_single_module(actual_name).is_ok() {
+        if matches!(
+            load_single_module_with_params(actual_name, params),
+            Ok(LoadModuleResult::Loaded)
+        ) {
             any_success = true;
         }
     }
@@ -374,16 +410,17 @@ pub fn load_module_with_dependencies(mod_name: &str) {
             mod_name
         );
     }
+    any_success
 }
 
 type DepMap = HashMap<String, (PathBuf, Vec<String>)>;
-static DEP_CACHE: OnceLock<Mutex<Option<DepMap>>> = OnceLock::new();
+static DEP_CACHE: OnceLock<Mutex<Option<Arc<DepMap>>>> = OnceLock::new();
 
-fn get_dep_cache() -> &'static Mutex<Option<DepMap>> {
+fn get_dep_cache() -> &'static Mutex<Option<Arc<DepMap>>> {
     DEP_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn get_or_load_dep_map() -> Option<DepMap> {
+fn get_or_load_dep_map() -> Option<Arc<DepMap>> {
     let kdir = get_kernel_release();
     if kdir.is_empty() {
         return None;
@@ -393,15 +430,15 @@ fn get_or_load_dep_map() -> Option<DepMap> {
         Err(_) => return None,
     };
     if let Some(map) = cache_guard.as_ref() {
-        return Some(map.clone());
+        return Some(Arc::clone(map));
     }
     let modules_dir = Path::new("/lib/modules").join(&kdir);
     let dep_file_path = modules_dir.join("modules.dep");
     if !dep_file_path.exists() {
         return None;
     }
-    let map = parse_modules_dep(&dep_file_path, &modules_dir);
-    *cache_guard = Some(map.clone());
+    let map = Arc::new(parse_modules_dep(&dep_file_path, &modules_dir));
+    *cache_guard = Some(Arc::clone(&map));
     Some(map)
 }
 
@@ -487,7 +524,7 @@ pub fn load_required_modules() {
 
     if let Some(dep_map) = get_or_load_dep_map() {
         for mod_name in &modules {
-            let _ = load_module_with_dep_map(mod_name, &dep_map);
+            let _ = load_module_with_dep_map(mod_name, &dep_map, &[]);
         }
     } else {
         for mod_name in &modules {
@@ -964,7 +1001,7 @@ alias usb:v045Ep* usbnet\n\
 
     #[test]
     fn test_load_single_module_missing_file_assumes_builtin() {
-        let res = load_single_module("nonexistent_test_module_xyz");
+        let res = load_single_module_with_params("nonexistent_test_module_xyz", &[]);
         assert_eq!(res.unwrap(), LoadModuleResult::Loaded);
     }
 
@@ -1031,5 +1068,25 @@ alias usb:v045Ep* usbnet\n\
             UEVENT_MULTICAST_GROUP
         )));
         assert!(!is_kernel_uevent_sender(&SocketAddr::new(4242, 0)));
+    }
+
+    #[test]
+    fn test_load_module_with_params_rejects_symlink_and_find_skips_symlinks() {
+        let dir = TempDir::new("kmod_symlink");
+        let real_file = dir.path.join("real.ko");
+        let link_file = dir.path.join("evil.ko");
+        fs::write(&real_file, b"not-a-real-elf").unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        // Recursive finder skips symlinked .ko files
+        assert_eq!(find_module_recursive(&dir.path, "evil.ko"), None);
+        assert_eq!(
+            find_module_recursive(&dir.path, "real.ko"),
+            Some(real_file.clone())
+        );
+
+        // Direct open with O_NOFOLLOW rejects symlinks with ELOOP
+        let err = load_module_with_params(&link_file, &[]).expect_err("symlink must be rejected");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
     }
 }

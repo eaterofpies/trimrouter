@@ -169,13 +169,36 @@ fn get_interface_carrier(iface_name: &str) -> Option<bool> {
     read_sysfs_net_attr(iface_name, "operstate").and_then(|s| parse_operstate_str(&s))
 }
 
-fn poll_interface_carrier_states(
+async fn poll_interface_carrier_states_async(
     interfaces: &[ManagedInterface],
     link_states: &mut HashMap<u32, (String, MacAddr, bool)>,
 ) {
-    poll_interface_carrier_states_with_reader(interfaces, link_states, get_interface_carrier);
+    let targets: Vec<(u32, String, MacAddr)> = interfaces
+        .iter()
+        .filter_map(|iface| Some((iface.active_index?, iface.name.clone(), iface.mac)))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(samples) = tokio::task::spawn_blocking(move || {
+        targets
+            .into_iter()
+            .filter_map(|(idx, name, mac)| {
+                let carrier = get_interface_carrier(&name)?;
+                Some((idx, name, mac, carrier))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return;
+    };
+    for (index, name, mac, carrier) in samples {
+        update_carrier_state(index, &name, mac, carrier, link_states);
+    }
 }
 
+#[cfg(test)]
 fn poll_interface_carrier_states_with_reader<F>(
     interfaces: &[ManagedInterface],
     link_states: &mut HashMap<u32, (String, MacAddr, bool)>,
@@ -215,6 +238,9 @@ fn update_carrier_state(
 ) {
     match link_states.get_mut(&index) {
         Some(state) => {
+            // Keep cached name and MAC fresh even when carrier state did not change.
+            state.0 = name.to_string();
+            state.1 = mac;
             if state.2 == carrier {
                 return;
             }
@@ -362,7 +388,7 @@ pub async fn monitor_interfaces(
             _ = shutdown_rx.changed() => break,
             _ = sleep(INTERFACE_HEARTBEAT_INTERVAL) => {
                 send_service_heartbeat(heartbeat_tx.as_ref(), MonitoredService::InterfaceMonitor);
-                poll_interface_carrier_states(&interfaces, &mut link_states);
+                poll_interface_carrier_states_async(&interfaces, &mut link_states).await;
             }
             msg = messages.next() => {
                 let Some((message, _addr)) = msg else { break; };
@@ -730,7 +756,12 @@ async fn rename_interface_with_handle(
     let msg_name = LinkUnspec::new_with_index(index)
         .name(new_name.to_string())
         .build();
-    handle.link().change(msg_name).execute().await?;
+    if let Err(e) = handle.link().change(msg_name).execute().await {
+        // Restore interface to UP so a failed rename does not leave the NIC down.
+        let msg_restore_up = LinkUnspec::new_with_index(index).up().build();
+        let _ = handle.link().change(msg_restore_up).execute().await;
+        return Err(e.into());
+    }
 
     let msg_up = LinkUnspec::new_with_index(index).up().build();
     handle.link().change(msg_up).execute().await?;
@@ -922,5 +953,15 @@ mod tests {
             classify_new_link_action(&interfaces, 5, "eth9", other_mac),
             NewLinkAction::Ignore
         );
+    }
+
+    #[test]
+    fn test_update_carrier_state_refreshes_cached_name_and_mac_when_carrier_unchanged() {
+        let old_mac = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x01);
+        let new_mac = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x02);
+        let mut states = HashMap::new();
+        update_carrier_state(3, "eth0", old_mac, true, &mut states);
+        update_carrier_state(3, "wan", new_mac, true, &mut states);
+        assert_eq!(states.get(&3), Some(&("wan".to_string(), new_mac, true)));
     }
 }

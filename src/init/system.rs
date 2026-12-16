@@ -9,6 +9,7 @@ use std::fs;
 use std::panic;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -260,8 +261,13 @@ fn terminate_children_with_grace<S: ProcessOps>(sys: &S) {
     let _ = reap_and_check_all_exited(sys);
 }
 
+static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
 fn halt_on_panic<S: PowerOps + ProcessOps>(sys: &S) {
     if sys.getpid() != Pid::from_raw(1) {
+        return;
+    }
+    if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return;
     }
     let panic_start = std::time::Instant::now();

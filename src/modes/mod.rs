@@ -21,8 +21,8 @@ fn run_init_runtime() {
     rt.block_on(crate::init::run_as_init(sys));
 }
 
-fn run_modprobe_and_exit(module_name: String) -> ! {
-    if let Err(e) = modprobe::run_as_modprobe(module_name) {
+fn run_modprobe_and_exit(module_name: String, params: Vec<String>) -> ! {
+    if let Err(e) = modprobe::run_as_modprobe(module_name, params) {
         error!("[modprobe] ERROR: {}", e);
         exit(1);
     }
@@ -51,11 +51,20 @@ pub fn run(args: Vec<String>) {
         }) => {
             worker::run_worker(service);
         }
-        Some(Commands::Modprobe { module_name, .. })
+        Some(Commands::Modprobe {
+            module_name,
+            params,
+            ..
+        })
         | Some(Commands::Trimrouter {
-            sub: Some(TrimrouterSubcommands::Modprobe { module_name, .. }),
+            sub:
+                Some(TrimrouterSubcommands::Modprobe {
+                    module_name,
+                    params,
+                    ..
+                }),
         }) => {
-            run_modprobe_and_exit(module_name);
+            run_modprobe_and_exit(module_name, params);
         }
     }
 }

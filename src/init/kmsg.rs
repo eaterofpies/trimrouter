@@ -1,15 +1,18 @@
 use crate::logging::Level;
 use log::debug;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::task;
 
 pub const KMSG_DEVICE_PATH: &str = "/dev/kmsg";
 pub const KMSG_READ_BUFFER_SIZE: usize = 4096;
 pub const KERNEL_LOG_TAG: &str = "kernel";
+const KMSG_POLL_SLEEP: Duration = Duration::from_millis(100);
 
 /// Syslog severity levels (lower 3 bits of kmsg priority prefix)
 const KLOG_SEV_MASK: u32 = 7;
@@ -61,6 +64,10 @@ fn read_kmsg_stream<R: Read>(mut reader: R, shutdown_flag: Arc<AtomicBool>) {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(KMSG_POLL_SLEEP);
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                 // Linux /dev/kmsg returns EPIPE when ring-buffer entries were overwritten;
                 // subsequent reads resume from the next available record.
@@ -76,7 +83,11 @@ fn read_kmsg_stream<R: Read>(mut reader: R, shutdown_flag: Arc<AtomicBool>) {
 }
 
 fn run_kmsg_reader(kmsg_path: &Path, shutdown_flag: Arc<AtomicBool>) {
-    let file = match File::open(kmsg_path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(kmsg_path)
+    {
         Ok(f) => f,
         Err(e) => {
             debug!(

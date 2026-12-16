@@ -21,6 +21,16 @@ const PROC_RP_FILTER_ALL_PATH: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 const PROC_RP_FILTER_DEFAULT_PATH: &str = "/proc/sys/net/ipv4/conf/default/rp_filter";
 const STRICT_RP_FILTER_VALUE: &str = "1";
 const NETLINK_EEXIST: i32 = -libc::EEXIST;
+const NETLINK_ENOENT: i32 = -libc::ENOENT;
+const NETLINK_EADDRNOTAVAIL: i32 = -libc::EADDRNOTAVAIL;
+
+fn is_missing_addr_err(err: &NetlinkError) -> bool {
+    matches!(
+        err,
+        NetlinkError::NetlinkError(msg)
+            if matches!(msg.code.map(|c| c.get()), Some(NETLINK_ENOENT | NETLINK_EADDRNOTAVAIL))
+    )
+}
 
 struct SharedRtnetlink {
     runtime_id: RuntimeId,
@@ -65,18 +75,18 @@ pub async fn shared_rtnetlink_handle() -> Result<OwnedMutexGuard<Handle>, IoErro
 
 pub fn enable_strict_reverse_path_filtering() -> Result<(), RouterError> {
     debug!("[network] Enabling strict Reverse Path Filtering (rp_filter)...");
-    if let Err(e) = fs::write(PROC_RP_FILTER_ALL_PATH, STRICT_RP_FILTER_VALUE) {
-        warn!(
-            "[network] Warning: Failed to write {}: {}",
+    fs::write(PROC_RP_FILTER_ALL_PATH, STRICT_RP_FILTER_VALUE).map_err(|e| {
+        RouterError::Generic(format!(
+            "Failed to write {}: {}",
             PROC_RP_FILTER_ALL_PATH, e
-        );
-    }
-    if let Err(e) = fs::write(PROC_RP_FILTER_DEFAULT_PATH, STRICT_RP_FILTER_VALUE) {
-        warn!(
-            "[network] Warning: Failed to write {}: {}",
+        ))
+    })?;
+    fs::write(PROC_RP_FILTER_DEFAULT_PATH, STRICT_RP_FILTER_VALUE).map_err(|e| {
+        RouterError::Generic(format!(
+            "Failed to write {}: {}",
             PROC_RP_FILTER_DEFAULT_PATH, e
-        );
-    }
+        ))
+    })?;
     Ok(())
 }
 
@@ -93,9 +103,7 @@ pub async fn configure_network_init() -> Result<(), RouterError> {
 
     // 4. Configure Loopback ('lo') (Link UP only, kernel auto-assigns 127.0.0.1/8)
     debug!("[network] Configuring loopback interface (lo)...");
-    if let Err(e) = configure_interface(&handle, "lo", None).await {
-        warn!("[network] Warning: Failed to configure loopback: {}", e);
-    }
+    configure_interface(&handle, "lo", None).await?;
 
     Ok(())
 }
@@ -133,9 +141,10 @@ async fn configure_interface(
             }
             Err(e) => {
                 warn!(
-                    "[network] Address assignment message for {} ({}): {}",
+                    "[network] Address assignment failed for {} ({}): {}",
                     name, net, e
                 );
+                return Err(e.into());
             }
         }
     }
@@ -169,11 +178,14 @@ async fn flush_stale_ipv4_addrs(
     }
 
     for addr_msg in stale_addrs {
-        if let Err(e) = handle.address().del(addr_msg).execute().await {
-            debug!(
+        if let Err(e) = handle.address().del(addr_msg).execute().await
+            && !is_missing_addr_err(&e)
+        {
+            warn!(
                 "[network] Failed to delete stale IP from interface {}: {}",
                 name, e
             );
+            return Err(e.into());
         }
     }
     Ok(already_configured)
@@ -259,8 +271,11 @@ pub async fn flush_ipv4_addresses(name: &str, index: u32) -> Result<(), RouterEr
             "[network] Deleting address on interface {} (prefix_len={}) during cleanup",
             name, addr_msg.header.prefix_len
         );
-        if let Err(e) = handle.address().del(addr_msg).execute().await {
+        if let Err(e) = handle.address().del(addr_msg).execute().await
+            && !is_missing_addr_err(&e)
+        {
             warn!("[network] Failed to delete address on {}: {}", name, e);
+            return Err(e.into());
         }
     }
     Ok(())

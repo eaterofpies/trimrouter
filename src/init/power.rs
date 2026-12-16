@@ -3,8 +3,8 @@ use futures_util::StreamExt;
 use log::{debug, error, info, warn};
 use nix::sys::reboot::RebootMode;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::time::{Duration, sleep};
@@ -23,12 +23,20 @@ pub fn is_power_event(event_type: evdev::EventType, code: u16, value: i32) -> bo
         && value == 1
 }
 
+fn supports_power_keys(device: &evdev::Device) -> bool {
+    device.supported_keys().is_some_and(|keys| {
+        keys.contains(evdev::KeyCode::KEY_POWER)
+            || keys.contains(evdev::KeyCode::KEY_POWER2)
+            || keys.contains(evdev::KeyCode::KEY_SLEEP)
+    })
+}
+
 pub async fn start_power_button_monitor(
     shutdown_flag: Arc<AtomicBool>,
     shutdown_source_tx: ShutdownSourceSender,
 ) {
     debug!("[init] Starting ACPI power button monitor loop...");
-    let mut opened_devices = HashSet::new();
+    let opened_devices = Arc::new(Mutex::new(HashSet::new()));
     let mut shutdown_rx = shutdown_source_tx.subscribe();
 
     loop {
@@ -38,17 +46,27 @@ pub async fn start_power_button_monitor(
 
         for i in 0..MAX_INPUT_EVENT_DEVICES {
             let path = format!("/dev/input/event{}", i);
-            if !opened_devices.contains(&path)
+            let already_open = opened_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&path);
+            if !already_open
                 && let Ok(device) = evdev::Device::open(&path)
+                && supports_power_keys(&device)
             {
                 info!(
                     "[init] Monitoring power button input device: {} ({})",
                     path,
                     device.name().unwrap_or("Unknown")
                 );
-                opened_devices.insert(path);
+                opened_devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.clone());
                 tokio::spawn(monitor_single_power_device(
+                    path,
                     device,
+                    Arc::clone(&opened_devices),
                     shutdown_flag.clone(),
                     shutdown_source_tx.clone(),
                 ));
@@ -79,11 +97,17 @@ pub fn execute_clean_poweroff<S: PowerOps>(sys: &S, source: &'static str) {
 }
 
 async fn monitor_single_power_device(
+    path: String,
     device: evdev::Device,
+    opened_devices: Arc<Mutex<HashSet<String>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_source_tx: ShutdownSourceSender,
 ) {
     let Ok(mut stream) = device.into_event_stream() else {
+        opened_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path);
         return;
     };
     while let Some(Ok(event)) = stream.next().await {
@@ -97,6 +121,10 @@ async fn monitor_single_power_device(
             break;
         }
     }
+    opened_devices
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&path);
 }
 
 pub async fn start_signal_monitor(

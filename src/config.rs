@@ -223,11 +223,40 @@ fn validate_lan_base_ip(
         || base_ip.is_link_local()
         || base_ip.is_broadcast()
         || base_ip.octets()[0] == 0
+        || base_ip.octets()[0] >= 240
     {
         return Err(RouterError::Generic(format!(
-            "{} '{}' uses a reserved non-LAN address range (loopback/multicast/link-local/unspecified)",
+            "{} '{}' uses a reserved non-LAN address range (loopback/multicast/link-local/unspecified/reserved)",
             field_name, input
         )));
+    }
+    Ok(())
+}
+
+fn validate_lan_subnet_not_reserved(
+    net: &ipnet::Ipv4Net,
+    field_name: &str,
+    input: &str,
+) -> Result<(), RouterError> {
+    const RESERVED_CIDRS: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(224, 0, 0, 0), 4),
+        (Ipv4Addr::new(240, 0, 0, 0), 4),
+    ];
+    for &(addr, prefix) in RESERVED_CIDRS {
+        if let Ok(reserved) = ipnet::Ipv4Net::new(addr, prefix)
+            && (net.contains(&reserved.network()) || reserved.contains(&net.network()))
+        {
+            return Err(RouterError::Generic(format!(
+                "{} '{}' (/{}) overlaps reserved IPv4 range {}",
+                field_name,
+                input,
+                net.prefix_len(),
+                reserved
+            )));
+        }
     }
     Ok(())
 }
@@ -264,6 +293,7 @@ fn parse_lan_network(
             field_name, input, e
         ))
     })?;
+    validate_lan_subnet_not_reserved(&net, field_name, input)?;
 
     let gateway_ip = if base_ip == net.network() {
         Ipv4Addr::from(u32::from(net.network()) + 1)
@@ -454,6 +484,7 @@ fn parse_single_dhcp_reservation(
     res: &DhcpReservationToml,
     lan_net: &ipnet::Ipv4Net,
     backup_net: &ipnet::Ipv4Net,
+    router_macs: (MacAddr, MacAddr),
     seen_macs: &mut HashSet<MacAddr>,
     seen_ips: &mut HashSet<Ipv4Addr>,
     seen_hostnames: &mut HashSet<String>,
@@ -467,6 +498,12 @@ fn parse_single_dhcp_reservation(
     if !is_valid_unicast_mac(&mac) {
         return Err(RouterError::Generic(format!(
             "DHCP reservation MAC '{}' must be a valid non-zero, non-multicast unicast MAC address",
+            mac
+        )));
+    }
+    if mac == router_macs.0 || mac == router_macs.1 {
+        return Err(RouterError::Generic(format!(
+            "DHCP reservation MAC '{}' cannot match the router's own WAN or LAN interface MAC",
             mac
         )));
     }
@@ -504,6 +541,7 @@ fn parse_dhcp_reservations(
     dhcp: Option<&DhcpSection>,
     lan_net: &ipnet::Ipv4Net,
     backup_net: &ipnet::Ipv4Net,
+    router_macs: (MacAddr, MacAddr),
 ) -> Result<Vec<StaticLease>, RouterError> {
     let mut static_leases = Vec::new();
     let Some(reservations) = dhcp.and_then(|d| d.reservations.as_ref()) else {
@@ -518,6 +556,7 @@ fn parse_dhcp_reservations(
             res,
             lan_net,
             backup_net,
+            router_macs,
             &mut seen_macs,
             &mut seen_ips,
             &mut seen_hostnames,
@@ -644,7 +683,12 @@ impl RouterConfig {
         let dns_servers = parse_dns_servers(&parsed.network, parsed.dns.as_ref())?;
         let (lan_net, backup_net, lan_ip, backup_lan_ip) = parse_lan_subnets(parsed.lan.as_ref())?;
 
-        let static_leases = parse_dhcp_reservations(parsed.dhcp.as_ref(), &lan_net, &backup_net)?;
+        let static_leases = parse_dhcp_reservations(
+            parsed.dhcp.as_ref(),
+            &lan_net,
+            &backup_net,
+            (wan_mac, lan_mac),
+        )?;
         let port_forwards = parse_port_forward_rules(&parsed, &lan_net, &backup_net)?;
         let logging = parse_logging_config(parsed.logging.as_ref())?;
         let watchdog = parsed
@@ -1678,7 +1722,14 @@ mod tests {
         .to_string();
         assert!(RouterConfig::parse(&sys).is_err());
 
-        for bad_net in ["127.0.0.0", "224.0.0.0", "169.254.0.0", "0.0.0.0"] {
+        for (bad_net, prefix) in [
+            ("127.0.0.0", 24),
+            ("224.0.0.0", 24),
+            ("169.254.0.0", 24),
+            ("0.0.0.0", 24),
+            ("240.0.0.0", 24),
+            ("169.0.0.0", 8),
+        ] {
             sys.config_content = format!(
                 r#"
                 [network]
@@ -1688,14 +1739,36 @@ mod tests {
                 [lan]
                 primary_network = "{}"
                 fallback_network = "10.0.0.0"
-                prefix_length = 24
+                prefix_length = {}
                 "#,
-                bad_net
+                bad_net, prefix
             );
             assert!(
                 RouterConfig::parse(&sys).is_err(),
-                "reserved subnet {} must be rejected",
-                bad_net
+                "reserved subnet {}/{} must be rejected",
+                bad_net,
+                prefix
+            );
+        }
+
+        // Router's own WAN and LAN MACs must be rejected in DHCP reservations
+        for own_mac in ["52:54:00:12:34:56", "52:54:00:12:34:57"] {
+            sys.config_content = format!(
+                r#"
+                [network]
+                wan_mac = "52:54:00:12:34:56"
+                lan_mac = "52:54:00:12:34:57"
+
+                [[dhcp.reservations]]
+                mac = "{}"
+                ip = "192.168.1.50"
+                "#,
+                own_mac
+            );
+            assert!(
+                RouterConfig::parse(&sys).is_err(),
+                "DHCP reservation using router MAC {} must be rejected",
+                own_mac
             );
         }
     }
