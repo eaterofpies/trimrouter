@@ -121,7 +121,7 @@ Each worker receives only the strongly typed parent-to-worker enum defined for i
 
 | Worker Channel | Parent-to-Worker Messages | Purpose |
 | :--- | :--- | :--- |
-| **DHCP Client** | `RawPacket` | Delivers inbound WAN Ethernet frames matching the kernel BPF filter for userspace decode |
+| **DHCP Client** | `RawPacket`, `LeaseRejected` | Delivers inbound WAN Ethernet frames matching the kernel BPF filter for userspace decode, and notifies the worker if an applied lease is rejected so it resets to discovery |
 | **DHCP Server** | `RawPacket`, `AddNeighbor`, `SetStaticLeases` | Delivers LAN DHCP frames, kernel neighbor IP/MAC updates, and static lease reservations |
 | **DNS Forwarder** | `SetUpstreamResolvers`, `RegisterLocalHost`, `DeregisterLocalHost`, `InitComplete`, `UpstreamUdpReply`, `UpstreamTcpReply` | Pushes upstream resolvers and `.lan` hosts, signals startup config readiness, and returns parent-relayed upstream DNS responses |
 | **SNTP Client** | `TimeServerResolved` | Returns the parent-resolved IPv4 address (or error) for the configured NTP server |

@@ -168,6 +168,7 @@ pub struct DhcpLeaseInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum DhcpClientParentToWorkerMsg {
     RawPacket { frame: Vec<u8> },
+    LeaseRejected { reason: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -231,7 +232,7 @@ pub enum DhcpClientToParentMsg {
     ApplyWanLease {
         ip_address: Ipv4Addr,
         prefix_len: u8,
-        gateway: Ipv4Addr,
+        gateway: Option<Ipv4Addr>,
         dns_servers: Vec<Ipv4Addr>,
     },
     ClearWanLease,
@@ -264,19 +265,29 @@ mod tests {
     #[tokio::test]
     async fn test_ipc_roundtrip_all_message_types() {
         let (parent_ipc, child_fd) = create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
-        let child_ipc: IpcEndpoint<DhcpClientToParentMsg> =
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
             IpcEndpoint::from_owned_fd(child_fd).unwrap();
 
-        // 1. DhcpClientToParentMsg::ApplyWanLease
-        let client_msg = DhcpClientToParentMsg::ApplyWanLease {
-            ip_address: Ipv4Addr::new(10, 0, 2, 15),
-            prefix_len: 24,
-            gateway: Ipv4Addr::new(10, 0, 2, 2),
-            dns_servers: vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(8, 8, 4, 4)],
+        // 1. DhcpClientToParentMsg::ApplyWanLease (with gateway and routerless)
+        for gateway in [Some(Ipv4Addr::new(10, 0, 2, 2)), None] {
+            let client_msg = DhcpClientToParentMsg::ApplyWanLease {
+                ip_address: Ipv4Addr::new(10, 0, 2, 15),
+                prefix_len: 24,
+                gateway,
+                dns_servers: vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(8, 8, 4, 4)],
+            };
+            child_ipc.send(&client_msg).await.unwrap();
+            let received = parent_ipc.recv().await.unwrap().unwrap();
+            assert_eq!(received, client_msg);
+        }
+
+        // 1b. DhcpClientParentToWorkerMsg::LeaseRejected
+        let rejected_msg = DhcpClientParentToWorkerMsg::LeaseRejected {
+            reason: "invalid gateway".to_string(),
         };
-        child_ipc.send(&client_msg).await.unwrap();
-        let received = parent_ipc.recv().await.unwrap().unwrap();
-        assert_eq!(received, client_msg);
+        parent_ipc.send(&rejected_msg).await.unwrap();
+        let received = child_ipc.recv().await.unwrap().unwrap();
+        assert_eq!(received, rejected_msg);
 
         // 2. DhcpClientToParentMsg::ClearWanLease
         let clear_msg = DhcpClientToParentMsg::ClearWanLease;
@@ -530,7 +541,7 @@ mod tests {
         let msg = DhcpClientToParentMsg::ApplyWanLease {
             ip_address: Ipv4Addr::new(192, 168, 1, 100),
             prefix_len: 24,
-            gateway: Ipv4Addr::new(192, 168, 1, 1),
+            gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
             dns_servers: vec![Ipv4Addr::new(1, 1, 1, 1)],
         };
         child_ipc.send(&msg).await.unwrap();

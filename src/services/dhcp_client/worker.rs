@@ -131,7 +131,10 @@ impl DhcpClientInternal {
         tokio::select! {
             msg = self.ipc.recv() => {
                 match msg {
-                    Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { .. })) => {
+                    Ok(Some(
+                        DhcpClientParentToWorkerMsg::RawPacket { .. }
+                        | DhcpClientParentToWorkerMsg::LeaseRejected { .. },
+                    )) => {
                         sleep(Duration::from_secs(SOCKET_RESTART_DELAY_SECS)).await;
                         true
                     }
@@ -226,6 +229,16 @@ impl DhcpClientInternal {
             _ = sleep(duration) => Ok(()),
             msg = self.ipc.recv() => match msg {
                 Ok(Some(DhcpClientParentToWorkerMsg::RawPacket { .. })) => Ok(()),
+                Ok(Some(DhcpClientParentToWorkerMsg::LeaseRejected { reason })) => {
+                    warn!(
+                        "[dhcp-client-worker] Parent rejected WAN lease ({}); restarting discovery",
+                        reason
+                    );
+                    Err(DhcpError::Protocol(format!(
+                        "Parent rejected WAN lease: {}",
+                        reason
+                    )))
+                }
                 Ok(None) | Err(_) => {
                     info!("[dhcp-client-worker] Parent closed IPC. Shutting down.");
                     self.deconfigure().await;
@@ -362,6 +375,16 @@ impl DhcpClientInternal {
                                 return Ok(Some(dhcp));
                             }
                         }
+                        Ok(Some(DhcpClientParentToWorkerMsg::LeaseRejected { reason })) => {
+                            warn!(
+                                "[dhcp-client-worker] Parent rejected WAN lease ({}); restarting discovery",
+                                reason
+                            );
+                            return Err(DhcpError::Protocol(format!(
+                                "Parent rejected WAN lease: {}",
+                                reason
+                            )));
+                        }
                         Ok(None) => {
                             return Err(DhcpError::Protocol("IPC closed by parent".to_string()));
                         }
@@ -437,11 +460,13 @@ impl DhcpClientInternal {
         gateway: Option<Ipv4Addr>,
         dns_servers: &[Ipv4Addr],
     ) -> Result<(), DhcpError> {
-        let prefix_len = utils_mask_to_prefix_len(mask).unwrap_or(24);
+        let prefix_len = utils_mask_to_prefix_len(mask).map_err(|e| {
+            DhcpError::Protocol(format!("Invalid subnet mask {} in DHCPACK: {}", mask, e))
+        })?;
         let msg = DhcpClientToParentMsg::ApplyWanLease {
             ip_address: ip,
             prefix_len,
-            gateway: gateway.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            gateway,
             dns_servers: dns_servers.to_vec(),
         };
         self.ipc.send(&msg).await.map_err(DhcpError::Io)?;
@@ -1352,6 +1377,95 @@ mod tests {
             heartbeats >= 3,
             "Expected at least 3 periodic heartbeats during wait, got {}",
             heartbeats
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_lease_config_rejects_bad_mask_and_preserves_routerless_gateway() {
+        let (parent_ipc, child_fd) =
+            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+        let client = DhcpClientInternal {
+            mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
+            ipc: child_ipc,
+        };
+
+        // Non-contiguous subnet mask must be rejected instead of coerced to /24
+        let bad_mask_res = client
+            .apply_lease_config(
+                MOCK_CLIENT_IP,
+                Ipv4Addr::new(255, 0, 255, 0),
+                Some(MOCK_SERVER_IP),
+                &[DNS_IP_1],
+            )
+            .await;
+        assert!(matches!(bad_mask_res, Err(DhcpError::Protocol(_))));
+
+        // Routerless lease preserves gateway: None
+        client
+            .apply_lease_config(MOCK_CLIENT_IP, DEFAULT_MASK, None, &[DNS_IP_1])
+            .await
+            .unwrap();
+        let msg = parent_ipc.recv().await.unwrap().unwrap();
+        assert_eq!(
+            msg,
+            DhcpClientToParentMsg::ApplyWanLease {
+                ip_address: MOCK_CLIENT_IP,
+                prefix_len: 24,
+                gateway: None,
+                dns_servers: vec![DNS_IP_1],
+            }
+        );
+
+        // /32 lease with on-link gateway preserves prefix_len=32
+        client
+            .apply_lease_config(
+                MOCK_CLIENT_IP,
+                Ipv4Addr::new(255, 255, 255, 255),
+                Some(MOCK_SERVER_IP),
+                &[],
+            )
+            .await
+            .unwrap();
+        let msg = parent_ipc.recv().await.unwrap().unwrap();
+        assert_eq!(
+            msg,
+            DhcpClientToParentMsg::ApplyWanLease {
+                ip_address: MOCK_CLIENT_IP,
+                prefix_len: 32,
+                gateway: Some(MOCK_SERVER_IP),
+                dns_servers: vec![],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wait_bound_interval_aborts_on_parent_lease_rejected() {
+        let (parent_ipc, child_fd) =
+            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+        let client = DhcpClientInternal {
+            mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
+            ipc: child_ipc,
+        };
+
+        parent_ipc
+            .send(&DhcpClientParentToWorkerMsg::LeaseRejected {
+                reason: "invalid gateway".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let err = client
+            .wait_bound_interval(Duration::from_secs(30))
+            .await
+            .expect_err("LeaseRejected must break bound wait immediately");
+        assert!(
+            matches!(err, DhcpError::Protocol(ref msg) if msg.contains("invalid gateway")),
+            "unexpected error: {:?}",
+            err
         );
     }
 }

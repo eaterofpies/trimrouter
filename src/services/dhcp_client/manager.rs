@@ -58,36 +58,67 @@ impl DhcpClient {
     }
 }
 
+async fn apply_parent_lease_with<F, Fut>(
+    lease_tx: &WanLeaseSender,
+    wan_interface: &str,
+    ip_address: Ipv4Addr,
+    mask: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
+    dns_servers: Vec<Ipv4Addr>,
+    configure_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(String, Ipv4Addr, Ipv4Addr, Option<Ipv4Addr>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), DhcpError>>,
+{
+    let new_lease = WanLease {
+        ip: Some(ip_address),
+        mask: Some(mask),
+        gateway,
+        dns_servers,
+    };
+
+    let current = lease_tx.borrow().clone();
+    if current == new_lease {
+        return Ok(());
+    }
+
+    let net_config_changed = current.ip != new_lease.ip
+        || current.mask != new_lease.mask
+        || current.gateway != new_lease.gateway;
+    if net_config_changed
+        && let Err(e) = configure_fn(wan_interface.to_string(), ip_address, mask, gateway).await
+    {
+        error!("[dhcp-client-parent] Failed to configure WAN: {}", e);
+        return Err(format!("Failed to configure WAN: {}", e));
+    }
+
+    info!(
+        "[dhcp-client-parent] Applied WAN lease configuration: {:?}",
+        new_lease
+    );
+    let _ = lease_tx.send(new_lease);
+    Ok(())
+}
+
 async fn apply_parent_lease(
     lease_tx: &WanLeaseSender,
     wan_interface: &str,
     ip_address: Ipv4Addr,
     mask: Ipv4Addr,
-    gateway: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
     dns_servers: Vec<Ipv4Addr>,
-) {
-    let new_lease = WanLease {
-        ip: Some(ip_address),
-        mask: Some(mask),
-        gateway: Some(gateway),
-        dns_servers: dns_servers.clone(),
-    };
-
-    let changed = {
-        let current = lease_tx.borrow();
-        *current != new_lease
-    };
-
-    if changed {
-        info!(
-            "[dhcp-client-parent] Applied WAN lease configuration: {:?}",
-            new_lease
-        );
-        let _ = lease_tx.send(new_lease);
-        if let Err(e) = configure_wan(wan_interface, ip_address, mask, Some(gateway)).await {
-            error!("[dhcp-client-parent] Failed to configure WAN: {}", e);
-        }
-    }
+) -> Result<(), String> {
+    apply_parent_lease_with(
+        lease_tx,
+        wan_interface,
+        ip_address,
+        mask,
+        gateway,
+        dns_servers,
+        |iface, ip, mask, gw| async move { configure_wan(&iface, ip, mask, gw).await },
+    )
+    .await
 }
 
 async fn clear_parent_lease(lease_tx: &WanLeaseSender, wan_interface: &str) {
@@ -221,14 +252,15 @@ async fn handle_send_request(
 }
 
 async fn handle_apply_wan_lease_ipc(
+    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
     lease_tx: &WanLeaseSender,
     wan_interface: &str,
     ip_address: Ipv4Addr,
     prefix_len: u8,
-    gateway: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
     dns_servers: Vec<Ipv4Addr>,
 ) {
-    match validate_wan_lease_ipc(ip_address, prefix_len, gateway, dns_servers) {
+    let apply_res = match validate_wan_lease_ipc(ip_address, prefix_len, gateway, dns_servers) {
         Ok((valid_ip, mask, valid_gw, sanitized_dns)) => {
             apply_parent_lease(
                 lease_tx,
@@ -238,19 +270,32 @@ async fn handle_apply_wan_lease_ipc(
                 valid_gw,
                 sanitized_dns,
             )
-            .await;
+            .await
         }
         Err(reason) => {
             warn!(
                 "[dhcp-client-parent] Rejected invalid ApplyWanLease from worker: {}",
                 reason
             );
+            Err(reason)
         }
+    };
+
+    if let Err(reason) = apply_res
+        && let Err(e) = ipc
+            .send(&DhcpClientParentToWorkerMsg::LeaseRejected { reason })
+            .await
+    {
+        debug!(
+            "[dhcp-client-parent] Failed to send LeaseRejected to worker: {}",
+            e
+        );
     }
 }
 
 async fn handle_client_ipc_msg(
     msg: DhcpClientToParentMsg,
+    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
     raw_sock: &RawPacketSocket,
     wan_mac: MacAddr,
     wan_interface: &str,
@@ -286,6 +331,7 @@ async fn handle_client_ipc_msg(
             dns_servers,
         } => {
             handle_apply_wan_lease_ipc(
+                ipc,
                 lease_tx,
                 wan_interface,
                 ip_address,
@@ -338,6 +384,7 @@ async fn sleep_optional_backoff(deadline: Option<tokio::time::Instant>) {
 
 async fn handle_client_ipc_event(
     ipc_msg: std::io::Result<Option<DhcpClientToParentMsg>>,
+    ipc: &IpcEndpoint<DhcpClientToParentMsg>,
     raw_sock: &RawPacketSocket,
     wan_mac: MacAddr,
     params: &DhcpClientMonitorParams,
@@ -346,6 +393,7 @@ async fn handle_client_ipc_event(
         Ok(Some(msg)) => {
             handle_client_ipc_msg(
                 msg,
+                ipc,
                 raw_sock,
                 wan_mac,
                 &params.wan_interface,
@@ -403,7 +451,7 @@ async fn run_parent_dhcp_monitor(
                 }
             }
             ipc_msg = ipc.recv() => {
-                if !handle_client_ipc_event(ipc_msg, &raw_sock, wan_mac, &params).await {
+                if !handle_client_ipc_event(ipc_msg, &ipc, &raw_sock, wan_mac, &params).await {
                     break;
                 }
             }
@@ -457,7 +505,9 @@ impl Service for DhcpClient {
     }
 
     async fn stop(&mut self) -> Result<(), ServiceError> {
-        self.state.stop().await
+        let res = self.state.stop().await;
+        clear_parent_lease(&self.lease_tx, &self.wan_interface).await;
+        res
     }
 }
 
@@ -480,6 +530,37 @@ pub async fn deconfigure_wan(
     crate::network::flush_ipv4_addresses(wan_interface, index)
         .await
         .map_err(|e| DhcpError::Protocol(e.to_string()))?;
+    Ok(())
+}
+
+async fn configure_wan_default_route(
+    handle: &rtnetlink::Handle,
+    index: u32,
+    ip: Ipv4Addr,
+    prefix_len: u8,
+    gw: Ipv4Addr,
+) -> Result<(), DhcpError> {
+    if !is_valid_gateway(gw, ip, prefix_len) {
+        warn!(
+            "[dhcp-client] Ignoring invalid or off-subnet gateway IP: {}",
+            gw
+        );
+        return Ok(());
+    }
+    if prefix_len == MAX_WAN_PREFIX_LEN {
+        let host_route = rtnetlink::RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(gw, MAX_WAN_PREFIX_LEN)
+            .output_interface(index)
+            .scope(rtnetlink::packet_route::route::RouteScope::Link)
+            .build();
+        handle.route().add(host_route).replace().execute().await?;
+    }
+    let route = rtnetlink::RouteMessageBuilder::<Ipv4Addr>::new()
+        .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
+        .gateway(gw)
+        .output_interface(index)
+        .build();
+    handle.route().add(route).replace().execute().await?;
     Ok(())
 }
 
@@ -518,21 +599,7 @@ pub async fn configure_wan(
         .await?;
 
     if let Some(gw) = gateway {
-        if is_valid_gateway(gw, ip, prefix_len) {
-            let route = rtnetlink::RouteMessageBuilder::<Ipv4Addr>::new()
-                .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
-                .gateway(gw)
-                .output_interface(index)
-                .build();
-            if let Err(e) = handle.route().add(route).execute().await {
-                warn!("[dhcp-client] Failed to add default route: {}", e);
-            }
-        } else {
-            warn!(
-                "[dhcp-client] Ignoring invalid or off-subnet gateway IP: {}",
-                gw
-            );
-        }
+        configure_wan_default_route(&handle, index, ip, prefix_len, gw).await?;
     }
 
     Ok(())
@@ -550,6 +617,9 @@ fn is_valid_gateway(gw: Ipv4Addr, ip: Ipv4Addr, prefix_len: u8) -> bool {
     if !is_valid_unicast_wan_ip(gw) || gw == ip {
         return false;
     }
+    if prefix_len == MAX_WAN_PREFIX_LEN {
+        return true;
+    }
     let Ok(net) = Ipv4Net::new(ip, prefix_len) else {
         return false;
     };
@@ -565,9 +635,9 @@ fn is_valid_gateway(gw: Ipv4Addr, ip: Ipv4Addr, prefix_len: u8) -> bool {
 fn validate_wan_lease_ipc(
     ip_address: Ipv4Addr,
     prefix_len: u8,
-    gateway: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
     dns_servers: Vec<Ipv4Addr>,
-) -> Result<(Ipv4Addr, Ipv4Addr, Ipv4Addr, Vec<Ipv4Addr>), String> {
+) -> Result<(Ipv4Addr, Ipv4Addr, Option<Ipv4Addr>, Vec<Ipv4Addr>), String> {
     if !(MIN_WAN_PREFIX_LEN..=MAX_WAN_PREFIX_LEN).contains(&prefix_len) {
         return Err(format!("Invalid WAN prefix length: {}", prefix_len));
     }
@@ -584,10 +654,12 @@ fn validate_wan_lease_ipc(
             ip_address, prefix_len
         ));
     }
-    if !is_valid_gateway(gateway, ip_address, prefix_len) {
+    if let Some(gw) = gateway
+        && !is_valid_gateway(gw, ip_address, prefix_len)
+    {
         return Err(format!(
             "Invalid WAN gateway {} for {}/{}",
-            gateway, ip_address, prefix_len
+            gw, ip_address, prefix_len
         ));
     }
 
@@ -607,25 +679,127 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_apply_and_clear_parent_lease_channel_updates() {
+    async fn test_apply_parent_lease_ordering_dns_only_renewal_and_failure_non_broadcast() {
         let (lease_tx, lease_rx) = tokio::sync::watch::channel(WanLease::default());
         let ip = Ipv4Addr::new(192, 168, 100, 5);
         let mask = Ipv4Addr::new(255, 255, 255, 0);
-        let gw = Ipv4Addr::new(192, 168, 100, 1);
-        let dns = vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
+        let gw = Some(Ipv4Addr::new(192, 168, 100, 1));
+        let dns1 = vec![Ipv4Addr::new(1, 1, 1, 1)];
+        let dns2 = vec![Ipv4Addr::new(8, 8, 8, 8)];
 
-        // Note: wan interface doesn't exist so configure_wan logs error, but lease channel is updated
-        apply_parent_lease(&lease_tx, "nonexistent_wan", ip, mask, gw, dns.clone()).await;
+        // 1. Failing configure_wan must NOT broadcast the lease
+        let err = apply_parent_lease(&lease_tx, "nonexistent_wan", ip, mask, gw, dns1.clone())
+            .await
+            .expect_err("Missing interface must fail apply_parent_lease");
+        assert!(err.contains("Failed to configure WAN"));
+        assert_eq!(*lease_rx.borrow(), WanLease::default());
 
-        let current = lease_rx.borrow().clone();
-        assert_eq!(current.ip, Some(ip));
-        assert_eq!(current.mask, Some(mask));
-        assert_eq!(current.gateway, Some(gw));
-        assert_eq!(current.dns_servers, dns);
+        // 2. Successful configure_wan applies once and broadcasts lease
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = std::sync::Arc::clone(&calls);
+        apply_parent_lease_with(
+            &lease_tx,
+            "wan0",
+            ip,
+            mask,
+            gw,
+            dns1.clone(),
+            move |_, _, _, _| {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(lease_rx.borrow().ip, Some(ip));
+        assert_eq!(lease_rx.borrow().gateway, gw);
+        assert_eq!(lease_rx.borrow().dns_servers, dns1);
 
+        // 3. DNS-only renewal skips configure_wan (no IP flush!) and updates DNS
+        let calls_ref = std::sync::Arc::clone(&calls);
+        apply_parent_lease_with(
+            &lease_tx,
+            "wan0",
+            ip,
+            mask,
+            gw,
+            dns2.clone(),
+            move |_, _, _, _| {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "DNS-only renewal must not re-run configure_wan"
+        );
+        assert_eq!(lease_rx.borrow().dns_servers, dns2);
+
+        // 4. Clearing lease resets watch channel
         clear_parent_lease(&lease_tx, "nonexistent_wan").await;
-        let cleared = lease_rx.borrow().clone();
-        assert_eq!(cleared, WanLease::default());
+        assert_eq!(*lease_rx.borrow(), WanLease::default());
+    }
+
+    #[tokio::test]
+    async fn test_handle_apply_wan_lease_ipc_sends_lease_rejected_on_invalid_or_failed_apply() {
+        let (parent_ipc, child_fd) =
+            crate::services::ipc::create_ipc_channel::<DhcpClientToParentMsg>().unwrap();
+        let child_ipc: IpcEndpoint<DhcpClientParentToWorkerMsg> =
+            IpcEndpoint::from_owned_fd(child_fd).unwrap();
+        let (lease_tx, lease_rx) = tokio::sync::watch::channel(WanLease::default());
+
+        // Invalid gateway triggers LeaseRejected back to worker
+        handle_apply_wan_lease_ipc(
+            &parent_ipc,
+            &lease_tx,
+            "nonexistent_wan",
+            Ipv4Addr::new(203, 0, 113, 10),
+            24,
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
+            vec![],
+        )
+        .await;
+        let msg = child_ipc.recv().await.unwrap().unwrap();
+        assert!(matches!(
+            msg,
+            DhcpClientParentToWorkerMsg::LeaseRejected { .. }
+        ));
+        assert_eq!(*lease_rx.borrow(), WanLease::default());
+
+        // Valid lease that fails configure_wan also triggers LeaseRejected without broadcasting
+        handle_apply_wan_lease_ipc(
+            &parent_ipc,
+            &lease_tx,
+            "nonexistent_wan",
+            Ipv4Addr::new(203, 0, 113, 10),
+            24,
+            Some(Ipv4Addr::new(203, 0, 113, 1)),
+            vec![Ipv4Addr::new(1, 1, 1, 1)],
+        )
+        .await;
+        let msg = child_ipc.recv().await.unwrap().unwrap();
+        assert!(matches!(
+            msg,
+            DhcpClientParentToWorkerMsg::LeaseRejected { .. }
+        ));
+        assert_eq!(*lease_rx.borrow(), WanLease::default());
+    }
+
+    #[tokio::test]
+    async fn test_dhcp_client_stop_clears_stale_lease() {
+        let (lease_tx, lease_rx) = tokio::sync::watch::channel(WanLease {
+            ip: Some(Ipv4Addr::new(203, 0, 113, 10)),
+            mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+            gateway: Some(Ipv4Addr::new(203, 0, 113, 1)),
+            dns_servers: vec![Ipv4Addr::new(1, 1, 1, 1)],
+        });
+        let mut client = DhcpClient::new("nonexistent_wan".to_string(), lease_tx);
+        assert!(matches!(client.stop().await, Err(ServiceError::NotRunning)));
+        assert_eq!(*lease_rx.borrow(), WanLease::default());
     }
 
     #[tokio::test]
@@ -691,12 +865,29 @@ mod tests {
             Ipv4Addr::new(198, 51, 100, 1),
             31
         ));
+
+        // /32 host-route lease allows any distinct valid unicast on-link gateway
+        assert!(is_valid_gateway(
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(203, 0, 113, 10),
+            32
+        ));
+        assert!(!is_valid_gateway(
+            Ipv4Addr::new(203, 0, 113, 10),
+            Ipv4Addr::new(203, 0, 113, 10),
+            32
+        ));
+        assert!(!is_valid_gateway(
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(203, 0, 113, 10),
+            32
+        ));
     }
 
     #[test]
     fn test_validate_wan_lease_ipc_bounds_and_dns_sanitization() {
         let valid_ip = Ipv4Addr::new(203, 0, 113, 10);
-        let valid_gw = Ipv4Addr::new(203, 0, 113, 1);
+        let valid_gw = Some(Ipv4Addr::new(203, 0, 113, 1));
 
         // Valid lease filters out invalid/duplicate DNS servers
         let (ip, mask, gw, dns) = validate_wan_lease_ipc(
@@ -721,6 +912,16 @@ mod tests {
             vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
         );
 
+        // Routerless lease (gateway = None) is accepted
+        let (_, _, routerless_gw, _) = validate_wan_lease_ipc(valid_ip, 24, None, vec![]).unwrap();
+        assert_eq!(routerless_gw, None);
+
+        // /32 lease with off-subnet on-link gateway is accepted
+        let (_, mask32, gw32, _) =
+            validate_wan_lease_ipc(valid_ip, 32, Some(Ipv4Addr::new(10, 0, 0, 1)), vec![]).unwrap();
+        assert_eq!(mask32, Ipv4Addr::new(255, 255, 255, 255));
+        assert_eq!(gw32, Some(Ipv4Addr::new(10, 0, 0, 1)));
+
         // Invalid prefix_len (0 or > 32)
         assert!(validate_wan_lease_ipc(valid_ip, 0, valid_gw, vec![]).is_err());
         assert!(validate_wan_lease_ipc(valid_ip, 33, valid_gw, vec![]).is_err());
@@ -738,14 +939,14 @@ mod tests {
             assert!(validate_wan_lease_ipc(bad_ip, 24, valid_gw, vec![]).is_err());
         }
 
-        // Invalid gateways (same as IP, off-subnet, subnet network/broadcast)
+        // Invalid gateways (same as IP, off-subnet for /24, subnet network/broadcast)
         for bad_gw in [
             valid_ip,
             Ipv4Addr::new(10, 0, 0, 1),
             Ipv4Addr::new(203, 0, 113, 0),
             Ipv4Addr::new(203, 0, 113, 255),
         ] {
-            assert!(validate_wan_lease_ipc(valid_ip, 24, bad_gw, vec![]).is_err());
+            assert!(validate_wan_lease_ipc(valid_ip, 24, Some(bad_gw), vec![]).is_err());
         }
     }
 
