@@ -482,9 +482,107 @@ async fn handle_new_link_event(
         }
     }
 
-    // 2. Route hotplug matching to the respective managed interface
-    for iface in interfaces {
-        handle_new_link(iface, index, &n, addr, heartbeat_tx).await?;
+    // 2. Route hotplug matching to the respective managed interface without stale-name collision
+    execute_new_link_action(
+        classify_new_link_action(interfaces, index, &n, addr),
+        interfaces,
+        index,
+        &n,
+        addr,
+        link_states,
+        heartbeat_tx,
+    )
+    .await;
+    Ok(())
+}
+
+async fn execute_new_link_action(
+    action: NewLinkAction,
+    interfaces: &mut [ManagedInterface],
+    index: u32,
+    current_name: &str,
+    addr: MacAddr,
+    link_states: &mut HashMap<u32, (String, MacAddr, bool)>,
+    heartbeat_tx: Option<&HeartbeatSender>,
+) {
+    match action {
+        NewLinkAction::MatchManaged(iface_idx) => {
+            let iface = &mut interfaces[iface_idx];
+            if let Err(e) =
+                handle_matched_managed_link(iface, index, current_name, heartbeat_tx).await
+            {
+                error!(
+                    "[interface] Failed to handle matched interface {}: {}",
+                    iface.name, e
+                );
+            } else if let Some(entry) = link_states.get_mut(&index) {
+                entry.0 = iface.name.clone();
+                entry.1 = addr;
+            }
+        }
+        NewLinkAction::RenameCollision {
+            target_name,
+            temp_name,
+        } => {
+            warn!(
+                "[interface] Interface name collision: renaming existing interface {} (index {}) to {} to free up the name",
+                target_name, index, temp_name
+            );
+            if let Err(e) = rename_interface_by_index(index, &temp_name).await {
+                error!(
+                    "[interface] Failed to rename colliding interface {} (index {}): {}",
+                    target_name, index, e
+                );
+            } else if let Some(entry) = link_states.get_mut(&index) {
+                entry.0 = temp_name;
+            }
+        }
+        NewLinkAction::Ignore => {}
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NewLinkAction {
+    MatchManaged(usize),
+    RenameCollision {
+        target_name: String,
+        temp_name: String,
+    },
+    Ignore,
+}
+
+fn classify_new_link_action(
+    interfaces: &[ManagedInterface],
+    index: u32,
+    name: &str,
+    mac: MacAddr,
+) -> NewLinkAction {
+    if let Some(pos) = interfaces.iter().position(|iface| iface.mac == mac) {
+        return NewLinkAction::MatchManaged(pos);
+    }
+    if let Some(colliding) = interfaces.iter().find(|iface| iface.name == name) {
+        return NewLinkAction::RenameCollision {
+            target_name: colliding.name.clone(),
+            temp_name: format!("{}_old_{}", colliding.name, index),
+        };
+    }
+    NewLinkAction::Ignore
+}
+
+async fn handle_matched_managed_link(
+    iface: &mut ManagedInterface,
+    index: u32,
+    current_name: &str,
+    heartbeat_tx: Option<&HeartbeatSender>,
+) -> Result<(), RouterError> {
+    if iface.active_index.is_none() {
+        info!(
+            "[interface] Interface {} (MAC: {}) appeared. Renaming and starting services...",
+            iface.name, iface.mac
+        );
+        activate_interface(iface, index, current_name, heartbeat_tx).await?;
+    } else if iface.active_index == Some(index) {
+        network::ensure_interface_up(&iface.name).await?;
     }
     Ok(())
 }
@@ -520,38 +618,6 @@ async fn activate_interface(
     network::ensure_interface_up(&iface.name).await?;
     iface.start_services(heartbeat_tx).await;
     iface.active_index = Some(index);
-    Ok(())
-}
-
-/// Handles interface appearance/hotplugging, name collisions, and acts as a watchdog.
-async fn handle_new_link(
-    iface: &mut ManagedInterface,
-    index: u32,
-    name: &str,
-    mac: MacAddr,
-    heartbeat_tx: Option<&HeartbeatSender>,
-) -> Result<(), RouterError> {
-    if mac == iface.mac {
-        if iface.active_index.is_none() {
-            info!(
-                "[interface] Interface {} (MAC: {}) appeared. Renaming and starting services...",
-                iface.name, iface.mac
-            );
-            activate_interface(iface, index, name, heartbeat_tx).await?;
-        } else if iface.active_index == Some(index) {
-            // Watchdog: keep configured
-            network::ensure_interface_up(&iface.name).await?;
-        }
-    } else if name == iface.name {
-        // Collision: another interface has our target name but different MAC.
-        // Rename it out of the way.
-        let temp_name = format!("{}_old_{}", iface.name, index);
-        warn!(
-            "[interface] Interface name collision: renaming existing interface {} (index {}) to {} to free up the name",
-            iface.name, index, temp_name
-        );
-        rename_interface_by_index(index, &temp_name).await?;
-    }
     Ok(())
 }
 
@@ -825,5 +891,36 @@ mod tests {
         let mac = MacAddr::new(0x52, 0x54, 0x00, 0x12, 0x34, 0x56);
         log_carrier_transition("eth0", mac, true);
         log_carrier_transition("eth0", mac, false);
+    }
+
+    #[test]
+    fn test_classify_new_link_prevents_stale_name_collision_when_mac_matches() {
+        let wan_mac = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x01);
+        let lan_mac = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x02);
+        let other_mac = MacAddr::new(0x52, 0x54, 0x00, 0x00, 0x00, 0x99);
+        let interfaces = vec![
+            ManagedInterface::new("wan".to_string(), wan_mac, Vec::new()),
+            ManagedInterface::new("lan".to_string(), lan_mac, Vec::new()),
+        ];
+
+        // WAN NIC arriving with kernel name "lan" must match WAN (index 0) and NEVER trigger
+        // a collision rename against LAN.
+        assert_eq!(
+            classify_new_link_action(&interfaces, 3, "lan", wan_mac),
+            NewLinkAction::MatchManaged(0)
+        );
+        // Unmanaged NIC arriving with kernel name "lan" triggers collision rename.
+        assert_eq!(
+            classify_new_link_action(&interfaces, 4, "lan", other_mac),
+            NewLinkAction::RenameCollision {
+                target_name: "lan".to_string(),
+                temp_name: "lan_old_4".to_string(),
+            }
+        );
+        // Unmanaged NIC with non-colliding name is ignored.
+        assert_eq!(
+            classify_new_link_action(&interfaces, 5, "eth9", other_mac),
+            NewLinkAction::Ignore
+        );
     }
 }

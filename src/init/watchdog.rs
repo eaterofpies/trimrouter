@@ -214,6 +214,35 @@ impl Drop for LinuxWatchdog {
     }
 }
 
+fn apply_watchdog_message(
+    msg: WatchdogMessage,
+    now: Instant,
+    monitored: &mut MonitoredServiceMask,
+    liveness: &mut ServiceLivenessMap,
+) {
+    match msg {
+        WatchdogMessage::Heartbeat(service) => {
+            liveness[service.index()] = Some(now);
+        }
+        WatchdogMessage::Activate(service) => {
+            info!(
+                "[watchdog] Enabling watchdog supervision for '{}'.",
+                service
+            );
+            monitored[service.index()] = true;
+            liveness[service.index()] = Some(now);
+        }
+        WatchdogMessage::Deactivate(service) => {
+            info!(
+                "[watchdog] Disabling watchdog supervision for '{}' (interface removed).",
+                service
+            );
+            monitored[service.index()] = false;
+            liveness[service.index()] = None;
+        }
+    }
+}
+
 fn drain_watchdog_messages(
     rx: &mut HeartbeatReceiver,
     monitored: &mut MonitoredServiceMask,
@@ -221,27 +250,7 @@ fn drain_watchdog_messages(
 ) {
     let now = Instant::now();
     while let Ok(msg) = rx.try_recv() {
-        match msg {
-            WatchdogMessage::Heartbeat(service) => {
-                liveness[service.index()] = Some(now);
-            }
-            WatchdogMessage::Activate(service) => {
-                info!(
-                    "[watchdog] Enabling watchdog supervision for '{}'.",
-                    service
-                );
-                monitored[service.index()] = true;
-                liveness[service.index()] = Some(now);
-            }
-            WatchdogMessage::Deactivate(service) => {
-                info!(
-                    "[watchdog] Disabling watchdog supervision for '{}' (interface removed).",
-                    service
-                );
-                monitored[service.index()] = false;
-                liveness[service.index()] = None;
-            }
-        }
+        apply_watchdog_message(msg, now, monitored, liveness);
     }
 }
 
@@ -373,6 +382,7 @@ pub async fn start_watchdog_monitor<W>(
     );
 
     let mut ticker = tokio::time::interval(interval);
+    let mut rx_open = true;
 
     loop {
         if *shutdown_rx.borrow_and_update() {
@@ -386,6 +396,15 @@ pub async fn start_watchdog_monitor<W>(
                 if res.is_err() || *shutdown_rx.borrow_and_update() {
                     disarm_on_shutdown(&mut watchdog);
                     break;
+                }
+            }
+            msg = rx.recv(), if rx_open => {
+                match msg {
+                    Some(m) => {
+                        apply_watchdog_message(m, Instant::now(), &mut monitored, &mut liveness);
+                        drain_watchdog_messages(&mut rx, &mut monitored, &mut liveness);
+                    }
+                    None => rx_open = false,
                 }
             }
             _ = ticker.tick() => {
@@ -708,5 +727,40 @@ pub mod tests {
         ];
 
         assert!(!evaluate_health(&expected, &liveness, timeout));
+    }
+
+    #[tokio::test]
+    async fn test_watchdog_drains_heartbeat_burst_immediately_without_blocking() {
+        let mock = MockWatchdog::new();
+        let (tx, rx) = mpsc::channel(HEARTBEAT_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let monitor_handle = tokio::spawn(start_watchdog_monitor(
+            mock,
+            rx,
+            vec![MonitoredService::InterfaceMonitor],
+            shutdown_rx,
+        ));
+
+        // Send >3x channel capacity immediately (well before the 5s ticker interval):
+        // monitor must drain continuously so async registrations never stall.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            for _ in 0..(HEARTBEAT_CHANNEL_CAPACITY * 3) {
+                tx.send(WatchdogMessage::Heartbeat(
+                    MonitoredService::InterfaceMonitor,
+                ))
+                .await
+                .unwrap();
+            }
+            register_monitored_service(Some(&tx), MonitoredService::DhcpClient).await;
+        })
+        .await
+        .expect("watchdog monitor must drain messages continuously without stalling");
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), monitor_handle)
+            .await
+            .expect("watchdog monitor must shut down cleanly")
+            .unwrap();
     }
 }
