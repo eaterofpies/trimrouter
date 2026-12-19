@@ -1,5 +1,73 @@
 # Changelog
 
+## [0.6.0](https://github.com/eaterofpies/trimrouter/compare/v0.5.4...v0.6.0) (2026-12-19)
+
+
+### Features
+
+* **build:** add boot-partition upgrade .tar.xz package ([#60](https://github.com/eaterofpies/trimrouter/issues/60)) ([33c4d5e](https://github.com/eaterofpies/trimrouter/commit/33c4d5e60baa62fa015e62becebfa600dcbdc0bb))
+* **observability:** add real-time aggregate and per-core CPU usage to status API and dashboard ([e0385db](https://github.com/eaterofpies/trimrouter/commit/e0385db9912d40342f0fb6efb955df03a1b8b9bb))
+* **observability:** isolate HTTP dashboard into sandboxed worker process ([9a9782e](https://github.com/eaterofpies/trimrouter/commit/9a9782ea6390c71b4ebc2584a6842c7aff10fe0f))
+
+
+### Bug Fixes
+
+* **build:** compute x86_64 UKI section VMAs dynamically ([a1bb70b](https://github.com/eaterofpies/trimrouter/commit/a1bb70bcacfb3577e04cdf2c964f539f0933743d))
+* **ci:** add fmt/clippy/test/arm64 checks and harden workflow permissions ([0e6b9ad](https://github.com/eaterofpies/trimrouter/commit/0e6b9ad35c318c39a63d6850fefb1c8238572e02))
+* **core:** harden config validation, structured log level parsing, IPC MSG_TRUNC, and watch locks ([a56e04d](https://github.com/eaterofpies/trimrouter/commit/a56e04d51d0ce2b46a814edd6611c51f149fd926))
+* **deps:** lock file maintenance ([#71](https://github.com/eaterofpies/trimrouter/issues/71)) ([d43423d](https://github.com/eaterofpies/trimrouter/commit/d43423df95fd35dbb014316cfc8da310fe01bee6))
+* **deps:** update all dependencies ([#61](https://github.com/eaterofpies/trimrouter/issues/61)) ([960dd96](https://github.com/eaterofpies/trimrouter/commit/960dd9664bf3fc939f2a928efc75506aa4180732))
+* **deps:** update all dependencies ([#63](https://github.com/eaterofpies/trimrouter/issues/63)) ([01a4703](https://github.com/eaterofpies/trimrouter/commit/01a4703a16749f358f61e2c228dfd97d2b8e1dfb))
+* **deps:** update all dependencies ([#64](https://github.com/eaterofpies/trimrouter/issues/64)) ([9acb34f](https://github.com/eaterofpies/trimrouter/commit/9acb34ff3d6d4a71d8a56499df736afcf5a239d2))
+* **deps:** update all dependencies ([#66](https://github.com/eaterofpies/trimrouter/issues/66)) ([b4a3f85](https://github.com/eaterofpies/trimrouter/commit/b4a3f852c1556a341741f2635154907f52cfe543))
+* **deps:** update all dependencies ([#67](https://github.com/eaterofpies/trimrouter/issues/67)) ([802f551](https://github.com/eaterofpies/trimrouter/commit/802f5510eb9e1f0c472150012767ef1bb28c9a1d))
+* **deps:** update all dependencies ([#73](https://github.com/eaterofpies/trimrouter/issues/73)) ([edc39ca](https://github.com/eaterofpies/trimrouter/commit/edc39caab11e528a6c55b2c9817629b2291d2734))
+* **dhcp-client:** emit periodic watchdog heartbeats during packet waits ([fbc3f33](https://github.com/eaterofpies/trimrouter/commit/fbc3f332fe047f3a59894827681e6eeab7942767))
+* **dhcp-client:** use unicast UDP for RENEWING, include Option 55, honor T1/T2, and bound request retries ([025bde0](https://github.com/eaterofpies/trimrouter/commit/025bde04493a76a7b784788eee69ed14377c7e6d))
+* **dhcp-client:** validate ApplyWanLease IPC boundary in parent supervisor ([345c4ef](https://github.com/eaterofpies/trimrouter/commit/345c4eff7a798823f0fa8fed689d2f739c28fe40))
+* **dhcp-server:** block router/static hostname hijack and validate parent IPC ([6e409b3](https://github.com/eaterofpies/trimrouter/commit/6e409b32b7ef8c7e86a78e8291d6e7d2102bd920))
+* **dhcp-server:** fix conflict detection, allocated_ips consistency, and probe-before-commit ([41eb19f](https://github.com/eaterofpies/trimrouter/commit/41eb19fedb375952d0752a9d526750e44f353da4))
+* **dhcp-server:** prevent DISCOVER pool exhaustion, harden giaddr/MAC checks, and hold DECLINE conflicts ([45e7399](https://github.com/eaterofpies/trimrouter/commit/45e7399c5108659bba6fe2a076669a3216703af7))
+* **dhcp-server:** trigger kernel ARP resolution for conflict probes and sync initial neighbors ([3c9d50c](https://github.com/eaterofpies/trimrouter/commit/3c9d50c7c8f3c2eb64e7962215384b669f2fe13b))
+* **dhcp:** validate IPv4 version, IHL, fragmentation, and UDP length in parse_dhcp_payload ([f945d56](https://github.com/eaterofpies/trimrouter/commit/f945d56b75ff0eba5d1e829f9cd26d88d0f5853b))
+* **dns:** add startup config handshake, single-pass query parsing, and O(1) pending index ([7a81088](https://github.com/eaterofpies/trimrouter/commit/7a8108860e6162a3e2223cdf3ad2fef558de29fd))
+* **dns:** bound rate limiter, apply before cache/local, and harden TCP DoS handling ([9426ddb](https://github.com/eaterofpies/trimrouter/commit/9426ddb1061b54ff39b972f786ede943888f062a))
+* **dns:** fix cache TTL decrement, CD/DO/QR keying, RFC 2308 TTL=0, and .lan/PTR isolation ([93b8e01](https://github.com/eaterofpies/trimrouter/commit/93b8e01d8c56175ebfc68ef50db376789692021a))
+* **dns:** proxy upstream TCP fallback over IPC via parent supervisor ([3e1c98b](https://github.com/eaterofpies/trimrouter/commit/3e1c98b3977fd160dea1b32a092318a57b4efa05))
+* **dns:** relay upstream UDP over IPC for RFC 5452 port randomization ([f93c72b](https://github.com/eaterofpies/trimrouter/commit/f93c72b2691a065dad1b19c8f7b61dd402aa00f9))
+* **dns:** validate upstream reply flags, xid, and question against pending query ([f372b91](https://github.com/eaterofpies/trimrouter/commit/f372b91517dccdb482f59c80a8fd51c5b8920ff5))
+* **docker:** install zstd, restore build timestamp, and add checks stage ([f237fb9](https://github.com/eaterofpies/trimrouter/commit/f237fb9fd36277282be6664ecb610c1555b4e1be))
+* **firewall:** add default-drop forward chain to block unsolicited WAN-to-LAN traffic ([c94c909](https://github.com/eaterofpies/trimrouter/commit/c94c909f5ddcfd5466f112552c066ff0b5d9834c))
+* **firewall:** reload nftables table atomically in a single batch ([11fd7aa](https://github.com/eaterofpies/trimrouter/commit/11fd7aacbe3b408b099d3e91057aeb355d53ae62))
+* **init:** remove PID 1 hotplug panics and avoid panic-hook logger deadlock ([6fb8488](https://github.com/eaterofpies/trimrouter/commit/6fb84885e00c86244442e45ca628837c2455649b))
+* **ipc:** reuse recv buffer, reject trailing postcard bytes, and document safety ([f442218](https://github.com/eaterofpies/trimrouter/commit/f4422189ce304c8190e7bc7719c2f78f01dc31c9))
+* **kmod:** reject modules.dep path traversal and retry fallback aliases on ENODEV ([69791dc](https://github.com/eaterofpies/trimrouter/commit/69791dca7ce3b054438114f7d926c1b64bf8170d))
+* **kmsg:** recover from EPIPE kernel ring-buffer overrun ([2aef2c5](https://github.com/eaterofpies/trimrouter/commit/2aef2c5237fd252a8e88ee7089ed0b70fc89e7d1))
+* **lan-manager:** reject offset-0 remap, deregister unmappable static DNS, handle IP errors, and detect /31-/32 WAN conflicts ([97399e8](https://github.com/eaterofpies/trimrouter/commit/97399e8633f110946f8ad6b095900b367992ceb6))
+* **logging:** avoid replaying ring buffer into rotated log files ([37a09d5](https://github.com/eaterofpies/trimrouter/commit/37a09d51b513163575f0d1373016d9fd0a4127ca))
+* **logging:** avoid UTF-8 byte-index panic in raw log formatting ([6b9e73a](https://github.com/eaterofpies/trimrouter/commit/6b9e73a6a0dd4112cc73ad2ff78af6b59dd521ab))
+* **network:** reuse shared rtnetlink handle and add backoff on persistent raw-socket recv errors ([1b5734e](https://github.com/eaterofpies/trimrouter/commit/1b5734e955ab7cd28079f3e60e7b651bb048266d))
+* **observability:** add Slowloris TCP timeouts, connection cap, and graceful SSE shutdown ([9cffbe7](https://github.com/eaterofpies/trimrouter/commit/9cffbe76908e6af39e3793c0941ede06d5f20195))
+* **observability:** eliminate DOM XSS sinks and drop unsafe-inline script CSP ([0aa72c3](https://github.com/eaterofpies/trimrouter/commit/0aa72c3ae564b2d54c149cf82bd77e7c89d2fe3e))
+* **observability:** enforce strict LAN IP bind without wildcard fallback ([3a09b0f](https://github.com/eaterofpies/trimrouter/commit/3a09b0f14901e7b6eb5cbd183a0bb817ce765780))
+* **observability:** fix &lt;1 B/s formatting, dynamic watchdog pill, and SSE reconnect duplication ([dd7041d](https://github.com/eaterofpies/trimrouter/commit/dd7041dabc1dd14e9b0c99a596f1f2ded0275d23))
+* **observability:** parse Host header strictly with http::uri::Authority ([1050782](https://github.com/eaterofpies/trimrouter/commit/1050782709906692df339e13ea802184fc4c0bc2))
+* **raw-socket:** retry EINTR inside try_io and back off on ENOBUFS ([9fe785f](https://github.com/eaterofpies/trimrouter/commit/9fe785fb462931a621f18aa89ac33d03040159f5))
+* **scripts:** enable strict bash mode, match exact kernel version, and quote module paths ([b65c945](https://github.com/eaterofpies/trimrouter/commit/b65c9457ebb37046c3b3763756949194afc33c08))
+* **scripts:** harden shell scripts and make image packaging reproducible ([c13404e](https://github.com/eaterofpies/trimrouter/commit/c13404ebe76cdd60548cc9da5d7114bbb2c1fd92))
+* **security:** disable kernel IPv6 stack via boot cmdline ([412ba8b](https://github.com/eaterofpies/trimrouter/commit/412ba8b4449a956f05b52a4bdccd7bd4b7cc419a))
+* **security:** drop clone/clone3/ioctl from worker seccomp and remove test transmute ([99621dc](https://github.com/eaterofpies/trimrouter/commit/99621dcba1cdb0df032a4060c5e7870bca81ae47))
+* **security:** drop worker privileges and apply seccomp before Tokio runtime ([9d90636](https://github.com/eaterofpies/trimrouter/commit/9d906368c1e15c53c3d635c4e95181545694255f))
+* **security:** enforce KillProcess seccomp and filter prctl/mmap/mprotect args ([06be44c](https://github.com/eaterofpies/trimrouter/commit/06be44c4b5726b9d4e3c85c664de79ab9a806835))
+* **security:** harden CLI FD parsing, worker FD hygiene, and unsafe blocks ([084ffe4](https://github.com/eaterofpies/trimrouter/commit/084ffe4053588047295b4e5483de90918b60b3f4))
+* **security:** prevent sandboxed workers from opening /var/log/system.log ([abad56c](https://github.com/eaterofpies/trimrouter/commit/abad56c492821419d5425e4f7dbb74d901d52732))
+* **sntp:** validate NTP metadata, pass real stratum, guard post-sync steps, and respawn crashed worker ([0fba0d2](https://github.com/eaterofpies/trimrouter/commit/0fba0d2cc8116dcfc82a5d2e6b337773ba9ee159))
+* **storage:** add MBR safety guards before creating log partition ([353742e](https://github.com/eaterofpies/trimrouter/commit/353742ed7a42459c941a9db4170fd352dce5603b))
+* **storage:** only format log partition on EINVAL with no valid FAT header ([b18e124](https://github.com/eaterofpies/trimrouter/commit/b18e124d2100bc55e65e0f2b4fa292020b1508b1))
+* **supervisor:** guard terminate_worker PIDs, clear exited PID, and bound log pipe reader ([a503948](https://github.com/eaterofpies/trimrouter/commit/a5039488d0a05928ca2f9ba090a180291212b6ec))
+* **tests:** fail suite on host verification errors, fix conntrack checksum, and support ARCH env ([79dc678](https://github.com/eaterofpies/trimrouter/commit/79dc67824b511c954d116e676c9bdba6816aa26f))
+* **watchdog:** coordinate clean shutdown disarm and dynamic NIC supervision ([1f2adb5](https://github.com/eaterofpies/trimrouter/commit/1f2adb57471bd4bf3e1ea74da66f791b1a10bfb3))
+
 ## [0.5.4](https://github.com/eaterofpies/trimrouter/compare/v0.5.3...v0.5.4) (2026-12-07)
 
 
