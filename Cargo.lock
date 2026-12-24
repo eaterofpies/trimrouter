@@ -2033,7 +2033,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trimrouter"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "axum",
  "caps",
