@@ -6,7 +6,7 @@ ARG ARCH="x86_64"
 # =========================================================================
 # Stage 0: Fast Static Checks & Unit Tests (fmt, clippy, unit tests, arm64)
 # =========================================================================
-FROM rust:1.100.1-slim-trixie AS checks
+FROM rust:1.101.0-slim-trixie AS checks
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV VERGEN_GIT_SHA="unknown"
@@ -36,7 +36,7 @@ RUN cargo fmt --check \
 # =========================================================================
 # Stage 1: Build & Test Environment (pinned base image & kernel package)
 # =========================================================================
-FROM rust:1.100.1-slim-trixie AS builder
+FROM rust:1.101.0-slim-trixie AS builder
 
 ARG ARCH="x86_64"
 

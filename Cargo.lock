@@ -1914,9 +1914,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-seqpacket"
-version = "0.9.1"
+version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bd945d255b714161fa3e358a9b0d2d76b24d2429944e8ed4f2119984daed0ec"
+checksum = "c350b6b172660e87ff3572481b3dde68221c028ef33b9cfff15b6d4578d4d353"
 dependencies = [
  "filedesc",
  "libc",
