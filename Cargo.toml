@@ -33,7 +33,7 @@ tokio-stream = { version = "0.1.19", features = ["sync"] }
 tower = { version = "0.5.3", features = ["limit"] }
 toml = "1.2.3"
 postcard = { version = "1.2.0", features = ["use-std"] }
-tokio-seqpacket = "0.9.1"
+tokio-seqpacket = "0.9.3"
 caps = "0.5.6"
 clap = { version = "4.6.10", features = ["derive"] }
 seccompiler = "0.5.0"

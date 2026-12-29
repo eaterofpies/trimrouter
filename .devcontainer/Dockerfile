@@ -1,4 +1,4 @@
-FROM rust:1.100.1-slim-trixie
+FROM rust:1.101.0-slim-trixie
 
 ARG USERNAME=vscode 
 ARG USER_UID=1000
